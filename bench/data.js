@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798476825246,
+  "lastUpdate": 1798477331188,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -120,6 +120,128 @@ window.BENCHMARK_DATA = {
             "value": 83.816,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 83.8, 83.8, 83.8"
+          }
+        ]
+      }
+    ],
+    "bloodywasm interpreter (arm64)": [
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "fb97998bb3b7a0b83c934fd321762e9f3cb6f148",
+          "message": "Make native code resumable\n\nNative code now keeps its return addresses in a shadow stack Blood\nowns, and its state in a context. It can therefore exit at any point\nand be resumed, as wazero's compiler does.\n\nThat lifts the whole-function limit: every function compiles. An op\nthe backend lacks exits for one interpreter step; host calls,\ncall_indirect and calls across instances exit for Blood to perform\nthe call, or to hand back a native entry to call directly.\n\nShootout benchmarks run 1.3x (random, float-bound) to 7.6x (matrix)\nfaster than the interpreter.",
+          "timestamp": "2026-12-28T17:20:18+01:00",
+          "tree_id": "56a880e1fea5244b7f7684ac5668c9d25406662b",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/fb97998bb3b7a0b83c934fd321762e9f3cb6f148"
+        },
+        "date": 1798477330381,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 2521.595,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2521.5, 2521.6, 2521.9"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 3764.368,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3763.9, 3764.4, 3764.8"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 39018.156,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 39016.1, 39018.2, 39018.9"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 4420.811,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 4417.6, 4420.8, 4422.6"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 30.87,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 30.5, 30.9, 31.0"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 8246.52,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 8240.8, 8246.5, 8248.7"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 82.317,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 82.3, 82.3, 82.4"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 1593.4,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1592.2, 1593.4, 1594.2"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 20.827,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 20.8, 20.8, 20.8"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 4700.695,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 4700.2, 4700.7, 4701.0"
+          },
+          {
+            "name": "shootout-random",
+            "value": 347.572,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 347.6, 347.6, 347.6"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 50080.652,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 50005.1, 50080.7, 50093.9"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 3763.575,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3760.4, 3763.6, 3764.2"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 106.174,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 106.1, 106.2, 106.2"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 15.424,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 15.4, 15.4, 15.4"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 25.746,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 25.7, 25.7, 25.8"
           }
         ]
       }

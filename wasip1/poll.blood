@@ -23,42 +23,67 @@ const EVENT_NBYTES: u32 = 16
 /// No clock subscribed.
 const NO_TIMEOUT: u64 = 0xffff_ffff_ffff_ffff
 
+/// The guest's address space: 4 GiB.
+const ADDR_SPACE: u64 = 1 << 32
+
+// Clocks fire when they expire: with fds subscribed nothing waits, so only
+// zero timeouts; with clocks alone, the call sleeps until the earliest.
 priv fn poll_oneoff(st: State, mut mem: wasm.Memory, subs: u32, events: u32, n: u32, nevents: u32) -> u32 needs { std.sys.Clock } fails { Fault } {
     if n == 0 {
         return EINVAL
     }
+    let fits_subs = subs.to_u64() + n.to_u64() * SUB_SIZE.to_u64() <= ADDR_SPACE
+    let fits_events = events.to_u64() + n.to_u64() * EVENT_SIZE.to_u64() <= ADDR_SPACE
+    if !fits_subs || !fits_events {
+        return EFAULT
+    }
 
+    // The earliest clock, and whether only clocks are subscribed.
     let timeout = NO_TIMEOUT
     let only_clocks = true
     for i in 0..n {
         let sub = subs + i * SUB_SIZE
         let tag = load_bytes(mem, sub + SUB_TAG, 1)?[0]
-        let errno: u32 = if tag == EVENTTYPE_CLOCK {
+        if tag == EVENTTYPE_CLOCK {
             if load32(mem, sub + SUB_FLAGS)? & 0xffff != 0 {
                 return ENOTSUP
             }
             timeout = std.num.min(timeout, load64(mem, sub + SUB_TIMEOUT)?)
-            SUCCESS
         } else if tag == EVENTTYPE_FD_READ || tag == EVENTTYPE_FD_WRITE {
             only_clocks = false
-            let open = try handle_of(st, load32(mem, sub + SUB_FD)?)
-            if open is .Err(_) { EBADF } else if tag == EVENTTYPE_FD_READ { SUCCESS } else { ENOTSUP }
         } else {
             return EINVAL
         }
+    }
+    let fired = if only_clocks { timeout } else { 0 }
 
-        // Events are written in subscription order, one each.
-        let ev = events + i * EVENT_SIZE
+    // One event per triggered subscription, in subscription order.
+    let k: u32 = 0
+    for i in 0..n {
+        let sub = subs + i * SUB_SIZE
+        let tag = load_bytes(mem, sub + SUB_TAG, 1)?[0]
+        let errno: u32 = if tag == EVENTTYPE_CLOCK {
+            if load64(mem, sub + SUB_TIMEOUT)? > fired {
+                continue
+            }
+            SUCCESS
+        } else {
+            let open = try handle_of(st, load32(mem, sub + SUB_FD)?)
+            if open is .Err(_) { EBADF } else if tag == EVENTTYPE_FD_READ { SUCCESS } else { ENOTSUP }
+        }
+
+        let ev = events + k * EVENT_SIZE
         store_bytes(mut mem, ev, load_bytes(mem, sub, 8)?.view_of())?
         store16(mut mem, ev + EVENT_ERROR, errno.to_u16())?
         store32(mut mem, ev + EVENT_TYPE, tag.to_u32())?
         // fd_readwrite: nbytes and flags, unknown here.
         store64(mut mem, ev + EVENT_NBYTES, 0)?
         store64(mut mem, ev + EVENT_NBYTES + 8, 0)?
+        k += 1
     }
-    store32(mut mem, nevents, n)?
+    store32(mut mem, nevents, k)?
 
-    if only_clocks && timeout != NO_TIMEOUT && timeout > 0 {
+    if only_clocks && timeout > 0 {
         std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(timeout, std.i64.MAX.to_u64()).to_i64() })
     }
     SUCCESS

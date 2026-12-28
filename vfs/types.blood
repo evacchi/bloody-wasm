@@ -55,6 +55,8 @@ pub enum ErrKind {
     /// Too many symlinks, or a symlink where it can't be followed.
     Loop
     NotSupported
+    /// Past the largest file the host allows.
+    TooBig
     Io
 }
 

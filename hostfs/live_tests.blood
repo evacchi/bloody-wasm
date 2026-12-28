@@ -108,3 +108,23 @@ test "hostfs links and times" {
         let _ = try std.sys.Fs.remove_tree(base)
     }
 }
+
+// A size past the host's limit is EFBIG, not a generic I/O error.
+test "hostfs truncate past the limit is TooBig" {
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let base = ".blood/vfs-hostfs-big"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(base)?
+
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(base.clone()), "/data")?
+        let h = ns.open("/data/f", RW_CREATE)?
+        let kind = try { ns.truncate(h, 1 << 62)?; vfs.ErrKind.Io } catch {
+            vfs.Error { kind, .. } => kind,
+        }
+        assert kind == .TooBig
+        ns.close(h)?
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}

@@ -60,6 +60,7 @@ pub fn errno_of(e: vfs.Error) -> u32 {
         .CrossDevice => EXDEV,
         .Loop => ELOOP,
         .NotSupported => ENOTSUP,
+        .TooBig => EFBIG,
         .Io => EIO,
     }
 }
@@ -99,7 +100,11 @@ priv fn add_fd(mut st: State, h: u32) -> u32 {
 // and all; `last` says whether a link in the last component is followed.
 priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32, last: vfs.LastLink) -> str needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let base = st.ns.handle_path(handle_of(st, dir)?)?
-    walk(st.ns, base, text_at(mem, ptr, len)?, last)?
+    let rel = text_at(mem, ptr, len)?
+    if rel.len() == 0 {
+        fail Errno { code: ENOENT }
+    }
+    walk(st.ns, base, rel, last)?
 }
 
 // The UTF-8 string at `ptr`.
@@ -214,6 +219,9 @@ priv fn fd_close(mut st: State, fd: u32) -> u32 needs { vfs.HostIo } fails { Err
 // Moves `from` onto `to`, closing what `to` held.
 priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, from)?
+    if from == to {
+        return SUCCESS
+    }
     st.ns.close(handle_of(st, to)?)?
     let preopen: Option<str> = if st.fds[from] is .Some(f) { f.preopen.clone() } else { .None }
     st.fds[to] = .Some(Fd { handle: h, preopen })

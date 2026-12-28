@@ -230,6 +230,7 @@ pub const EFAULT: u32 = 21
 pub const EINVAL: u32 = 28
 pub const EILSEQ: u32 = 25
 pub const EIO: u32 = 29
+pub const EFBIG: u32 = 22
 pub const EISDIR: u32 = 31
 pub const ELOOP: u32 = 32
 pub const ENOENT: u32 = 44

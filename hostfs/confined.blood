@@ -42,6 +42,8 @@ priv fn from_errno(e: std.os.Errno, path: str) -> vfs.Error {
         .Invalid
     } else if c == std.os.EXDEV {
         .CrossDevice
+    } else if c == std.os.EFBIG {
+        .TooBig
     } else {
         .Io
     }
@@ -232,8 +234,16 @@ priv fn fd_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { vfs.Error }
     let r = try std.sys.Fs.truncate(fd, len)
     let _ = std.os.into_raw(move fd)
     if r is .Err(e) {
-        fail vfs.from_io(e)
+        fail io_error(e)
     }
+}
+
+// A host error with a raw errno maps as the syscalls' do: EFBIG and others.
+priv fn io_error(e: std.sys.IoError) -> vfs.Error {
+    if e.kind is .Other { code } {
+        return from_errno(std.os.Errno { code }, e.path)
+    }
+    vfs.from_io(e)
 }
 
 priv fn fd_close(raw: i32) needs { std.sys.Fs } {

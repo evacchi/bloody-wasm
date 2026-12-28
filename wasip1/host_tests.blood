@@ -92,13 +92,13 @@ test "poll_oneoff sleeps on clocks and reports fds" {
         store8(mut mem, SUBS + 104, EVENTTYPE_FD_READ)?
         store32(mut mem, SUBS + 112, 0)?
 
+        // The fds are ready at once: the clock hasn't expired.
         assert poll_oneoff(st, mut mem, SUBS, EVENTS, 3, NEVENTS)? == SUCCESS
-        assert load32(mem, NEVENTS)? == 3
-        assert load32(mem, EVENTS)? == 7
-        assert load32(mem, EVENTS + 32)? == 8
-        assert load32(mem, EVENTS + 40)? & 0xffff == EBADF
-        assert load32(mem, EVENTS + 64)? == 9
-        assert load32(mem, EVENTS + 72)? & 0xffff == SUCCESS
+        assert load32(mem, NEVENTS)? == 2
+        assert load32(mem, EVENTS)? == 8
+        assert load32(mem, EVENTS + 8)? & 0xffff == EBADF
+        assert load32(mem, EVENTS + 32)? == 9
+        assert load32(mem, EVENTS + 40)? & 0xffff == SUCCESS
 
         // Only clocks: the call sleeps until the earliest one.
         let before = std.sys.Clock.now()
@@ -109,6 +109,42 @@ test "poll_oneoff sleeps on clocks and reports fds" {
         store16(mut mem, SUBS + 40, SUBCLOCK_ABSTIME)?
         assert poll_oneoff(st, mut mem, SUBS, EVENTS, 1, NEVENTS)? == ENOTSUP
         assert poll_oneoff(st, mut mem, SUBS, EVENTS, 0, NEVENTS)? == EINVAL
+    }
+}
+
+// Clocks that haven't expired report no event (wazero issue 2399).
+test "poll_oneoff reports only the expired clock" {
+    let cfg = provide { vfs.HostIo.None } {
+        Config { args: [], env: [], ns: cons_ns()? }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+
+        // Clocks of 1000s and 1s: one event, the 1s one.
+        store64(mut mem, SUBS, 7)?
+        store8(mut mem, SUBS + 8, EVENTTYPE_CLOCK)?
+        store64(mut mem, SUBS + 24, 1_000_000_000_000)?
+        store64(mut mem, SUBS + 48, 8)?
+        store8(mut mem, SUBS + 56, EVENTTYPE_CLOCK)?
+        store64(mut mem, SUBS + 72, 1_000_000_000)?
+
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 2, NEVENTS)? == SUCCESS
+        assert load32(mem, NEVENTS)? == 1
+        assert load32(mem, EVENTS)? == 8
+    }
+}
+
+// Subscriptions or events past 4 GiB fault, not overflow (wazero issue 2569).
+test "poll_oneoff faults past the address space" {
+    let cfg = provide { vfs.HostIo.None } {
+        Config { args: [], env: [], ns: cons_ns()? }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        assert poll_oneoff(st, mut mem, 0xffff_fff8, EVENTS, 1, NEVENTS)? == EFAULT
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 0x2000_0001, NEVENTS)? == EFAULT
     }
 }
 
@@ -126,4 +162,36 @@ test "remove refuses dot names" {
     assert removable("a/..") == ENOTEMPTY
     assert removable("a/b") == SUCCESS
     assert removable("a/b/") == SUCCESS
+}
+
+// Renumbering a descriptor onto itself keeps it open.
+test "fd_renumber onto itself is a no-op" {
+    let cfg = provide { vfs.HostIo.None } {
+        Config { args: [], env: [], ns: cons_ns()? }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        assert fd_renumber(mut st, 1, 1)? == SUCCESS
+        let _ = handle_of(st, 1)?
+    }
+}
+
+/// The first preopen.
+const ROOT_FD: u32 = 3
+
+// An empty path names nothing, not the directory it's relative to.
+test "the empty path is ENOENT" {
+    let cfg = provide { vfs.HostIo.None } {
+        Config { args: [], env: [], ns: cons_ns()?, preopens: ["/"] }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let code = try { let _ = path_at(st, mem, ROOT_FD, 0, 0, .Follow)?; SUCCESS } catch {
+            Errno { code } => code,
+            vfs.Error { kind, path } => errno_of(vfs.Error { kind, path }),
+            _ => ?,
+        }
+        assert code == ENOENT
+    }
 }

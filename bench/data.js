@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798487915226,
+  "lastUpdate": 1798488110495,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -840,6 +840,126 @@ window.BENCHMARK_DATA = {
             "value": 3.084,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 2.8, 3.1, 3.5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "5b89785503356d6e8c56cce0d577311b0a57e046",
+          "message": "Drop references to a private benchmark repo",
+          "timestamp": "2026-12-28T20:59:13+01:00",
+          "tree_id": "d1fb4473cc3a2369cb8d1f167d8f4c29c5d45df1",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/5b89785503356d6e8c56cce0d577311b0a57e046"
+        },
+        "date": 1798488109357,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 112.727,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 111.9, 112.7, 115.7"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 336.299,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 320.7, 336.3, 340.4"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 3753.451,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3740.2, 3753.5, 3760.5"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 918.811,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 908.6, 918.8, 938.0"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 1.383,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1041.087,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1024.0, 1041.1, 1066.3"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 9.576,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 9.5, 9.6, 9.6"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 155.69,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 152.2, 155.7, 155.8"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 21.509,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 21.4, 21.5, 21.6"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 395.759,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 394.5, 395.8, 397.6"
+          },
+          {
+            "name": "shootout-random",
+            "value": 135.168,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 133.4, 135.2, 135.9"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 2849.498,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2843.4, 2849.5, 2917.6"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 268.512,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 267.4, 268.5, 273.1"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 43.473,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 43.4, 43.5, 43.6"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 0.88,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 0.9, 0.9, 0.9"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 1.316,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.3, 1.3, 1.3"
           }
         ]
       }

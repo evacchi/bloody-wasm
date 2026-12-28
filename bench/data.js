@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798477331188,
+  "lastUpdate": 1798480590935,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -120,6 +120,126 @@ window.BENCHMARK_DATA = {
             "value": 83.816,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 83.8, 83.8, 83.8"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "e7cd80b15a27d08feb17ded8b2e8ca314b51bb92",
+          "message": "Track constants and drop popped temporaries\n\nConst ops now record a slot's value instead of emitting code. Adds,\nsubtracts, compares and shifts by a small constant use immediate\nforms, and a branch on a known condition folds to a jump or to\nnothing. Wider constants are built once into a cache register.\n\nConstant tracking alone made switch 20% slower: operand-stack\ntemporaries, dead once popped, were still written back at every\nbranch, now with a movz each. A slot above the locals is dead once an\nop pops it, so the cache forgets it instead. Copies and a select's\ncondition, which v128 select reads twice, only peek.\n\nA differential test checks the folded forms against the\ninterpreter's numerics. Benchmarks are up to 23% faster; none is\nslower.",
+          "timestamp": "2026-12-28T17:49:09+01:00",
+          "tree_id": "1be81e348ffa0128d1350e327ca2c321f02abfb2",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/e7cd80b15a27d08feb17ded8b2e8ca314b51bb92"
+        },
+        "date": 1798480589803,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 20269.81,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 20201.5, 20269.8, 20685.1"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 18988.66,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 18960.6, 18988.7, 18995.9"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 311202.314,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 309610.2, 311202.3, 311268.6"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 40133.94,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 39943.8, 40133.9, 40213.3"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 258.555,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 258.3, 258.6, 258.9"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 30698.522,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 30685.1, 30698.5, 31534.5"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 668.174,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 667.8, 668.2, 668.2"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 14307.407,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 14167.9, 14307.4, 14314.7"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 33.682,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 33.5, 33.7, 33.9"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 24288.409,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 23949.0, 24288.4, 24471.0"
+          },
+          {
+            "name": "shootout-random",
+            "value": 1452.58,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1451.4, 1452.6, 1483.2"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 321538.313,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 313391.8, 321538.3, 322185.3"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 23560.164,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 23462.0, 23560.2, 23671.5"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 730.945,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 727.2, 730.9, 736.1"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 75.003,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 72.7, 75.0, 75.2"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 149.752,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 149.4, 149.8, 150.5"
           }
         ]
       }

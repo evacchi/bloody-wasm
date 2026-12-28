@@ -80,6 +80,9 @@ pub enum Op {
     Select { d: u32, a: u32, b: u32, c: u32 }
     GlobalGet { d: u32, g: u32 }
     GlobalSet { g: u32, s: u32 }
+    /// A v128 global: two store globals, `g` and `g + 1`.
+    GlobalGet2 { d: u32, g: u32 }
+    GlobalSet2 { g: u32, s: u32 }
 
     // References.
     RefIsNull(Un)
@@ -276,4 +279,29 @@ pub enum Op {
     I64TruncSatF32U(Un)
     I64TruncSatF64S(Un)
     I64TruncSatF64U(Un)
+
+    // SIMD. A v128 takes two slots, `x` (low half) and `x + 1` (high half).
+    // `op` is the spec opcode after 0xFD; simd.blood does the lane arithmetic.
+    VUn { op: u32, d: u32, a: u32 }
+    VBin { op: u32, d: u32, a: u32, b: u32 }
+    /// Lanes from `a` where `c` is set, else from `b`.
+    VBitselect { d: u32, a: u32, b: u32, c: u32 }
+    /// `b` is the i32 shift count.
+    VShift { op: u32, d: u32, a: u32, b: u32 }
+    /// Followed by two `Const` ops holding the 16-byte lane mask (low, high).
+    VShuffle { d: u32, a: u32, b: u32 }
+    /// A scalar in `a` copied to every lane.
+    VSplat { op: u32, d: u32, a: u32 }
+    /// `any_true`, `all_true`, `bitmask`: an i32 in `d`.
+    VTest { op: u32, d: u32, a: u32 }
+    VExtract { op: u32, d: u32, a: u32, lane: u32 }
+    /// Replaces a lane of the vector in `a` with the scalar in `b`.
+    VReplace { op: u32, a: u32, b: u32, lane: u32 }
+    /// Loads into the vector at `d` from address slot `a`.
+    VLoad { op: u32, d: u32, a: u32, off: u32 }
+    VStore(St)
+    /// Loads one lane of the vector in `v`; the result replaces the address in `a`.
+    VLoadLane { op: u32, a: u32, v: u32, off: u32, lane: u32 }
+    VStoreLane { op: u32, a: u32, v: u32, off: u32, lane: u32 }
+
 }

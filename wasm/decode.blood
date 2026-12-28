@@ -253,8 +253,6 @@ pub fn const_expr(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
     }
 }
 
-const V128_CONST: u32 = 12
-
 priv fn v128_const(mut r: Reader) -> ConstInstr fails { DecodeError } {
     if r.u32()? != V128_CONST {
         fail r.fail("constant expression required")

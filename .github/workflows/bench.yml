@@ -22,7 +22,17 @@ concurrency:
 
 jobs:
   bench:
-    runs-on: ubuntu-24.04-arm
+    # Both JIT targets.
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -34,12 +44,13 @@ jobs:
       - name: Run
         run: |
           bench/run.sh ${{ inputs.iterations || '3' }} ${{ inputs.warmup || '0' }} 2> >(tee bench.log >&2)
+          echo "### ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
           sed -n '/^| benchmark/,$p' bench.log >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish history to gh-pages
         uses: benchmark-action/github-action-benchmark@v1
         with:
-          name: bloodywasm interpreter
+          name: bloodywasm interpreter (${{ matrix.arch }})
           tool: customSmallerIsBetter
           output-file-path: results/benchmark.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -52,5 +63,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results
+          name: benchmark-results-${{ matrix.arch }}
           path: results/*.json

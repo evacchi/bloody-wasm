@@ -20,8 +20,7 @@ jobs:
       - name: Unit tests
         run: blood test
 
-      # SIMD is not implemented yet: run the scalar spec tests only.
-      - name: Spec tests (scalar)
+      - name: Spec tests
         run: |
           blood build spectest.main --release -o out/spectest
-          out/spectest $(ls testdata/spectest/v2/*.json | grep -v '/simd_')
+          out/spectest

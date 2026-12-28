@@ -107,6 +107,32 @@ priv fn mem_store(mut st: State, mem: u32, at: u64, n: u64, v: u64) fails { Trap
 
 priv fn g32(s: Vec<u64>, fp: u64, i: u32) -> u64 { get(s, fp, i).to_u32().to_u64() }
 
+const V128_SIZE: u64 = 16
+const HALF_SIZE: u64 = 8
+const BITS_PER_BYTE: u64 = 8
+
+// A v128 is two slots: low half, then high half.
+priv fn get2(s: Vec<u64>, fp: u64, i: u32) -> V128 {
+    V128 { lo: get(s, fp, i), hi: get(s, fp, i + 1) }
+}
+
+priv fn put2(mut s: Vec<u64>, fp: u64, i: u32, v: V128) {
+    put(mut s, fp, i, v.lo)
+    put(mut s, fp, i + 1, v.hi)
+}
+
+// The data word a `Const` op carries after `VShuffle`.
+priv fn const_at(p: Program, pc: u64) -> u64 {
+    if p.code[pc] is .Const { v, .. } { v } else { 0 }
+}
+
+// Checks a whole access up front, so a trapping store writes nothing.
+priv fn mem_check(st: State, mem: u32, at: u64, n: u64) fails { Trap } {
+    if !st.mems[mem].fits(at, n) {
+        fail trap(TRAP_MEMORY)
+    }
+}
+
 /// Runs Wasm function `f` with its frame at slot 0 until it returns.
 priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } fails { Trap } {
     let frames: Vec<Frame> = []
@@ -204,6 +230,58 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } f
             }
             .GlobalGet { d, g } => put(mut s, fp, d, st.globals[g]),
             .GlobalSet { g, s: src } => st.globals[g] = get(s, fp, src),
+            .GlobalGet2 { d, g } => {
+                put(mut s, fp, d, st.globals[g])
+                put(mut s, fp, d + 1, st.globals[g + 1])
+            }
+            .GlobalSet2 { g, s: src } => {
+                st.globals[g] = get(s, fp, src)
+                st.globals[g + 1] = get(s, fp, src + 1)
+            }
+
+            // SIMD.
+            .VUn { op, d, a } => put2(mut s, fp, d, simd_un(op, get2(s, fp, a))),
+            .VBin { op, d, a, b } => put2(mut s, fp, d, simd_bin(op, get2(s, fp, a), get2(s, fp, b))),
+            .VBitselect { d, a, b, c } => put2(mut s, fp, d, bitselect(get2(s, fp, a), get2(s, fp, b), get2(s, fp, c))),
+            .VShift { op, d, a, b } => put2(mut s, fp, d, simd_shift(op, get2(s, fp, a), g32(s, fp, b))),
+            .VShuffle { d, a, b } => {
+                let mask = V128 { lo: const_at(p, pc), hi: const_at(p, pc + 1) }
+                pc += 2
+                put2(mut s, fp, d, shuffle(get2(s, fp, a), get2(s, fp, b), mask))
+            }
+            .VSplat { op, d, a } => put2(mut s, fp, d, simd_splat(op, get(s, fp, a))),
+            .VTest { op, d, a } => put(mut s, fp, d, simd_test(op, get2(s, fp, a))),
+            .VExtract { op, d, a, lane } => put(mut s, fp, d, simd_extract(op, get2(s, fp, a), lane.to_u64())),
+            .VReplace { op, a, b, lane } => put2(mut s, fp, a, simd_replace(op, get2(s, fp, a), get(s, fp, b), lane.to_u64())),
+            .VLoad { op, d, a, off } => {
+                let at = ea(s, fp, a, off)
+                let n = load_size(op)
+                if n == V128_SIZE {
+                    mem_check(st, mem, at, V128_SIZE)?
+                    let lo = mem_load(st, mem, at, HALF_SIZE)?
+                    let hi = mem_load(st, mem, at + HALF_SIZE, HALF_SIZE)?
+                    put2(mut s, fp, d, V128 { lo, hi })
+                } else {
+                    put2(mut s, fp, d, load_vec(op, mem_load(st, mem, at, n)?))
+                }
+            }
+            .VStore(x) => {
+                let at = ea(s, fp, x.a, x.off)
+                let v = get2(s, fp, x.v)
+                mem_check(st, mem, at, V128_SIZE)?
+                mem_store(mut st, mem, at, HALF_SIZE, v.lo)?
+                mem_store(mut st, mem, at + HALF_SIZE, HALF_SIZE, v.hi)?
+            }
+            .VLoadLane { op, a, v, off, lane } => {
+                let at = ea(s, fp, a, off)
+                let x = mem_load(st, mem, at, lane_bits(op) / BITS_PER_BYTE)?
+                put2(mut s, fp, a, simd_replace(op, get2(s, fp, v), x, lane.to_u64()))
+            }
+            .VStoreLane { op, a, v, off, lane } => {
+                let bits = lane_bits(op)
+                let x = lane_of(get2(s, fp, v), bits, lane.to_u64())
+                mem_store(mut st, mem, ea(s, fp, a, off), bits / BITS_PER_BYTE, x)?
+            }
 
             // References.
             .RefIsNull(x) => put(mut s, fp, x.d, if get(s, fp, x.a) == NULL_REF { 1 } else { 0 }),

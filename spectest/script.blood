@@ -9,9 +9,6 @@ namespace spectest
 const SPECTEST_MODULE: str = "spectest"
 const SPECTEST_WASM: str = "spectest.wasm"
 
-/// Why a command was skipped instead of checked.
-const SKIP_V128: str = "v128"
-
 priv struct Script {
     store: wasm.Store
     /// Registered instances by module name.
@@ -196,7 +193,7 @@ priv fn describe(l: Loaded) -> str {
 }
 
 /// Runs an `invoke` or `get`; returns raw slot values.
-priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.Host } fails { std.json.Bad, Mismatch, Unsupported, wasm.Trap } {
+priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.Host } fails { std.json.Bad, Mismatch, wasm.Trap } {
     let inst = s.instance(a.opt_str("module")?)?
     let field = a.str_or("field", "")?
     let kind = a.str_or("type", "")?
@@ -208,6 +205,9 @@ priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.H
         let .Global(g) = x else {
             fail mismatch("$field is not a global")
         }
+        if s.store.global_type(g).val == .V128 {
+            return [s.store.global_get(g), s.store.global_get_hi(g)]
+        }
         return [s.store.global_get(g)]
     }
 
@@ -217,7 +217,7 @@ priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.H
     let args: Vec<u64> = []
     let list = a.field("args")?
     while list.next_elem()? is .Some(v) {
-        args.push(arg_value(v)?)
+        arg_values(v, mut args)?
     }
     s.store.invoke(f, args)?
 }

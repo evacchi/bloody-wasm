@@ -1,0 +1,604 @@
+namespace wasm
+
+// v128 lane arithmetic. A vector is two 64-bit halves, lanes little-endian:
+//
+//   i8x16 lane 0 = lo bits 0..8, lane 8 = hi bits 0..8
+//   f64x2 lane 0 = lo,           lane 1 = hi
+//
+// Ops are grouped by shape (V→V, V×V→V, ...) and keyed by their spec opcode.
+// Float lanes reuse the scalar functions in num.blood, so NaN and ±0 rules match.
+
+@derive(Copy, Eq, Show)
+pub struct V128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub const V128_ZERO: V128 = V128 { lo: 0, hi: 0 }
+
+const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
+const HALF_BITS: u64 = 64
+const VEC_BITS: u64 = 128
+const BYTE: u64 = 8
+const LANES_8: u64 = 16
+
+// Lane widths.
+const W8: u64 = 8
+const W16: u64 = 16
+const W32: u64 = 32
+const W64: u64 = 64
+
+// ── Lanes ───────────────────────────────────────────────────────────────
+
+priv fn mask_of(bits: u64) -> u64 {
+    if bits == W64 { ALL_ONES } else { (1 << bits) - 1 }
+}
+
+priv fn lane(v: V128, bits: u64, i: u64) -> u64 {
+    let at = i * bits
+    if at < HALF_BITS {
+        return (v.lo >> at) & mask_of(bits)
+    }
+    (v.hi >> (at - HALF_BITS)) & mask_of(bits)
+}
+
+priv fn set_lane(v: V128, bits: u64, i: u64, x: u64) -> V128 {
+    let m = mask_of(bits)
+    let at = i * bits
+    if at < HALF_BITS {
+        return V128 { lo: (v.lo & (m << at ^ ALL_ONES)) | ((x & m) << at), hi: v.hi }
+    }
+    let s = at - HALF_BITS
+    V128 { lo: v.lo, hi: (v.hi & (m << s ^ ALL_ONES)) | ((x & m) << s) }
+}
+
+priv fn lanes(bits: u64) -> u64 { VEC_BITS / bits }
+
+// Sign-extends the low `bits` of `x`.
+priv fn sx(x: u64, bits: u64) -> i64 {
+    let up = W64 - bits
+    (x << up).to_i64() >> up.to_i64()
+}
+
+priv fn unsx(x: i64, bits: u64) -> u64 { x.to_u64() & mask_of(bits) }
+
+priv fn map(a: V128, bits: u64, f: |u64| -> u64) -> V128 {
+    let r = V128_ZERO
+    for i in 0..lanes(bits) {
+        r = set_lane(r, bits, i, f(lane(a, bits, i)))
+    }
+    r
+}
+
+priv fn zip(a: V128, b: V128, bits: u64, f: |u64, u64| -> u64) -> V128 {
+    let r = V128_ZERO
+    for i in 0..lanes(bits) {
+        r = set_lane(r, bits, i, f(lane(a, bits, i), lane(b, bits, i)))
+    }
+    r
+}
+
+priv fn bool_mask(b: bool, bits: u64) -> u64 {
+    if b { mask_of(bits) } else { 0 }
+}
+
+priv fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+priv fn min_s(bits: u64) -> i64 { 0 - (1 << (bits - 1)).to_i64() }
+
+priv fn max_s(bits: u64) -> i64 { ((1 << (bits - 1)) - 1).to_i64() }
+
+pub fn splat(bits: u64, x: u64) -> V128 {
+    let r = V128_ZERO
+    for i in 0..lanes(bits) {
+        r = set_lane(r, bits, i, x)
+    }
+    r
+}
+
+// ── Integer lane helpers ────────────────────────────────────────────────
+
+priv fn cmp_lanes(a: V128, b: V128, bits: u64, f: |i64, i64, u64, u64| -> bool) -> V128 {
+    zip(a, b, bits) { x, y => bool_mask(f(sx(x, bits), sx(y, bits), x, y), bits) }
+}
+
+priv fn sat_s(a: V128, b: V128, bits: u64, sub: Sign) -> V128 {
+    zip(a, b, bits) { x, y =>
+        let r = if sub == .Minus { sx(x, bits) - sx(y, bits) } else { sx(x, bits) + sx(y, bits) }
+        unsx(clamp(r, min_s(bits), max_s(bits)), bits)
+    }
+}
+
+priv fn sat_u(a: V128, b: V128, bits: u64, sub: Sign) -> V128 {
+    zip(a, b, bits) { x, y =>
+        if sub == .Minus {
+            if x < y { 0 } else { x - y }
+        } else {
+            std.num.min(x + y, mask_of(bits))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Sign {
+    Plus
+    Minus
+}
+
+@derive(Copy, Eq)
+priv enum Ext {
+    Signed
+    Unsigned
+}
+
+@derive(Copy, Eq)
+priv enum Half {
+    Low
+    High
+}
+
+priv fn ext(x: u64, bits: u64, e: Ext) -> u64 {
+    if e == .Signed { sx(x, bits).to_u64() } else { x }
+}
+
+// Widens half of `a`'s lanes to twice their width.
+priv fn extend(a: V128, bits: u64, h: Half, e: Ext) -> V128 {
+    let off = if h == .Low { 0 } else { lanes(bits) / 2 }
+    let r = V128_ZERO
+    for i in 0..lanes(bits * 2) {
+        r = set_lane(r, bits * 2, i, ext(lane(a, bits, i + off), bits, e))
+    }
+    r
+}
+
+priv fn extmul(a: V128, b: V128, bits: u64, h: Half, e: Ext) -> V128 {
+    let x = extend(a, bits, h, e)
+    let y = extend(b, bits, h, e)
+    zip(x, y, bits * 2) { p, q => p.wrapping_mul(q) }
+}
+
+priv fn extadd(a: V128, bits: u64, e: Ext) -> V128 {
+    let r = V128_ZERO
+    for i in 0..lanes(bits * 2) {
+        let s = ext(lane(a, bits, 2 * i), bits, e).wrapping_add(ext(lane(a, bits, 2 * i + 1), bits, e))
+        r = set_lane(r, bits * 2, i, s)
+    }
+    r
+}
+
+// Halves lane width, saturating: lanes of `a` then `b`.
+priv fn narrow(a: V128, b: V128, bits: u64, e: Ext) -> V128 {
+    let half = bits / 2
+    let lo: i64 = if e == .Signed { min_s(half) } else { 0 }
+    let hi: i64 = if e == .Signed { max_s(half) } else { mask_of(half).to_i64() }
+    let n = lanes(bits)
+    let r = V128_ZERO
+    for i in 0..n {
+        r = set_lane(r, half, i, unsx(clamp(sx(lane(a, bits, i), bits), lo, hi), half))
+        r = set_lane(r, half, i + n, unsx(clamp(sx(lane(b, bits, i), bits), lo, hi), half))
+    }
+    r
+}
+
+priv fn dot(a: V128, b: V128) -> V128 {
+    let r = V128_ZERO
+    for i in 0..lanes(W32) {
+        let p = sx(lane(a, W16, 2 * i), W16) * sx(lane(b, W16, 2 * i), W16)
+        let q = sx(lane(a, W16, 2 * i + 1), W16) * sx(lane(b, W16, 2 * i + 1), W16)
+        r = set_lane(r, W32, i, unsx(p.wrapping_add(q), W32))
+    }
+    r
+}
+
+priv fn q15mulr(x: u64, y: u64) -> u64 {
+    let p = (sx(x, W16) * sx(y, W16) + 0x4000) >> 15
+    unsx(clamp(p, min_s(W16), max_s(W16)), W16)
+}
+
+priv fn popcnt8(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..BYTE {
+        n += (x >> i) & 1
+    }
+    n
+}
+
+// Two's complement negation: wraps, so the minimum value maps to itself.
+priv fn wneg(x: u64) -> u64 {
+    let zero: u64 = 0
+    zero.wrapping_sub(x)
+}
+
+priv fn abs_lane(x: u64, bits: u64) -> u64 {
+    if sx(x, bits) < 0 { wneg(x) & mask_of(bits) } else { x }
+}
+
+// ── Float lane helpers ──────────────────────────────────────────────────
+
+// Lanes of width `from` converted to width `to`, written from lane 0; the rest are zero.
+priv fn convert(a: V128, from: u64, to: u64, n: u64, f: |u64| -> u64) -> V128 {
+    let r = V128_ZERO
+    for i in 0..n {
+        r = set_lane(r, to, i, f(lane(a, from, i)))
+    }
+    r
+}
+
+priv fn fcmp(a: V128, b: V128, bits: u64, f: |u64, u64| -> u64) -> V128 {
+    zip(a, b, bits) { x, y => bool_mask(f(x, y) != 0, bits) }
+}
+
+// ── V → V ───────────────────────────────────────────────────────────────
+
+pub fn simd_un(op: u32, a: V128) -> V128 {
+    match op {
+        V128_NOT => V128 { lo: a.lo ^ ALL_ONES, hi: a.hi ^ ALL_ONES },
+
+        I8X16_ABS => map(a, W8) { x => abs_lane(x, W8) },
+        I8X16_NEG => map(a, W8) { x => wneg(x) },
+        I8X16_POPCNT => map(a, W8) { x => popcnt8(x) },
+        I16X8_ABS => map(a, W16) { x => abs_lane(x, W16) },
+        I16X8_NEG => map(a, W16) { x => wneg(x) },
+        I32X4_ABS => map(a, W32) { x => abs_lane(x, W32) },
+        I32X4_NEG => map(a, W32) { x => wneg(x) },
+        I64X2_ABS => map(a, W64) { x => abs_lane(x, W64) },
+        I64X2_NEG => map(a, W64) { x => wneg(x) },
+
+        I16X8_EXTADD_PAIRWISE_I8X16_S => extadd(a, W8, .Signed),
+        I16X8_EXTADD_PAIRWISE_I8X16_U => extadd(a, W8, .Unsigned),
+        I32X4_EXTADD_PAIRWISE_I16X8_S => extadd(a, W16, .Signed),
+        I32X4_EXTADD_PAIRWISE_I16X8_U => extadd(a, W16, .Unsigned),
+
+        I16X8_EXTEND_LOW_I8X16_S => extend(a, W8, .Low, .Signed),
+        I16X8_EXTEND_HIGH_I8X16_S => extend(a, W8, .High, .Signed),
+        I16X8_EXTEND_LOW_I8X16_U => extend(a, W8, .Low, .Unsigned),
+        I16X8_EXTEND_HIGH_I8X16_U => extend(a, W8, .High, .Unsigned),
+        I32X4_EXTEND_LOW_I16X8_S => extend(a, W16, .Low, .Signed),
+        I32X4_EXTEND_HIGH_I16X8_S => extend(a, W16, .High, .Signed),
+        I32X4_EXTEND_LOW_I16X8_U => extend(a, W16, .Low, .Unsigned),
+        I32X4_EXTEND_HIGH_I16X8_U => extend(a, W16, .High, .Unsigned),
+        I64X2_EXTEND_LOW_I32X4_S => extend(a, W32, .Low, .Signed),
+        I64X2_EXTEND_HIGH_I32X4_S => extend(a, W32, .High, .Signed),
+        I64X2_EXTEND_LOW_I32X4_U => extend(a, W32, .Low, .Unsigned),
+        I64X2_EXTEND_HIGH_I32X4_U => extend(a, W32, .High, .Unsigned),
+
+        F32X4_ABS => map(a, W32) { x => f32_abs(x) },
+        F32X4_NEG => map(a, W32) { x => f32_neg(x) },
+        F32X4_SQRT => map(a, W32) { x => f32_sqrt(x) },
+        F32X4_CEIL => map(a, W32) { x => f32_ceil(x) },
+        F32X4_FLOOR => map(a, W32) { x => f32_floor(x) },
+        F32X4_TRUNC => map(a, W32) { x => f32_trunc(x) },
+        F32X4_NEAREST => map(a, W32) { x => f32_nearest(x) },
+        F64X2_ABS => map(a, W64) { x => f64_abs(x) },
+        F64X2_NEG => map(a, W64) { x => f64_neg(x) },
+        F64X2_SQRT => map(a, W64) { x => f64_sqrt(x) },
+        F64X2_CEIL => map(a, W64) { x => f64_ceil(x) },
+        F64X2_FLOOR => map(a, W64) { x => f64_floor(x) },
+        F64X2_TRUNC => map(a, W64) { x => f64_trunc(x) },
+        F64X2_NEAREST => map(a, W64) { x => f64_nearest(x) },
+
+        I32X4_TRUNC_SAT_F32X4_S => map(a, W32) { x => i32_trunc_sat_f32_s(x) },
+        I32X4_TRUNC_SAT_F32X4_U => map(a, W32) { x => i32_trunc_sat_f32_u(x) },
+        F32X4_CONVERT_I32X4_S => map(a, W32) { x => f32_convert_i32_s(x) },
+        F32X4_CONVERT_I32X4_U => map(a, W32) { x => f32_convert_i32_u(x) },
+        I32X4_TRUNC_SAT_F64X2_S_ZERO => convert(a, W64, W32, 2) { x => i32_trunc_sat_f64_s(x) },
+        I32X4_TRUNC_SAT_F64X2_U_ZERO => convert(a, W64, W32, 2) { x => i32_trunc_sat_f64_u(x) },
+        F64X2_CONVERT_LOW_I32X4_S => convert(a, W32, W64, 2) { x => f64_convert_i32_s(x) },
+        F64X2_CONVERT_LOW_I32X4_U => convert(a, W32, W64, 2) { x => f64_convert_i32_u(x) },
+        F32X4_DEMOTE_F64X2_ZERO => convert(a, W64, W32, 2) { x => f32_demote_f64(x) },
+        F64X2_PROMOTE_LOW_F32X4 => convert(a, W32, W64, 2) { x => f64_promote_f32(x) },
+        _ => a,
+    }
+}
+
+// ── V × V → V ───────────────────────────────────────────────────────────
+
+pub fn simd_bin(op: u32, a: V128, b: V128) -> V128 {
+    match op {
+        V128_AND => V128 { lo: a.lo & b.lo, hi: a.hi & b.hi },
+        V128_ANDNOT => V128 { lo: a.lo & (b.lo ^ ALL_ONES), hi: a.hi & (b.hi ^ ALL_ONES) },
+        V128_OR => V128 { lo: a.lo | b.lo, hi: a.hi | b.hi },
+        V128_XOR => V128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi },
+        I8X16_SWIZZLE => swizzle(a, b),
+
+        I8X16_EQ => cmp_lanes(a, b, W8) { _, _, x, y => x == y },
+        I8X16_NE => cmp_lanes(a, b, W8) { _, _, x, y => x != y },
+        I8X16_LT_S => cmp_lanes(a, b, W8) { p, q, _, _ => p < q },
+        I8X16_LT_U => cmp_lanes(a, b, W8) { _, _, x, y => x < y },
+        I8X16_GT_S => cmp_lanes(a, b, W8) { p, q, _, _ => p > q },
+        I8X16_GT_U => cmp_lanes(a, b, W8) { _, _, x, y => x > y },
+        I8X16_LE_S => cmp_lanes(a, b, W8) { p, q, _, _ => p <= q },
+        I8X16_LE_U => cmp_lanes(a, b, W8) { _, _, x, y => x <= y },
+        I8X16_GE_S => cmp_lanes(a, b, W8) { p, q, _, _ => p >= q },
+        I8X16_GE_U => cmp_lanes(a, b, W8) { _, _, x, y => x >= y },
+        I16X8_EQ => cmp_lanes(a, b, W16) { _, _, x, y => x == y },
+        I16X8_NE => cmp_lanes(a, b, W16) { _, _, x, y => x != y },
+        I16X8_LT_S => cmp_lanes(a, b, W16) { p, q, _, _ => p < q },
+        I16X8_LT_U => cmp_lanes(a, b, W16) { _, _, x, y => x < y },
+        I16X8_GT_S => cmp_lanes(a, b, W16) { p, q, _, _ => p > q },
+        I16X8_GT_U => cmp_lanes(a, b, W16) { _, _, x, y => x > y },
+        I16X8_LE_S => cmp_lanes(a, b, W16) { p, q, _, _ => p <= q },
+        I16X8_LE_U => cmp_lanes(a, b, W16) { _, _, x, y => x <= y },
+        I16X8_GE_S => cmp_lanes(a, b, W16) { p, q, _, _ => p >= q },
+        I16X8_GE_U => cmp_lanes(a, b, W16) { _, _, x, y => x >= y },
+        I32X4_EQ => cmp_lanes(a, b, W32) { _, _, x, y => x == y },
+        I32X4_NE => cmp_lanes(a, b, W32) { _, _, x, y => x != y },
+        I32X4_LT_S => cmp_lanes(a, b, W32) { p, q, _, _ => p < q },
+        I32X4_LT_U => cmp_lanes(a, b, W32) { _, _, x, y => x < y },
+        I32X4_GT_S => cmp_lanes(a, b, W32) { p, q, _, _ => p > q },
+        I32X4_GT_U => cmp_lanes(a, b, W32) { _, _, x, y => x > y },
+        I32X4_LE_S => cmp_lanes(a, b, W32) { p, q, _, _ => p <= q },
+        I32X4_LE_U => cmp_lanes(a, b, W32) { _, _, x, y => x <= y },
+        I32X4_GE_S => cmp_lanes(a, b, W32) { p, q, _, _ => p >= q },
+        I32X4_GE_U => cmp_lanes(a, b, W32) { _, _, x, y => x >= y },
+        I64X2_EQ => cmp_lanes(a, b, W64) { _, _, x, y => x == y },
+        I64X2_NE => cmp_lanes(a, b, W64) { _, _, x, y => x != y },
+        I64X2_LT_S => cmp_lanes(a, b, W64) { p, q, _, _ => p < q },
+        I64X2_GT_S => cmp_lanes(a, b, W64) { p, q, _, _ => p > q },
+        I64X2_LE_S => cmp_lanes(a, b, W64) { p, q, _, _ => p <= q },
+        I64X2_GE_S => cmp_lanes(a, b, W64) { p, q, _, _ => p >= q },
+
+        F32X4_EQ => fcmp(a, b, W32) { x, y => f32_eq(x, y) },
+        F32X4_NE => fcmp(a, b, W32) { x, y => f32_ne(x, y) },
+        F32X4_LT => fcmp(a, b, W32) { x, y => f32_lt(x, y) },
+        F32X4_GT => fcmp(a, b, W32) { x, y => f32_gt(x, y) },
+        F32X4_LE => fcmp(a, b, W32) { x, y => f32_le(x, y) },
+        F32X4_GE => fcmp(a, b, W32) { x, y => f32_ge(x, y) },
+        F64X2_EQ => fcmp(a, b, W64) { x, y => f64_eq(x, y) },
+        F64X2_NE => fcmp(a, b, W64) { x, y => f64_ne(x, y) },
+        F64X2_LT => fcmp(a, b, W64) { x, y => f64_lt(x, y) },
+        F64X2_GT => fcmp(a, b, W64) { x, y => f64_gt(x, y) },
+        F64X2_LE => fcmp(a, b, W64) { x, y => f64_le(x, y) },
+        F64X2_GE => fcmp(a, b, W64) { x, y => f64_ge(x, y) },
+
+        I8X16_NARROW_I16X8_S => narrow(a, b, W16, .Signed),
+        I8X16_NARROW_I16X8_U => narrow(a, b, W16, .Unsigned),
+        I16X8_NARROW_I32X4_S => narrow(a, b, W32, .Signed),
+        I16X8_NARROW_I32X4_U => narrow(a, b, W32, .Unsigned),
+
+        I8X16_ADD => zip(a, b, W8) { x, y => x + y },
+        I8X16_SUB => zip(a, b, W8) { x, y => x.wrapping_sub(y) },
+        I8X16_ADD_SAT_S => sat_s(a, b, W8, .Plus),
+        I8X16_ADD_SAT_U => sat_u(a, b, W8, .Plus),
+        I8X16_SUB_SAT_S => sat_s(a, b, W8, .Minus),
+        I8X16_SUB_SAT_U => sat_u(a, b, W8, .Minus),
+        I8X16_MIN_S => zip(a, b, W8) { x, y => if sx(x, W8) < sx(y, W8) { x } else { y } },
+        I8X16_MIN_U => zip(a, b, W8) { x, y => std.num.min(x, y) },
+        I8X16_MAX_S => zip(a, b, W8) { x, y => if sx(x, W8) > sx(y, W8) { x } else { y } },
+        I8X16_MAX_U => zip(a, b, W8) { x, y => std.num.max(x, y) },
+        I8X16_AVGR_U => zip(a, b, W8) { x, y => (x + y + 1) >> 1 },
+
+        I16X8_ADD => zip(a, b, W16) { x, y => x + y },
+        I16X8_SUB => zip(a, b, W16) { x, y => x.wrapping_sub(y) },
+        I16X8_MUL => zip(a, b, W16) { x, y => x * y },
+        I16X8_ADD_SAT_S => sat_s(a, b, W16, .Plus),
+        I16X8_ADD_SAT_U => sat_u(a, b, W16, .Plus),
+        I16X8_SUB_SAT_S => sat_s(a, b, W16, .Minus),
+        I16X8_SUB_SAT_U => sat_u(a, b, W16, .Minus),
+        I16X8_MIN_S => zip(a, b, W16) { x, y => if sx(x, W16) < sx(y, W16) { x } else { y } },
+        I16X8_MIN_U => zip(a, b, W16) { x, y => std.num.min(x, y) },
+        I16X8_MAX_S => zip(a, b, W16) { x, y => if sx(x, W16) > sx(y, W16) { x } else { y } },
+        I16X8_MAX_U => zip(a, b, W16) { x, y => std.num.max(x, y) },
+        I16X8_AVGR_U => zip(a, b, W16) { x, y => (x + y + 1) >> 1 },
+        I16X8_Q15MULR_SAT_S => zip(a, b, W16) { x, y => q15mulr(x, y) },
+        I16X8_EXTMUL_LOW_I8X16_S => extmul(a, b, W8, .Low, .Signed),
+        I16X8_EXTMUL_HIGH_I8X16_S => extmul(a, b, W8, .High, .Signed),
+        I16X8_EXTMUL_LOW_I8X16_U => extmul(a, b, W8, .Low, .Unsigned),
+        I16X8_EXTMUL_HIGH_I8X16_U => extmul(a, b, W8, .High, .Unsigned),
+
+        I32X4_ADD => zip(a, b, W32) { x, y => x + y },
+        I32X4_SUB => zip(a, b, W32) { x, y => x.wrapping_sub(y) },
+        I32X4_MUL => zip(a, b, W32) { x, y => x * y },
+        I32X4_MIN_S => zip(a, b, W32) { x, y => if sx(x, W32) < sx(y, W32) { x } else { y } },
+        I32X4_MIN_U => zip(a, b, W32) { x, y => std.num.min(x, y) },
+        I32X4_MAX_S => zip(a, b, W32) { x, y => if sx(x, W32) > sx(y, W32) { x } else { y } },
+        I32X4_MAX_U => zip(a, b, W32) { x, y => std.num.max(x, y) },
+        I32X4_DOT_I16X8_S => dot(a, b),
+        I32X4_EXTMUL_LOW_I16X8_S => extmul(a, b, W16, .Low, .Signed),
+        I32X4_EXTMUL_HIGH_I16X8_S => extmul(a, b, W16, .High, .Signed),
+        I32X4_EXTMUL_LOW_I16X8_U => extmul(a, b, W16, .Low, .Unsigned),
+        I32X4_EXTMUL_HIGH_I16X8_U => extmul(a, b, W16, .High, .Unsigned),
+
+        I64X2_ADD => zip(a, b, W64) { x, y => x.wrapping_add(y) },
+        I64X2_SUB => zip(a, b, W64) { x, y => x.wrapping_sub(y) },
+        I64X2_MUL => zip(a, b, W64) { x, y => x.wrapping_mul(y) },
+        I64X2_EXTMUL_LOW_I32X4_S => extmul(a, b, W32, .Low, .Signed),
+        I64X2_EXTMUL_HIGH_I32X4_S => extmul(a, b, W32, .High, .Signed),
+        I64X2_EXTMUL_LOW_I32X4_U => extmul(a, b, W32, .Low, .Unsigned),
+        I64X2_EXTMUL_HIGH_I32X4_U => extmul(a, b, W32, .High, .Unsigned),
+
+        F32X4_ADD => zip(a, b, W32) { x, y => f32_add(x, y) },
+        F32X4_SUB => zip(a, b, W32) { x, y => f32_sub(x, y) },
+        F32X4_MUL => zip(a, b, W32) { x, y => f32_mul(x, y) },
+        F32X4_DIV => zip(a, b, W32) { x, y => f32_div(x, y) },
+        F32X4_MIN => zip(a, b, W32) { x, y => f32_min(x, y) },
+        F32X4_MAX => zip(a, b, W32) { x, y => f32_max(x, y) },
+        F32X4_PMIN => zip(a, b, W32) { x, y => if f32_lt(y, x) != 0 { y } else { x } },
+        F32X4_PMAX => zip(a, b, W32) { x, y => if f32_lt(x, y) != 0 { y } else { x } },
+        F64X2_ADD => zip(a, b, W64) { x, y => f64_add(x, y) },
+        F64X2_SUB => zip(a, b, W64) { x, y => f64_sub(x, y) },
+        F64X2_MUL => zip(a, b, W64) { x, y => f64_mul(x, y) },
+        F64X2_DIV => zip(a, b, W64) { x, y => f64_div(x, y) },
+        F64X2_MIN => zip(a, b, W64) { x, y => f64_min(x, y) },
+        F64X2_MAX => zip(a, b, W64) { x, y => f64_max(x, y) },
+        F64X2_PMIN => zip(a, b, W64) { x, y => if f64_lt(y, x) != 0 { y } else { x } },
+        F64X2_PMAX => zip(a, b, W64) { x, y => if f64_lt(x, y) != 0 { y } else { x } },
+        _ => a,
+    }
+}
+
+// Byte i of the result is a[b[i]], or 0 when b[i] is out of range.
+priv fn swizzle(a: V128, b: V128) -> V128 {
+    let r = V128_ZERO
+    for i in 0..LANES_8 {
+        let k = lane(b, W8, i)
+        if k < LANES_8 {
+            r = set_lane(r, W8, i, lane(a, W8, k))
+        }
+    }
+    r
+}
+
+/// Byte i of the result is byte `mask[i]` of a ++ b.
+pub fn shuffle(a: V128, b: V128, mask: V128) -> V128 {
+    let r = V128_ZERO
+    for i in 0..LANES_8 {
+        let k = lane(mask, W8, i)
+        let x = if k < LANES_8 { lane(a, W8, k) } else { lane(b, W8, k - LANES_8) }
+        r = set_lane(r, W8, i, x)
+    }
+    r
+}
+
+pub fn bitselect(a: V128, b: V128, c: V128) -> V128 {
+    V128 { lo: (a.lo & c.lo) | (b.lo & (c.lo ^ ALL_ONES)), hi: (a.hi & c.hi) | (b.hi & (c.hi ^ ALL_ONES)) }
+}
+
+// ── Shifts: V × i32 → V ─────────────────────────────────────────────────
+
+pub fn simd_shift(op: u32, a: V128, n: u64) -> V128 {
+    match op {
+        I8X16_SHL => shl(a, W8, n),
+        I8X16_SHR_S => shr(a, W8, n, .Signed),
+        I8X16_SHR_U => shr(a, W8, n, .Unsigned),
+        I16X8_SHL => shl(a, W16, n),
+        I16X8_SHR_S => shr(a, W16, n, .Signed),
+        I16X8_SHR_U => shr(a, W16, n, .Unsigned),
+        I32X4_SHL => shl(a, W32, n),
+        I32X4_SHR_S => shr(a, W32, n, .Signed),
+        I32X4_SHR_U => shr(a, W32, n, .Unsigned),
+        I64X2_SHL => shl(a, W64, n),
+        I64X2_SHR_S => shr(a, W64, n, .Signed),
+        I64X2_SHR_U => shr(a, W64, n, .Unsigned),
+        _ => a,
+    }
+}
+
+// The shift count is taken modulo the lane width.
+priv fn shl(a: V128, bits: u64, n: u64) -> V128 {
+    let k = n % bits
+    map(a, bits) { x => x << k }
+}
+
+priv fn shr(a: V128, bits: u64, n: u64, e: Ext) -> V128 {
+    let k = n % bits
+    map(a, bits) { x =>
+        if e == .Signed { (sx(x, bits) >> k.to_i64()).to_u64() } else { x >> k }
+    }
+}
+
+// ── Scalar in, scalar out ───────────────────────────────────────────────
+
+/// `splat`: a scalar copied to every lane.
+pub fn simd_splat(op: u32, x: u64) -> V128 {
+    match op {
+        I8X16_SPLAT => splat(W8, x),
+        I16X8_SPLAT => splat(W16, x),
+        I32X4_SPLAT => splat(W32, x),
+        F32X4_SPLAT => splat(W32, x),
+        _ => splat(W64, x),
+    }
+}
+
+/// `any_true`, `all_true` and `bitmask`: an i32.
+pub fn simd_test(op: u32, a: V128) -> u64 {
+    match op {
+        V128_ANY_TRUE => if a.lo != 0 || a.hi != 0 { 1 } else { 0 },
+        I8X16_ALL_TRUE => all_true(a, W8),
+        I16X8_ALL_TRUE => all_true(a, W16),
+        I32X4_ALL_TRUE => all_true(a, W32),
+        I64X2_ALL_TRUE => all_true(a, W64),
+        I8X16_BITMASK => bitmask(a, W8),
+        I16X8_BITMASK => bitmask(a, W16),
+        I32X4_BITMASK => bitmask(a, W32),
+        _ => bitmask(a, W64),
+    }
+}
+
+priv fn all_true(a: V128, bits: u64) -> u64 {
+    for i in 0..lanes(bits) {
+        if lane(a, bits, i) == 0 {
+            return 0
+        }
+    }
+    1
+}
+
+priv fn bitmask(a: V128, bits: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..lanes(bits) {
+        r |= (lane(a, bits, i) >> (bits - 1)) << i
+    }
+    r
+}
+
+/// `extract_lane`: an i32, i64, f32 or f64.
+pub fn simd_extract(op: u32, a: V128, i: u64) -> u64 {
+    match op {
+        I8X16_EXTRACT_LANE_S => unsx(sx(lane(a, W8, i), W8), W32),
+        I8X16_EXTRACT_LANE_U => lane(a, W8, i),
+        I16X8_EXTRACT_LANE_S => unsx(sx(lane(a, W16, i), W16), W32),
+        I16X8_EXTRACT_LANE_U => lane(a, W16, i),
+        I32X4_EXTRACT_LANE => lane(a, W32, i),
+        F32X4_EXTRACT_LANE => lane(a, W32, i),
+        _ => lane(a, W64, i),
+    }
+}
+
+pub fn simd_replace(op: u32, a: V128, x: u64, i: u64) -> V128 {
+    set_lane(a, lane_bits(op), i, x)
+}
+
+/// The lane width an extract, replace, lane load or lane store works on.
+pub fn lane_bits(op: u32) -> u64 {
+    match op {
+        I8X16_EXTRACT_LANE_S | I8X16_EXTRACT_LANE_U | I8X16_REPLACE_LANE => W8,
+        V128_LOAD8_LANE | V128_STORE8_LANE => W8,
+        I16X8_EXTRACT_LANE_S | I16X8_EXTRACT_LANE_U | I16X8_REPLACE_LANE => W16,
+        V128_LOAD16_LANE | V128_STORE16_LANE => W16,
+        I32X4_EXTRACT_LANE | I32X4_REPLACE_LANE | F32X4_EXTRACT_LANE | F32X4_REPLACE_LANE => W32,
+        V128_LOAD32_LANE | V128_STORE32_LANE => W32,
+        _ => W64,
+    }
+}
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// Bytes a vector load reads.
+pub fn load_size(op: u32) -> u64 {
+    match op {
+        V128_LOAD => 16,
+        V128_LOAD8_SPLAT => 1,
+        V128_LOAD16_SPLAT => 2,
+        V128_LOAD32_SPLAT | V128_LOAD32_ZERO => 4,
+        _ => 8,
+    }
+}
+
+/// The vector a load builds from `x`, the first `load_size` bytes it read.
+pub fn load_vec(op: u32, x: u64) -> V128 {
+    let v = V128 { lo: x, hi: 0 }
+    match op {
+        V128_LOAD8X8_S => extend(v, W8, .Low, .Signed),
+        V128_LOAD8X8_U => extend(v, W8, .Low, .Unsigned),
+        V128_LOAD16X4_S => extend(v, W16, .Low, .Signed),
+        V128_LOAD16X4_U => extend(v, W16, .Low, .Unsigned),
+        V128_LOAD32X2_S => extend(v, W32, .Low, .Signed),
+        V128_LOAD32X2_U => extend(v, W32, .Low, .Unsigned),
+        V128_LOAD8_SPLAT => splat(W8, x),
+        V128_LOAD16_SPLAT => splat(W16, x),
+        V128_LOAD32_SPLAT => splat(W32, x),
+        V128_LOAD64_SPLAT => splat(W64, x),
+        _ => v,
+    }
+}
+
+pub fn lane_of(a: V128, bits: u64, i: u64) -> u64 { lane(a, bits, i) }

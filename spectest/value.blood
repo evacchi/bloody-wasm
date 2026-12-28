@@ -17,6 +17,8 @@ const F64_CANONICAL: u64 = 0x7ff8_0000_0000_0000
 const F64_EXP: u64 = 0x7ff0_0000_0000_0000
 const F64_QUIET: u64 = 0x0008_0000_0000_0000
 const LOW32: u64 = 0xffff_ffff
+const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
+const V128: str = "v128"
 
 priv fn parse_bits(text: str) -> u64 fails { Mismatch } {
     std.num.parse_u64(text) catch {
@@ -32,38 +34,108 @@ priv fn ref_bits(text: str) -> u64 fails { Mismatch } {
     parse_bits(text)? + 1
 }
 
-priv fn arg_value(v: std.json.Cursor) -> u64 fails { std.json.Bad, Mismatch, Unsupported } {
+// Pushes an argument's slots: one, or two for a v128.
+priv fn arg_values(v: std.json.Cursor, mut out: Vec<u64>) fails { std.json.Bad, Mismatch } {
     let ty = v.str_or("type", "")?
-    if ty == "v128" {
-        fail Unsupported { what: SKIP_V128 }
+    if ty == V128 {
+        let (lo, hi) = v128_bits(v)?
+        out.push(lo)
+        out.push(hi)
+        return
     }
     let text = v.str_or("value", "")?
     if ty == "externref" || ty == "funcref" {
-        return ref_bits(text)?
+        out.push(ref_bits(text)?)
+        return
     }
-    parse_bits(text)?
+    out.push(parse_bits(text)?)
 }
 
-priv fn check_results(expected: std.json.Cursor, got: Vec<u64>) fails { std.json.Bad, Mismatch, Unsupported } {
+// Lane width of a v128's `lane_type`.
+priv fn lane_bits(v: std.json.Cursor) -> u64 fails { std.json.Bad, Mismatch } {
+    let t = v.str_or("lane_type", "")?
+    if t == "i8" {
+        return 8
+    }
+    if t == "i16" {
+        return 16
+    }
+    if t == "i32" || t == "f32" {
+        return 32
+    }
+    if t == "i64" || t == "f64" {
+        return 64
+    }
+    fail mismatch("bad lane type $t")
+}
+
+// A v128 literal's halves; lanes are little-endian.
+priv fn v128_bits(v: std.json.Cursor) -> (u64, u64) fails { std.json.Bad, Mismatch } {
+    let bits = lane_bits(v)?
+    let mask = if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let at: u64 = 0
+    let list = v.field("value")?
+    while list.next_elem()? is .Some(e) {
+        let x = parse_bits(e.as_str()?)? & mask
+        if at < 64 {
+            lo |= x << at
+        } else {
+            hi |= x << (at - 64)
+        }
+        at += bits
+    }
+    (lo, hi)
+}
+
+priv fn check_results(expected: std.json.Cursor, got: Vec<u64>) fails { std.json.Bad, Mismatch } {
     let it = expected
     let i: u64 = 0
     while it.next_elem()? is .Some(e) {
-        if i >= got.len() {
-            fail mismatch("got ${got.len()} results")
+        let wide = e.str_or("type", "")? == V128
+        let need: u64 = if wide { 2 } else { 1 }
+        if i + need > got.len() {
+            fail mismatch("got ${got.len()} result slots")
         }
-        check_value(e, got[i])?
-        i += 1
+        if wide {
+            check_v128(e, got[i], got[i + 1])?
+        } else {
+            check_value(e, got[i])?
+        }
+        i += need
     }
     if i != got.len() {
-        fail mismatch("got ${got.len()} results, want $i")
+        fail mismatch("got ${got.len()} result slots, want $i")
     }
 }
 
-priv fn check_value(e: std.json.Cursor, got: u64) fails { std.json.Bad, Mismatch, Unsupported } {
-    let ty = e.str_or("type", "")?
-    if ty == "v128" {
-        fail Unsupported { what: SKIP_V128 }
+// Lane by lane: float lanes may expect a NaN pattern.
+priv fn check_v128(e: std.json.Cursor, lo: u64, hi: u64) fails { std.json.Bad, Mismatch } {
+    let bits = lane_bits(e)?
+    let float = e.str_or("lane_type", "")?.starts_with("f")
+    let mask = if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
+    let at: u64 = 0
+    let list = e.field("value")?
+    while list.next_elem()? is .Some(l) {
+        let want = l.as_str()?
+        let got = if at < 64 { (lo >> at) & mask } else { (hi >> (at - 64)) & mask }
+        let ok = if float && bits == 32 {
+            f32_matches(want, got)?
+        } else if float {
+            f64_matches(want, got)?
+        } else {
+            got == parse_bits(want)? & mask
+        }
+        if !ok {
+            fail mismatch("lane ${at / bits}: got $got, want $want")
+        }
+        at += bits
     }
+}
+
+priv fn check_value(e: std.json.Cursor, got: u64) fails { std.json.Bad, Mismatch } {
+    let ty = e.str_or("type", "")?
     let text = e.opt_str("value")?
     if ty == "funcref" && text.is_none() {
         if got == 0 {

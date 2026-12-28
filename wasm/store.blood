@@ -229,10 +229,10 @@ pub fn Store.add_host_func(mut s: Store, ft: FuncType, id: u64) -> Extern {
         kind: .Host,
         ty,
         entry: 0,
-        params: ft.params.len().to_u32(),
+        params: widths(ft.params),
         locals: 0,
         frame: 0,
-        results: ft.results.len().to_u32(),
+        results: widths(ft.results),
         mem: NO_MEMORY,
         host: id,
     })
@@ -249,13 +249,27 @@ pub fn Store.add_memory(mut s: Store, l: Limits) -> Extern {
     .Memory((s.st.mems.len() - 1).to_u32())
 }
 
+/// A v128 global's high half is 0; set it with `global_set_hi`.
 pub fn Store.add_global(mut s: Store, t: GlobalType, v: u64) -> Extern {
-    s.st.globals.push(v)
-    s.st.global_types.push(t)
-    .Global((s.st.globals.len() - 1).to_u32())
+    let g = s.st.globals.len().to_u32()
+    push_global(mut s.st, t, v, 0)
+    .Global(g)
+}
+
+// A v128 global takes two entries, both with its type.
+priv fn push_global(mut st: State, t: GlobalType, lo: u64, hi: u64) {
+    st.globals.push(lo)
+    st.global_types.push(t)
+    if t.val == .V128 {
+        st.globals.push(hi)
+        st.global_types.push(t)
+    }
 }
 
 pub fn Store.global_get(s: Store, g: u32) -> u64 { s.st.globals[g] }
+
+/// The high half of a v128 global.
+pub fn Store.global_get_hi(s: Store, g: u32) -> u64 { s.st.globals[g + 1] }
 
 pub fn Store.global_type(s: Store, g: u32) -> GlobalType { s.st.global_types[g] }
 
@@ -371,10 +385,10 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         s.st.mems.push(Memory.new(l))
     }
     for g in m.globals {
-        let v = s.eval(r, g.init)
+        let lo = s.eval(r, g.init)
+        let hi = s.eval_hi(r, g.init)
         r.globals.push(s.st.globals.len().to_u32())
-        s.st.globals.push(v)
-        s.st.global_types.push(g.ty)
+        push_global(mut s.st, g.ty, lo, hi)
     }
     for e in m.elems {
         let refs: Vec<u64> = []
@@ -471,6 +485,18 @@ priv fn Store.eval(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> u64 {
     }
 }
 
+// The high half of a v128 constant expression; 0 for other types.
+priv fn Store.eval_hi(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> u64 {
+    match expr[0] {
+        .V128 { hi, .. } => hi,
+        .GlobalGet(g) => {
+            let at = r.globals[g]
+            if s.st.global_types[at].val == .V128 { s.st.globals[at + 1] } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
 // Rewrites module-local indices to store addresses and branch targets to absolute op indices.
 priv fn relocate(op: Op, r: Reloc) -> Op {
     let b = r.base
@@ -483,6 +509,8 @@ priv fn relocate(op: Op, r: Reloc) -> Op {
         .CallIndirect { ty, table, idx, base } => .CallIndirect { ty: r.types[ty], table: r.tables[table], idx, base },
         .GlobalGet { d, g } => .GlobalGet { d, g: r.globals[g] },
         .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },
+        .GlobalGet2 { d, g } => .GlobalGet2 { d, g: r.globals[g] },
+        .GlobalSet2 { g, s } => .GlobalSet2 { g: r.globals[g], s },
         .RefFunc { d, f } => .RefFunc { d, f: r.funcs[f] },
         .TableGet { d, table, idx } => .TableGet { d, table: r.tables[table], idx },
         .TableSet { table, idx, v } => .TableSet { table: r.tables[table], idx, v },

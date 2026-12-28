@@ -616,6 +616,17 @@ priv fn Fc.select(mut c: Fc, typed: Option<ValType>) fails { ValidateError } {
     let d = c.next_slot()
     c.push_at(ty, d)
     c.emit(.Select { d, a: a.slot, b: b.slot, c: cond })
+    if ty is .Some(.V128) {
+        c.emit(.Select { d: d + 1, a: a.slot + 1, b: b.slot + 1, c: cond })
+    }
+}
+
+// Copies a value of type `t` between slots: two for a v128.
+priv fn Fc.copy_val(mut c: Fc, t: ValType, d: u32, a: u32) {
+    c.emit(.Copy(Un { d, a }))
+    if t == .V128 {
+        c.emit(.Copy(Un { d: d + 1, a: a + 1 }))
+    }
 }
 
 // ── The instruction switch ──────────────────────────────────────────────
@@ -669,24 +680,28 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
         0x20 => {
             let x = c.local()?
             let d = c.push(c.local_types[x])
-            c.emit(.Copy(Un { d, a: c.local_slots[x] }))
+            c.copy_val(c.local_types[x], d, c.local_slots[x])
         }
         0x21 => {
             let x = c.local()?
             let a = c.pop(c.local_types[x])?
-            c.emit(.Copy(Un { d: c.local_slots[x], a }))
+            c.copy_val(c.local_types[x], c.local_slots[x], a)
         }
         0x22 => {
             let x = c.local()?
             let a = c.pop(c.local_types[x])?
             c.push_at(.Some(c.local_types[x]), a)
-            c.emit(.Copy(Un { d: c.local_slots[x], a }))
+            c.copy_val(c.local_types[x], c.local_slots[x], a)
         }
         0x23 => {
             let g = c.r.u32()?
             let gt = c.global(env, g)?
             let d = c.push(gt.val)
-            c.emit(.GlobalGet { d, g })
+            if gt.val == .V128 {
+                c.emit(.GlobalGet2 { d, g })
+            } else {
+                c.emit(.GlobalGet { d, g })
+            }
         }
         0x24 => {
             let g = c.r.u32()?
@@ -695,7 +710,11 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
                 fail c.invalid("global is immutable")
             }
             let s = c.pop(gt.val)?
-            c.emit(.GlobalSet { g, s })
+            if gt.val == .V128 {
+                c.emit(.GlobalSet2 { g, s })
+            } else {
+                c.emit(.GlobalSet { g, s })
+            }
         }
         0x25 => {
             let t = c.r.u32()?
@@ -936,6 +955,7 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
         }
 
         0xfc => misc(mut c, env)?,
+        0xfd => simd(mut c, env)?,
         _ => fail c.r.fail("illegal opcode"),
     }
 }
@@ -1077,4 +1097,393 @@ priv fn need_elem(c: Fc, env: Env, elem: u32) -> ValType fails { ValidateError }
         fail c.invalid("unknown elem segment $elem")
     }
     env.elems[elem]
+}
+
+// ── SIMD (0xFD prefix) ──────────────────────────────────────────────────
+
+// Lane counts and natural alignment exponents of the vector ops.
+const LANES_I8: u32 = 16
+const LANES_I16: u32 = 8
+const LANES_I32: u32 = 4
+const LANES_I64: u32 = 2
+const SHUFFLE_LANES: u32 = 32
+const V128_ALIGN: u32 = 4
+const V128_BYTES: u64 = 16
+
+/// How a SIMD op uses the operand stack.
+@derive(Copy, Eq)
+priv enum Shape {
+    /// v128 → v128
+    Un
+    /// v128 v128 → v128
+    Bin
+    /// v128 i32 → v128
+    Shift
+    /// v128 → i32
+    Test
+}
+
+priv fn shape(op: u32) -> Option<Shape> {
+    match op {
+        V128_NOT
+        | F32X4_DEMOTE_F64X2_ZERO
+        | F64X2_PROMOTE_LOW_F32X4
+        | I8X16_ABS
+        | I8X16_NEG
+        | I8X16_POPCNT
+        | F32X4_CEIL
+        | F32X4_FLOOR
+        | F32X4_TRUNC
+        | F32X4_NEAREST
+        | F64X2_CEIL
+        | F64X2_FLOOR
+        | F64X2_TRUNC
+        | I16X8_EXTADD_PAIRWISE_I8X16_S
+        | I16X8_EXTADD_PAIRWISE_I8X16_U
+        | I32X4_EXTADD_PAIRWISE_I16X8_S
+        | I32X4_EXTADD_PAIRWISE_I16X8_U
+        | I16X8_ABS
+        | I16X8_NEG
+        | I16X8_EXTEND_LOW_I8X16_S
+        | I16X8_EXTEND_HIGH_I8X16_S
+        | I16X8_EXTEND_LOW_I8X16_U
+        | I16X8_EXTEND_HIGH_I8X16_U
+        | F64X2_NEAREST
+        | I32X4_ABS
+        | I32X4_NEG
+        | I32X4_EXTEND_LOW_I16X8_S
+        | I32X4_EXTEND_HIGH_I16X8_S
+        | I32X4_EXTEND_LOW_I16X8_U
+        | I32X4_EXTEND_HIGH_I16X8_U
+        | I64X2_ABS
+        | I64X2_NEG
+        | I64X2_EXTEND_LOW_I32X4_S
+        | I64X2_EXTEND_HIGH_I32X4_S
+        | I64X2_EXTEND_LOW_I32X4_U
+        | I64X2_EXTEND_HIGH_I32X4_U
+        | F32X4_ABS
+        | F32X4_NEG
+        | F32X4_SQRT
+        | F64X2_ABS
+        | F64X2_NEG
+        | F64X2_SQRT
+        | I32X4_TRUNC_SAT_F32X4_S
+        | I32X4_TRUNC_SAT_F32X4_U
+        | F32X4_CONVERT_I32X4_S
+        | F32X4_CONVERT_I32X4_U
+        | I32X4_TRUNC_SAT_F64X2_S_ZERO
+        | I32X4_TRUNC_SAT_F64X2_U_ZERO
+        | F64X2_CONVERT_LOW_I32X4_S
+        | F64X2_CONVERT_LOW_I32X4_U => .Some(.Un),
+        I8X16_SWIZZLE
+        | I8X16_EQ
+        | I8X16_NE
+        | I8X16_LT_S
+        | I8X16_LT_U
+        | I8X16_GT_S
+        | I8X16_GT_U
+        | I8X16_LE_S
+        | I8X16_LE_U
+        | I8X16_GE_S
+        | I8X16_GE_U
+        | I16X8_EQ
+        | I16X8_NE
+        | I16X8_LT_S
+        | I16X8_LT_U
+        | I16X8_GT_S
+        | I16X8_GT_U
+        | I16X8_LE_S
+        | I16X8_LE_U
+        | I16X8_GE_S
+        | I16X8_GE_U
+        | I32X4_EQ
+        | I32X4_NE
+        | I32X4_LT_S
+        | I32X4_LT_U
+        | I32X4_GT_S
+        | I32X4_GT_U
+        | I32X4_LE_S
+        | I32X4_LE_U
+        | I32X4_GE_S
+        | I32X4_GE_U
+        | F32X4_EQ
+        | F32X4_NE
+        | F32X4_LT
+        | F32X4_GT
+        | F32X4_LE
+        | F32X4_GE
+        | F64X2_EQ
+        | F64X2_NE
+        | F64X2_LT
+        | F64X2_GT
+        | F64X2_LE
+        | F64X2_GE
+        | V128_AND
+        | V128_ANDNOT
+        | V128_OR
+        | V128_XOR
+        | I8X16_NARROW_I16X8_S
+        | I8X16_NARROW_I16X8_U
+        | I8X16_ADD
+        | I8X16_ADD_SAT_S
+        | I8X16_ADD_SAT_U
+        | I8X16_SUB
+        | I8X16_SUB_SAT_S
+        | I8X16_SUB_SAT_U
+        | I8X16_MIN_S
+        | I8X16_MIN_U
+        | I8X16_MAX_S
+        | I8X16_MAX_U
+        | I8X16_AVGR_U
+        | I16X8_Q15MULR_SAT_S
+        | I16X8_NARROW_I32X4_S
+        | I16X8_NARROW_I32X4_U
+        | I16X8_ADD
+        | I16X8_ADD_SAT_S
+        | I16X8_ADD_SAT_U
+        | I16X8_SUB
+        | I16X8_SUB_SAT_S
+        | I16X8_SUB_SAT_U
+        | I16X8_MUL
+        | I16X8_MIN_S
+        | I16X8_MIN_U
+        | I16X8_MAX_S
+        | I16X8_MAX_U
+        | I16X8_AVGR_U
+        | I16X8_EXTMUL_LOW_I8X16_S
+        | I16X8_EXTMUL_HIGH_I8X16_S
+        | I16X8_EXTMUL_LOW_I8X16_U
+        | I16X8_EXTMUL_HIGH_I8X16_U
+        | I32X4_ADD
+        | I32X4_SUB
+        | I32X4_MUL
+        | I32X4_MIN_S
+        | I32X4_MIN_U
+        | I32X4_MAX_S
+        | I32X4_MAX_U
+        | I32X4_DOT_I16X8_S
+        | I32X4_EXTMUL_LOW_I16X8_S
+        | I32X4_EXTMUL_HIGH_I16X8_S
+        | I32X4_EXTMUL_LOW_I16X8_U
+        | I32X4_EXTMUL_HIGH_I16X8_U
+        | I64X2_ADD
+        | I64X2_SUB
+        | I64X2_MUL
+        | I64X2_EQ
+        | I64X2_NE
+        | I64X2_LT_S
+        | I64X2_GT_S
+        | I64X2_LE_S
+        | I64X2_GE_S
+        | I64X2_EXTMUL_LOW_I32X4_S
+        | I64X2_EXTMUL_HIGH_I32X4_S
+        | I64X2_EXTMUL_LOW_I32X4_U
+        | I64X2_EXTMUL_HIGH_I32X4_U
+        | F32X4_ADD
+        | F32X4_SUB
+        | F32X4_MUL
+        | F32X4_DIV
+        | F32X4_MIN
+        | F32X4_MAX
+        | F32X4_PMIN
+        | F32X4_PMAX
+        | F64X2_ADD
+        | F64X2_SUB
+        | F64X2_MUL
+        | F64X2_DIV
+        | F64X2_MIN
+        | F64X2_MAX
+        | F64X2_PMIN
+        | F64X2_PMAX => .Some(.Bin),
+        I8X16_SHL
+        | I8X16_SHR_S
+        | I8X16_SHR_U
+        | I16X8_SHL
+        | I16X8_SHR_S
+        | I16X8_SHR_U
+        | I32X4_SHL
+        | I32X4_SHR_S
+        | I32X4_SHR_U
+        | I64X2_SHL
+        | I64X2_SHR_S
+        | I64X2_SHR_U => .Some(.Shift),
+        V128_ANY_TRUE
+        | I8X16_ALL_TRUE
+        | I8X16_BITMASK
+        | I16X8_ALL_TRUE
+        | I16X8_BITMASK
+        | I32X4_ALL_TRUE
+        | I32X4_BITMASK
+        | I64X2_ALL_TRUE
+        | I64X2_BITMASK => .Some(.Test),
+        _ => .None,
+    }
+}
+
+// The scalar type a splat takes, an extract gives or a replace takes; and the lane count.
+priv fn lane_shape(op: u32) -> (ValType, u32) {
+    match op {
+        I8X16_SPLAT | I8X16_EXTRACT_LANE_S | I8X16_EXTRACT_LANE_U | I8X16_REPLACE_LANE => (.I32, LANES_I8),
+        I16X8_SPLAT | I16X8_EXTRACT_LANE_S | I16X8_EXTRACT_LANE_U | I16X8_REPLACE_LANE => (.I32, LANES_I16),
+        I32X4_SPLAT | I32X4_EXTRACT_LANE | I32X4_REPLACE_LANE => (.I32, LANES_I32),
+        I64X2_SPLAT | I64X2_EXTRACT_LANE | I64X2_REPLACE_LANE => (.I64, LANES_I64),
+        F32X4_SPLAT | F32X4_EXTRACT_LANE | F32X4_REPLACE_LANE => (.F32, LANES_I32),
+        _ => (.F64, LANES_I64),
+    }
+}
+
+// Natural alignment exponent of a vector load.
+priv fn load_align(op: u32) -> u32 {
+    match op {
+        V128_LOAD => V128_ALIGN,
+        V128_LOAD8_SPLAT => 0,
+        V128_LOAD16_SPLAT => 1,
+        V128_LOAD32_SPLAT | V128_LOAD32_ZERO => 2,
+        _ => 3,
+    }
+}
+
+// Lane count and natural alignment exponent of a lane load or store.
+priv fn lane_access(op: u32) -> (u32, u32) {
+    match op {
+        V128_LOAD8_LANE | V128_STORE8_LANE => (LANES_I8, 0),
+        V128_LOAD16_LANE | V128_STORE16_LANE => (LANES_I16, 1),
+        V128_LOAD32_LANE | V128_STORE32_LANE => (LANES_I32, 2),
+        _ => (LANES_I64, 3),
+    }
+}
+
+priv fn lane_index(mut c: Fc, lanes: u32) -> u32 fails { DecodeError, ValidateError } {
+    let i = c.r.byte()?.to_u32()
+    if i >= lanes {
+        fail c.invalid("invalid lane index")
+    }
+    i
+}
+
+priv fn simd(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let op = c.r.u32()?
+    if shape(op) is .Some(sh) {
+        simd_lanes(mut c, op, sh)?
+        return
+    }
+
+    match op {
+        V128_CONST => {
+            let lo = c.r.u64_le()?
+            let hi = c.r.u64_le()?
+            let d = c.push(.V128)
+            c.emit(.Const { d, v: lo })
+            c.emit(.Const { d: d + 1, v: hi })
+        }
+        I8X16_SHUFFLE => {
+            let mask = V128_ZERO
+            for i in 0..V128_BYTES {
+                mask = set_byte(mask, i, lane_index(mut c, SHUFFLE_LANES)?)
+            }
+            let b = c.pop(.V128)?
+            let a = c.pop(.V128)?
+            let d = c.push(.V128)
+            c.emit(.VShuffle { d, a, b })
+            c.emit(.Const { d: 0, v: mask.lo })
+            c.emit(.Const { d: 0, v: mask.hi })
+        }
+        V128_BITSELECT => {
+            let m = c.pop(.V128)?
+            let b = c.pop(.V128)?
+            let a = c.pop(.V128)?
+            let d = c.push(.V128)
+            c.emit(.VBitselect { d, a, b, c: m })
+        }
+        I8X16_SPLAT | I16X8_SPLAT | I32X4_SPLAT | I64X2_SPLAT | F32X4_SPLAT | F64X2_SPLAT => {
+            let (t, _) = lane_shape(op)
+            let a = c.pop(t)?
+            let d = c.push(.V128)
+            c.emit(.VSplat { op, d, a })
+        }
+        I8X16_EXTRACT_LANE_S | I8X16_EXTRACT_LANE_U | I16X8_EXTRACT_LANE_S | I16X8_EXTRACT_LANE_U
+        | I32X4_EXTRACT_LANE | I64X2_EXTRACT_LANE | F32X4_EXTRACT_LANE | F64X2_EXTRACT_LANE => {
+            let (t, n) = lane_shape(op)
+            let lane = lane_index(mut c, n)?
+            let a = c.pop(.V128)?
+            let d = c.push(t)
+            c.emit(.VExtract { op, d, a, lane })
+        }
+        I8X16_REPLACE_LANE | I16X8_REPLACE_LANE | I32X4_REPLACE_LANE | I64X2_REPLACE_LANE
+        | F32X4_REPLACE_LANE | F64X2_REPLACE_LANE => {
+            let (t, n) = lane_shape(op)
+            let lane = lane_index(mut c, n)?
+            let b = c.pop(t)?
+            let a = c.pop(.V128)?
+            let _ = c.push(.V128)
+            c.emit(.VReplace { op, a, b, lane })
+        }
+        V128_STORE => {
+            let off = memarg(mut c, env, V128_ALIGN)?
+            let v = c.pop(.V128)?
+            let a = c.pop(.I32)?
+            c.emit(.VStore(St { a, v, off }))
+        }
+        V128_LOAD8_LANE | V128_LOAD16_LANE | V128_LOAD32_LANE | V128_LOAD64_LANE => {
+            let (n, align) = lane_access(op)
+            let off = memarg(mut c, env, align)?
+            let lane = lane_index(mut c, n)?
+            let v = c.pop(.V128)?
+            let a = c.pop(.I32)?
+            let _ = c.push(.V128)
+            c.emit(.VLoadLane { op, a, v, off, lane })
+        }
+        V128_STORE8_LANE | V128_STORE16_LANE | V128_STORE32_LANE | V128_STORE64_LANE => {
+            let (n, align) = lane_access(op)
+            let off = memarg(mut c, env, align)?
+            let lane = lane_index(mut c, n)?
+            let v = c.pop(.V128)?
+            let a = c.pop(.I32)?
+            c.emit(.VStoreLane { op, a, v, off, lane })
+        }
+        _ => {
+            if op > V128_LOAD64_SPLAT && op != V128_LOAD32_ZERO && op != V128_LOAD64_ZERO {
+                fail c.r.fail("illegal opcode")
+            }
+            let off = memarg(mut c, env, load_align(op))?
+            let a = c.pop(.I32)?
+            let d = c.push(.V128)
+            c.emit(.VLoad { op, d, a, off })
+        }
+    }
+}
+
+priv fn simd_lanes(mut c: Fc, op: u32, sh: Shape) fails { ValidateError } {
+    match sh {
+        .Un => {
+            let a = c.pop(.V128)?
+            let d = c.push(.V128)
+            c.emit(.VUn { op, d, a })
+        }
+        .Bin => {
+            let b = c.pop(.V128)?
+            let a = c.pop(.V128)?
+            let d = c.push(.V128)
+            c.emit(.VBin { op, d, a, b })
+        }
+        .Shift => {
+            let b = c.pop(.I32)?
+            let a = c.pop(.V128)?
+            let d = c.push(.V128)
+            c.emit(.VShift { op, d, a, b })
+        }
+        .Test => {
+            let a = c.pop(.V128)?
+            let d = c.push(.I32)
+            c.emit(.VTest { op, d, a })
+        }
+    }
+}
+
+priv fn set_byte(v: V128, i: u64, b: u32) -> V128 {
+    let x = (b & 0xff).to_u64()
+    if i < 8 {
+        return V128 { lo: v.lo | (x << (i * 8)), hi: v.hi }
+    }
+    V128 { lo: v.lo, hi: v.hi | (x << ((i - 8) * 8)) }
 }

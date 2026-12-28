@@ -617,6 +617,7 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .BrTable { idx, count } => a.br_table(pc, idx, count),
         .Return { from, n } => {
             a.copy_slots(from, 0, n)
+            a.drop_from(n)
             a.flush()
             a.spill_below(n)
             a.alu_mem_imm(EXT_ADD, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
@@ -1148,6 +1149,30 @@ priv fn X64.flush(mut a: X64) {
         }
         a.consts[i] = Known { dirty: false, ..k }
     }
+}
+
+// The frame dies at a return, but for its results below `n`: what the
+// cache holds from `n` up needs no store.
+priv fn X64.drop_from(mut a: X64, n: u32) {
+    for i in 0..a.held.len() {
+        if !a.home[i] && a.held[i] != NO_SLOT && a.held[i] >= n {
+            a.dirty[i] = false
+        }
+    }
+    let kept: Vec<Known> = []
+    for k in a.consts {
+        if k.slot < n {
+            kept.push(k)
+        }
+    }
+    a.consts = kept
+    let live: Vec<Alias> = []
+    for x in a.aliases {
+        if x.temp < n {
+            live.push(x)
+        }
+    }
+    a.aliases = live
 }
 
 priv fn X64.forget(mut a: X64) {

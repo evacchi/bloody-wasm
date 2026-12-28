@@ -261,6 +261,94 @@ priv fn Asm.add_lsl(mut a: Asm, rd: u32, rn: u32, rm: u32, shift: u32) {
 }
 
 /// Shifts by an immediate `n` (0 < n < width): lsl, lsr, asr via ubfm/sbfm.
+// Logical ops with a bitmask immediate, N:immr:imms from `logical_imm`.
+const AND_IMM: u32 = 0x1200_0000
+const ORR_IMM: u32 = 0x3200_0000
+const EOR_IMM: u32 = 0x5200_0000
+
+priv fn Asm.logic_imm(mut a: Asm, op: u32, sf: Sf, rd: u32, rn: u32, enc: u32) {
+    a.put(sf_bit(sf) | op | (enc << 10) | (rn << 5) | rd)
+}
+
+/// mvn rd, rm: orn rd, zr, rm
+priv fn Asm.mvn(mut a: Asm, sf: Sf, rd: u32, rm: u32) {
+    a.put(sf_bit(sf) | 0x2a20_0000 | (rm << 16) | (ZR << 5) | rd)
+}
+
+/// The N:immr:imms encoding of `v` as a bitmask immediate at width `sf`:
+/// a rotated run of ones, repeated in elements of 2 to 64 bits.
+//   0xff ─▶ size 32, 8 ones, no rotation ─▶ N 0, immr 0, imms 0b000111
+priv fn logical_imm(sf: Sf, v: u64) -> Option<u32> {
+    let m = mask_of(sf)
+    let x = v & m
+    if x == 0 || x == m {
+        return .None
+    }
+    let imm = if sf == .W { x | (x << 32) } else { x }
+
+    // The smallest element that repeats.
+    let size: u64 = 64
+    loop {
+        let half = size / 2
+        let hm = (1u64 << half) - 1
+        if (imm & hm) != ((imm >> half) & hm) {
+            break
+        }
+        size = half
+        if size == 2 {
+            break
+        }
+    }
+    let em: u64 = if size == 64 { ALL_ONES } else { (1u64 << size) - 1 }
+    let e = imm & em
+
+    // Rotation and run length of the ones in one element.
+    let (rot, ones) = if shifted_mask(e) {
+        let i = ctz64(e)
+        (i, cto64(e >> i))
+    } else {
+        let f = e | (em ^ ALL_ONES)
+        if !shifted_mask(f ^ ALL_ONES) {
+            return .None
+        }
+        let clo = clo64(f)
+        (64 - clo, clo + cto64(f) - (64 - size))
+    }
+    let immr = (size - rot) & (size - 1)
+    let nimms = (((size - 1) ^ ALL_ONES) << 1) | (ones - 1)
+    let n = ((nimms >> 6) & 1) ^ 1
+    .Some(((n << 12) | (immr << 6) | (nimms & 0x3f)).to_u32())
+}
+
+const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
+
+// One run of ones, possibly shifted: 0b0111000.
+priv fn shifted_mask(v: u64) -> bool {
+    if v == 0 {
+        return false
+    }
+    let filled = v | (v - 1)
+    (filled & filled.wrapping_add(1)) == 0
+}
+
+priv fn ctz64(v: u64) -> u64 {
+    let n: u64 = 0
+    while n < 64 && (v >> n) & 1 == 0 {
+        n += 1
+    }
+    n
+}
+
+priv fn cto64(v: u64) -> u64 { ctz64(v ^ ALL_ONES) }
+
+priv fn clo64(v: u64) -> u64 {
+    let n: u64 = 0
+    while n < 64 && (v >> (63 - n)) & 1 == 1 {
+        n += 1
+    }
+    n
+}
+
 priv fn Asm.lsl_imm(mut a: Asm, sf: Sf, rd: u32, rn: u32, n: u32) {
     let w = width(sf)
     a.bfm(UBFM, sf, rd, rn, (w - n) % w, w - 1 - n)
@@ -1895,6 +1983,11 @@ priv fn Asm.bin(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp) {
     if a.const_of(x.b) is .Some(v) && a.bin_imm(sf, x, k, v) {
         return
     }
+    // c op b is b op c for commutative ops.
+    let swapped = wasm.Bin { d: x.d, a: x.b, b: x.a }
+    if commutes(k) && a.const_of(x.a) is .Some(v) && a.bin_imm(sf, swapped, k, v) {
+        return
+    }
     let ra = a.src(x.a, T0)
     let rb = a.src(x.b, T1)
     let rd = a.dst(x.d)
@@ -2083,6 +2176,10 @@ priv fn Asm.bin_imm(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp, v: u64) -> bool {
     let fits = c <= IMM12_MAX.to_u64()
     let neg_fits = neg <= IMM12_MAX.to_u64()
     let shift = k == .Shl || k == .ShrS || k == .ShrU || k == .Rotr || k == .Rotl
+    let logic = k == .And || k == .Or || k == .Xor
+    if logic || (k == .Mul && pow2(c)) {
+        return a.bin_bits(sf, x, k, c)
+    }
     if !(shift || ((k == .Add || k == .Sub) && (fits || neg_fits))) {
         return false
     }
@@ -2105,6 +2202,52 @@ priv fn Asm.bin_imm(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp, v: u64) -> bool {
         _ => {}
     }
     true
+}
+
+// and, orr, eor with a bitmask immediate; xor -1 as mvn; and 0, or -1 and
+// the identities as moves; multiplication by 2^n as a shift.
+priv fn Asm.bin_bits(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp, c: u64) -> bool {
+    let m = mask_of(sf)
+    let enc = logical_imm(sf, c)
+    let special = c == 0 || c == m
+    if k != .Mul && !special && enc.is_none() {
+        return false
+    }
+
+    a.popped(x.b)
+    if (k == .And && c == 0) || (k == .Or && c == m) {
+        a.popped(x.a)
+        a.set_const(x.d, c)
+        return true
+    }
+    let ra = a.src(x.a, T0)
+    let rd = a.dst(x.d)
+    let identity = (k == .And && c == m) || ((k == .Or || k == .Xor) && c == 0)
+    if identity {
+        a.mov(sf, rd, ra)
+        return true
+    }
+    if k == .Xor && c == m {
+        a.mvn(sf, rd, ra)
+        return true
+    }
+    if k == .Mul {
+        a.lsl_imm(sf, rd, ra, ctz64(c).to_u32())
+        return true
+    }
+    let op = match k {
+        .And => AND_IMM,
+        .Or => ORR_IMM,
+        _ => EOR_IMM,
+    }
+    a.logic_imm(op, sf, rd, ra, enc ?? 0)
+    true
+}
+
+priv fn pow2(c: u64) -> bool { c != 0 && (c & (c - 1)) == 0 }
+
+priv fn commutes(k: IntOp) -> bool {
+    k == .Add || k == .Mul || k == .And || k == .Or || k == .Xor
 }
 
 // cmp rn, slot: as cmp or cmn #imm when the slot holds a small constant.

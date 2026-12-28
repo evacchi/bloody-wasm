@@ -1508,6 +1508,11 @@ priv fn X64.bin(mut a: X64, sf: Sf, x: wasm.Bin, k: IntOp) {
     if a.const_of(x.b) is .Some(v) && a.bin_imm(sf, x, k, v) {
         return
     }
+    // c op b is b op c for commutative ops.
+    let swapped = wasm.Bin { d: x.d, a: x.b, b: x.a }
+    if commutes(k) && a.const_of(x.a) is .Some(v) && a.bin_imm(sf, swapped, k, v) {
+        return
+    }
     let ra = a.src(x.a, XT0)
     let rb = a.src(x.b, XT1)
     let rd = a.dst(x.d)
@@ -1936,6 +1941,16 @@ priv fn X64.bin_imm(mut a: X64, sf: Sf, x: wasm.Bin, k: IntOp, v: u64) -> bool {
     let ra = a.src(x.a, XT0)
     let rd = a.dst(x.d)
     let imm = (c & 0xffff_ffff).to_u32()
+    if k == .Xor && c == mask_of(sf) {
+        a.mov(sf, rd, ra)
+        a.f7(F7_NOT, sf, rd)
+        return true
+    }
+    if k == .Mul && pow2(c) {
+        a.mov(sf, rd, ra)
+        a.shift_imm(SH_SHL, sf, rd, ctz64(c).to_u32())
+        return true
+    }
     if k == .Mul {
         a.rr(NO_PRE, sf, 0x69, rd, ra, .IfNeeded)
         a.imm32(imm)

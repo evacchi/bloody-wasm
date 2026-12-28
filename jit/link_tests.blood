@@ -62,3 +62,15 @@ test "a backward call out of reach goes through a veneer" {
 }
 
 priv fn ok2() -> Vec<bool> { [true, true] }
+
+// N:immr:imms of arm64 bitmask immediates, or none.
+test "bitmask immediates encode" {
+    assert logical_imm(.W, 0xff) == Option<u32>.Some(0x007)
+    assert logical_imm(.W, 0xffff_0000) == Option<u32>.Some(0x40f)
+    assert logical_imm(.X, 0x00ff_00ff_00ff_00ff) == Option<u32>.Some(0x027)
+    assert logical_imm(.X, 0xffff_ffff) == Option<u32>.Some(0x101f)
+    assert logical_imm(.X, 1 << 63) == Option<u32>.Some(0x1040)
+    assert logical_imm(.W, 0) == Option<u32>.None
+    assert logical_imm(.W, 0xffff_ffff) == Option<u32>.None
+    assert logical_imm(.X, 5) == Option<u32>.None
+}

@@ -1,11 +1,14 @@
-// Runtime for the arm64 backend: executable memory and the entry stub.
+// Runtime for the arm64 backend: executable memory, entry and exit.
 //
-//   Blood ──bw_jit_call──▶ bw_jit_enter (C ABI) ──blr──▶ native function
+//   Blood ──bw_jit_run──▶ bw_jit_enter ──br──▶ native code ──exit──▶ back here
 //
-// The stub saves callee-saved registers and loads the pinned ones the
-// generated code expects:
+// Native code keeps return addresses in a shadow stack Blood owns, never on
+// the hardware stack, so an exit loses nothing and a later run resumes it.
+//
+// Pinned registers, loaded from the context by bw_jit_enter:
 //   x19 frame   x20 memory   x21 memory length   x22 globals
-//   x23 slot limit   x24 call depth left
+//   x23 slot limit   x24 call depth left   x25 shadow stack top
+//   x26 exit address   x27 context
 
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +20,10 @@
 #include <pthread.h>
 #endif
 
+// Context layout, in u64s; must match wasm.JIT_CTX_*.
+enum { CTX_FRAME = 0, CTX_MEM = 1, CTX_MEM_LEN = 2, CTX_GLOBALS = 3, CTX_LIMIT = 4,
+       CTX_DEPTH = 5, CTX_SHADOW = 6 };
+
 #if defined(__aarch64__)
 
 #ifdef __APPLE__
@@ -25,40 +32,55 @@
 #define SYM(x) #x
 #endif
 
+// bw_jit_enter(at, ctx): loads the pinned registers and jumps to `at`.
+// Native code exits by branching to x26 with the exit code in w0, after
+// storing x19, x24, x25 and its resume address in the context.
+// bw_jit_done is the return address under the outermost native frame.
 __asm__(
     ".text\n"
     ".p2align 2\n"
     ".globl " SYM(bw_jit_enter) "\n"
     SYM(bw_jit_enter) ":\n"
-    "    stp x29, x30, [sp, #-64]!\n"
+    "    stp x29, x30, [sp, #-96]!\n"
     "    mov x29, sp\n"
     "    stp x19, x20, [sp, #16]\n"
     "    stp x21, x22, [sp, #32]\n"
     "    stp x23, x24, [sp, #48]\n"
-    "    mov x19, x1\n"
-    "    mov x20, x2\n"
-    "    mov x21, x3\n"
-    "    mov x22, x4\n"
-    "    mov x23, x5\n"
-    "    mov x24, x6\n"
-    "    blr x0\n"
+    "    stp x25, x26, [sp, #64]\n"
+    "    str x27, [sp, #80]\n"
+    "    mov x27, x1\n"
+    "    ldp x19, x20, [x27, #0]\n"
+    "    ldp x21, x22, [x27, #16]\n"
+    "    ldp x23, x24, [x27, #32]\n"
+    "    ldr x25, [x27, #48]\n"
+    "    adr x26, 1f\n"
+    "    br x0\n"
+    "1:\n"
     "    ldp x19, x20, [sp, #16]\n"
     "    ldp x21, x22, [sp, #32]\n"
     "    ldp x23, x24, [sp, #48]\n"
-    "    ldp x29, x30, [sp], #64\n"
-    "    ret\n");
+    "    ldp x25, x26, [sp, #64]\n"
+    "    ldr x27, [sp, #80]\n"
+    "    ldp x29, x30, [sp], #96\n"
+    "    ret\n"
+    ".p2align 2\n"
+    ".globl " SYM(bw_jit_done) "\n"
+    SYM(bw_jit_done) ":\n"
+    "    str x19, [x27, #0]\n"
+    "    str x24, [x27, #40]\n"
+    "    str x25, [x27, #48]\n"
+    "    mov w0, #0\n"
+    "    br x26\n");
 
-uint32_t bw_jit_enter(uint64_t fn, uint64_t *frame, uint8_t *mem, uint64_t mem_len,
-                      uint64_t *globals, uint64_t *limit, uint64_t depth);
+uint32_t bw_jit_enter(uint64_t at, uint64_t *ctx);
+void bw_jit_done(void);
 
 uint32_t bw_jit_supported(void) { return 1; }
 
 #else
 
-static uint32_t bw_jit_enter(uint64_t fn, uint64_t *frame, uint8_t *mem, uint64_t mem_len,
-                             uint64_t *globals, uint64_t *limit, uint64_t depth) {
-    return 1;
-}
+static uint32_t bw_jit_enter(uint64_t at, uint64_t *ctx) { return 1; }
+static void bw_jit_done(void) {}
 
 uint32_t bw_jit_supported(void) { return 0; }
 
@@ -87,8 +109,25 @@ uint64_t bw_jit_install(const uint32_t *words, size_t n) {
     return (uint64_t)p;
 }
 
-// Runs native function `fn` with its frame at `slots[fp]`.
-uint32_t bw_jit_call(uint64_t fn, uint64_t *slots, size_t n_slots, uint64_t fp,
-                     uint8_t *mem, size_t mem_len, uint64_t *globals, uint64_t depth) {
-    return bw_jit_enter(fn, slots + fp, mem, mem_len, globals, slots + n_slots, depth);
+// Runs native code from `at` and converts the context's frame and shadow
+// stack top between indices (Blood's view) and addresses (native code's).
+uint32_t bw_jit_run(uint64_t at, uint32_t start, uint64_t *slots, size_t n_slots,
+                    uint8_t *mem, size_t mem_len, uint64_t *globals,
+                    uint64_t *shadow, size_t n_shadow, uint64_t *ctx) {
+    ctx[CTX_FRAME] = (uint64_t)(slots + ctx[CTX_FRAME]);
+    ctx[CTX_MEM] = (uint64_t)mem;
+    ctx[CTX_MEM_LEN] = mem_len;
+    ctx[CTX_GLOBALS] = (uint64_t)globals;
+    ctx[CTX_LIMIT] = (uint64_t)(slots + n_slots);
+    ctx[CTX_SHADOW] = (uint64_t)(shadow + ctx[CTX_SHADOW]);
+    if (start) {
+        *(uint64_t *)ctx[CTX_SHADOW] = (uint64_t)&bw_jit_done;
+        ctx[CTX_SHADOW] += sizeof(uint64_t);
+    }
+
+    uint32_t code = bw_jit_enter(at, ctx);
+
+    ctx[CTX_FRAME] = (ctx[CTX_FRAME] - (uint64_t)slots) / sizeof(uint64_t);
+    ctx[CTX_SHADOW] = (ctx[CTX_SHADOW] - (uint64_t)shadow) / sizeof(uint64_t);
+    return code;
 }

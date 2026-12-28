@@ -30,9 +30,9 @@ pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host,
     if fi.kind == .Host {
         host_call(mut s.st, mut s.slots, fi, 0, NO_MEMORY)?
     } else if fi.native != 0 {
-        native_call(mut s.st, mut s.slots, fi, 0, MAX_FRAMES)?
+        native_call(s.p, mut s.st, mut s.slots, fi, Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 })?
     } else {
-        run(s.p, mut s.st, mut s.slots, f)?
+        run(s.p, mut s.st, mut s.slots, f, Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 })?
     }
     s.slots.view_of()[0..fi.results.to_u64()].to_vec()
 }
@@ -135,16 +135,48 @@ priv fn mem_check(st: State, mem: u32, at: u64, n: u64) fails { Trap } {
     }
 }
 
-/// Runs Wasm function `f` with its frame at slot 0 until it returns.
-priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host, Jit } fails { Trap } {
-    let frames: Vec<Frame> = []
-    let fi = p.funcs[f]
-    enter(mut s, fi, 0)?
-    let pc = fi.entry
-    let fp: u64 = 0
-    let mem = fi.mem
+/// Where a call runs: its frame, the calls it may still nest, and the first
+/// free shadow stack entry for native code.
+@derive(Copy)
+priv struct Nest {
+    fp: u64
+    depth: u64
+    shadow: u64
+}
 
-    while true {
+/// Interpretation that never stops at a given op.
+const NO_STOP: u64 = 0xffff_ffff_ffff_ffff
+
+/// Runs Wasm function `f` until it returns.
+priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) needs { Host, Jit } fails { Trap } {
+    let fi = p.funcs[f]
+    enter(mut s, fi, at.fp)?
+    interp(p, mut st, mut s, fi.entry, fi.mem, NO_STOP, at)?
+}
+
+/// The function `table[i]` names, checked to have type `ty`.
+priv fn indirect(p: Program, st: State, table: u32, i: u64, ty: u32) -> u64 fails { Trap } {
+    if i >= st.tables[table].len() {
+        fail trap(TRAP_UNDEFINED)
+    }
+    let r = st.tables[table].items[i]
+    if r == NULL_REF {
+        fail trap(TRAP_UNINITIALIZED)
+    }
+    if p.funcs[r - 1].ty != ty {
+        fail trap(TRAP_SIGNATURE)
+    }
+    r - 1
+}
+
+/// Interprets from op `start` until its frame returns or it reaches op `stop`.
+priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) needs { Host, Jit } fails { Trap } {
+    let frames: Vec<Frame> = []
+    let pc = start
+    let fp = nest.fp
+    let mem = start_mem
+
+    while pc != stop {
         let op = p.code[pc]
         pc += 1
         match op {
@@ -185,9 +217,9 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host, Ji
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
                 } else if callee.native != 0 {
-                    native_call(mut st, mut s, callee, at, MAX_FRAMES - frames.len())?
+                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
                 } else {
-                    if frames.len() >= MAX_FRAMES {
+                    if frames.len() >= nest.depth {
                         fail trap(TRAP_STACK)
                     }
                     enter(mut s, callee, at)?
@@ -198,25 +230,14 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host, Ji
                 }
             }
             .CallIndirect { ty, table, idx, base } => {
-                let i = g32(s, fp, idx)
-                if i >= st.tables[table].len() {
-                    fail trap(TRAP_UNDEFINED)
-                }
-                let r = st.tables[table].items[i]
-                if r == NULL_REF {
-                    fail trap(TRAP_UNINITIALIZED)
-                }
-                let callee = p.funcs[r - 1]
-                if callee.ty != ty {
-                    fail trap(TRAP_SIGNATURE)
-                }
+                let callee = p.funcs[indirect(p, st, table, g32(s, fp, idx), ty)?]
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
                 } else if callee.native != 0 {
-                    native_call(mut st, mut s, callee, at, MAX_FRAMES - frames.len())?
+                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
                 } else {
-                    if frames.len() >= MAX_FRAMES {
+                    if frames.len() >= nest.depth {
                         fail trap(TRAP_STACK)
                     }
                     enter(mut s, callee, at)?

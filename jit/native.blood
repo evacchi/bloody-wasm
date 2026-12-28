@@ -2,15 +2,18 @@ namespace jit
 
 // The arm64 backend behind `wasm.Jit`.
 //
-//   compile: lower each function ─▶ drop those calling a dropped one, until
-//            none changes ─▶ lay out the rest, patch calls ─▶ install
+//   compile: lower each function ─▶ lay them out, patch calls ─▶ install
+//   run:     enter or resume native code until it exits
+//
+// Every function compiles: ops the backend lacks exit to the interpreter.
 //
 // On other architectures it compiles nothing.
 
 pub layer jit.Native: wasm.Jit needs { Rt } {
     fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> { compile(code, funcs) }
-    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32 {
-        Rt.call(entry, mut slots, fp, mut mem, mut globals, depth)
+    fn run(at: u64, how: wasm.JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32 {
+        let start: u32 = if how == .Start { 1 } else { 0 }
+        Rt.run(at, start, mut slots, mut mem, mut globals, mut shadow, mut ctx)
     }
 }
 
@@ -19,14 +22,29 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt }
         return []
     }
 
+    // Lower all; a function whose branches don't reach stays interpreted,
+    // and calls to it become exits: lower again until nothing changes.
     let batch = Batch { first: funcs[0].addr, n: funcs.len().to_u32() }
-    let low: Vec<Option<Lowered>> = []
-    for f in funcs {
-        low.push(lower(code, f, batch))
+    let native: Vec<bool> = []
+    for _ in funcs {
+        native.push(true)
     }
-    let ok = callable(low, batch)
+    let low: Vec<Option<Lowered>> = []
+    let changed = true
+    while changed {
+        changed = false
+        low = []
+        for i in 0..funcs.len() {
+            let l = if native[i] { lower(code, funcs[i], batch, native) } else { Option<Lowered>.None }
+            if native[i] && l.is_none() {
+                native[i] = false
+                changed = true
+            }
+            low.push(l)
+        }
+    }
 
-    let (words, at) = link(low, ok, batch)
+    let (words, at) = link(low, native, batch)
     if words.is_empty() {
         return []
     }
@@ -34,32 +52,7 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt }
     let base = Rt.install(words)
     let entries: Vec<u64> = []
     for i in 0..low.len() {
-        entries.push(if ok[i] && base != 0 { base + at[i] * 4 } else { 0 })
+        entries.push(if native[i] && base != 0 { base + at[i] * 4 } else { 0 })
     }
     entries
-}
-
-/// Which functions compile: lowered, and calling only functions that compile.
-priv fn callable(low: Vec<Option<Lowered>>, batch: Batch) -> Vec<bool> {
-    let ok: Vec<bool> = []
-    for l in low {
-        ok.push(l.is_some())
-    }
-    let changed = true
-    while changed {
-        changed = false
-        for i in 0..low.len() {
-            if !ok[i] {
-                continue
-            }
-            let .Some(l) = low[i] else { continue }
-            for c in l.calls {
-                if !ok[(c.callee - batch.first).to_u64()] {
-                    ok[i] = false
-                    changed = true
-                }
-            }
-        }
-    }
-    ok
 }

@@ -13,6 +13,17 @@ priv fn frame(args: [u64]) -> Vec<u64> {
     s
 }
 
+// Starts native code at `entry`; returns its exit code.
+priv fn start(entry: u64, mut s: Vec<u64>, mut mem: Vec<u8>, mut shadow: Vec<u64>, mut ctx: Vec<u64>) -> u32 needs { Rt } {
+    let globals: Vec<u64> = [0]
+    ctx = []
+    for _ in 0..wasm.JIT_CTX_SIZE {
+        ctx.push(0)
+    }
+    ctx[wasm.JIT_CTX_DEPTH] = MAX_DEPTH
+    Rt.run(entry, 1, mut s, mut mem, mut globals, mut shadow, mut ctx)
+}
+
 priv fn func(addr: u32, entry: u64, end: u64, params: u32, locals: u32, frame: u32) -> wasm.JitFunc {
     wasm.JitFunc { addr, entry, end, params, locals, frame }
 }
@@ -42,8 +53,9 @@ test "a loop runs natively" {
 
         let s = frame([100])
         let mem: Vec<u8> = []
-        let globals: Vec<u64> = [0]
-        assert Rt.call(e[0], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_OK
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
         assert s[0] == 5050
     }
 }
@@ -65,8 +77,9 @@ test "native code calls native code" {
 
         let s = frame([10])
         let mem: Vec<u8> = []
-        let globals: Vec<u64> = [0]
-        assert Rt.call(e[1], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_OK
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert start(e[1], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
         assert s[0] == 110
     }
 }
@@ -83,37 +96,48 @@ test "native traps report their code" {
             return
         }
         let mem: Vec<u8> = [0, 0, 0, 0, 42, 0, 0, 0]
-        let globals: Vec<u64> = [0]
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
 
         let s = frame([1, 0])
-        assert Rt.call(e[0], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_DIV_ZERO
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_DIV_ZERO
 
         // i32 min / -1 overflows.
         s = frame([0x8000_0000, 0xffff_ffff])
-        assert Rt.call(e[0], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_OVERFLOW
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OVERFLOW
 
         // 0 / 1 = 0, then loads mem[4..8].
         s = frame([0, 1])
-        assert Rt.call(e[0], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_OK
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
         assert s[0] == 42
 
         // 1 / 1 = 1: mem[5..9] is out of bounds.
         s = frame([1, 1])
-        assert Rt.call(e[0], mut s, 0, mut mem, mut globals, MAX_DEPTH) == wasm.JIT_MEMORY
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_MEMORY
     }
 }
 
-test "functions calling uncompiled ones stay interpreted" {
+test "ops the backend lacks exit for one interpreter step" {
     provide { Rt } {
-        // f calls g; g uses an op the backend lacks.
         let code: Vec<wasm.Op> = [
-            .Call { func: 1, base: 0 },
-            .Return { from: 0, n: 0 },
-            .TableSize { d: 0, table: 0 },
+            .Const { d: 0, v: 7 },
+            .TableSize { d: 1, table: 0 },
             .Return { from: 0, n: 1 },
         ]
-        let e = compile(code, [func(0, 0, 2, 0, 0, 1), func(1, 2, 4, 0, 0, 1)])
-        // Nothing compiled: no entries at all.
-        assert e.is_empty()
+        let e = compile(code, [func(0, 0, code.len(), 0, 0, 2)])
+        if Rt.supported() == 0 {
+            return
+        }
+        let s = frame([])
+        let mem: Vec<u8> = []
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_STEP
+        assert ctx[wasm.JIT_CTX_PC] == 1 && ctx[wasm.JIT_CTX_FRAME] == 0
+
+        // Resuming runs the rest.
+        let globals: Vec<u64> = [0]
+        assert Rt.run(ctx[wasm.JIT_CTX_RESUME], 0, mut s, mut mem, mut globals, mut shadow, mut ctx) == wasm.JIT_OK
+        assert s[0] == 7
     }
 }

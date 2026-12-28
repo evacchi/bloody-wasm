@@ -4,10 +4,13 @@ namespace wasm
 // provides `Jit`; by default nothing compiles and everything is interpreted.
 //
 //   instantiate ──▶ Jit.compile(code, funcs) ──▶ a native entry per function (0: interpret)
-//   run: Call f ──▶ native? ──▶ Jit.call(entry, slots, fp, memory, globals) ──▶ exit code
+//   Call f, f native ──▶ Jit.run ──▶ exit code ──┬─ JIT_OK: returned
+//                          ▲                     ├─ trap
+//                          └──── resume ◀────────┼─ JIT_STEP: interpret one op
+//                                                └─ JIT_CALL: a call native code can't make
 //
-// A backend compiles whole functions only, and native code calls only native
-// code of the same instance: the interpreter is never re-entered.
+// Native code keeps its return addresses in `shadow`, a stack Blood owns,
+// so it can pause at an exit and resume where it left off.
 
 /// A function a backend may compile: its ops are `code[entry..end]`.
 @derive(Copy)
@@ -21,6 +24,13 @@ pub struct JitFunc {
     pub frame: u32
 }
 
+/// Whether `Jit.run` starts a function or resumes after an exit.
+@derive(Copy, Eq)
+pub enum JitEntry {
+    Start
+    Resume
+}
+
 // Exit codes of native code.
 pub const JIT_OK: u32 = 0
 pub const JIT_UNREACHABLE: u32 = 1
@@ -29,19 +39,38 @@ pub const JIT_OVERFLOW: u32 = 3
 pub const JIT_CONVERSION: u32 = 4
 pub const JIT_MEMORY: u32 = 5
 pub const JIT_STACK: u32 = 6
+/// Run op `JIT_CTX_PC` in the interpreter, then resume.
+pub const JIT_STEP: u32 = 7
+/// Perform call op `JIT_CTX_PC`, or put a native entry in `JIT_CTX_TARGET` for native code to call; then resume.
+pub const JIT_CALL: u32 = 8
+
+// The context `Jit.run` reads and updates, one u64 each.
+/// Frame pointer, as a slot index.
+pub const JIT_CTX_FRAME: u64 = 0
+/// Calls native code may still nest.
+pub const JIT_CTX_DEPTH: u64 = 5
+/// First free `shadow` entry.
+pub const JIT_CTX_SHADOW: u64 = 6
+/// Where to resume after an exit.
+pub const JIT_CTX_RESUME: u64 = 7
+/// The op an exit is about.
+pub const JIT_CTX_PC: u64 = 8
+/// A native entry for native code to call after `JIT_CALL`, or 0.
+pub const JIT_CTX_TARGET: u64 = 9
+pub const JIT_CTX_SIZE: u64 = 12
 
 pub service Jit default Jit.None {
     /// Compiles what it can of one instance's functions; returns an entry per function, 0 where it declined.
     fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64>
-    /// Runs native code with its frame at `slots[fp]`; returns a `JIT_*` code.
-    /// Frames may use slots up to the end of `slots`, and nest `depth` deep.
-    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32
+    /// Runs native code from `at`: a function entry, or `JIT_CTX_RESUME` after an exit.
+    /// Frames may use slots up to the end of `slots`. Returns a `JIT_*` code.
+    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32
 }
 
 /// No backend: everything is interpreted.
 pub layer Jit.None: Jit {
     fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64> { [] }
-    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32 { JIT_UNREACHABLE }
+    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32 { JIT_UNREACHABLE }
 }
 
 priv fn jit_trap(code: u32) -> Trap {

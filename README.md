@@ -1,5 +1,7 @@
 # Bloody Wasm
 
+<img src="logo.svg" alt="Bloody Wasm logo" width="160">
+
 A runtime for that *bloody* Wasm spec.
 
 Slopped by clankers using [Blood](https://github.com/anomalyco/blood).
@@ -12,7 +14,7 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 
 - **Wasm 2.0, SIMD included:** every spec test in binary format passes.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR, and an arm64 JIT that stamps out a hand-encoded template per op. The JIT compiles whole functions that use integer, memory and control ops, and that call only such functions; the rest is interpreted.
+- **Execution:** an interpreter over a register IR, and an arm64 JIT that stamps out a hand-encoded template per op. Every function compiles: integer, memory and control ops run natively; for other ops, host calls and `call_indirect`, native code exits to Blood, which serves the request and resumes it.
 
 ## How it works
 

@@ -50,8 +50,8 @@ const HALF_MASK: u64 = 0xffff
 priv enum Target {
     /// An IR op of the function, by absolute index.
     Op(u64)
-    /// The epilogue: returns with the exit code in x0.
-    Exit
+    /// Leaves native code: stores the state, exits with the code in w0 and resume address in x16.
+    Leave
     /// A stub returning a `wasm.JIT_*` code.
     Trap(u32)
 }
@@ -123,8 +123,8 @@ priv fn Asm.cbnz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
     a.put(0x3500_0000 | sf_bit(sf) | rt)
 }
 
-/// bl with a zero offset: the caller records the call site.
-priv fn Asm.bl(mut a: Asm) { a.put(0x9400_0000) }
+/// b with a zero offset: the caller records the site and patches it.
+priv fn Asm.b_site(mut a: Asm) { a.put(0x1400_0000) }
 
 priv fn Asm.br(mut a: Asm, rn: u32) { a.put(0xd61f_0000 | (rn << 5)) }
 
@@ -134,6 +134,17 @@ priv fn Asm.ret(mut a: Asm) { a.put(0xd65f_03c0) }
 priv fn Asm.adr(mut a: Asm, rd: u32, words: u32) {
     let bytes = words * 4
     a.put(0x1000_0000 | ((bytes & 3) << 29) | ((bytes >> 2) << 5) | rd)
+}
+
+/// adr rd to a label ahead; `adr_bind` places the label.
+priv fn Asm.adr_ahead(mut a: Asm, rd: u32) -> u64 {
+    a.put(0x1000_0000 | rd)
+    a.here() - 1
+}
+
+priv fn Asm.adr_bind(mut a: Asm, at: u64) {
+    let words = (a.here() - at).to_u32()
+    a.words[at] = a.words[at] | (words << 5)
 }
 
 // ── Data processing ─────────────────────────────────────────────────────
@@ -297,11 +308,11 @@ priv fn Asm.ldr_w(mut a: Asm, rt: u32, rn: u32, halves: u32) { a.put(0xb940_0000
 /// str xt, [xn, #words * 8]
 priv fn Asm.str_x(mut a: Asm, rt: u32, rn: u32, words: u32) { a.put(0xf900_0000 | (words << 10) | (rn << 5) | rt) }
 
-/// str x30, [sp, #-16]!
-priv fn Asm.push_lr(mut a: Asm) { a.put(0xf81f_0ffe) }
+/// str xt, [xn], #8: pushes onto the stack at xn.
+priv fn Asm.push8(mut a: Asm, rt: u32, rn: u32) { a.put(0xf800_8400 | (rn << 5) | rt) }
 
-/// ldr x30, [sp], #16
-priv fn Asm.pop_lr(mut a: Asm) { a.put(0xf841_07fe) }
+/// ldr xt, [xn, #-8]!: pops from the stack at xn.
+priv fn Asm.pop8(mut a: Asm, rt: u32, rn: u32) { a.put(0xf85f_8c00 | (rn << 5) | rt) }
 
 // ══ Lowering ═══════════════════════════════════════════════════════════
 
@@ -323,12 +334,18 @@ const MEM_LEN: u32 = 21
 const GLOBALS: u32 = 22
 const LIMIT: u32 = 23
 const DEPTH: u32 = 24
+const SHADOW: u32 = 25
+const EXIT: u32 = 26
+const CTX: u32 = 27
 
 // Scratch registers.
 const T0: u32 = 9
 const T1: u32 = 10
 const T2: u32 = 11
 const ADDR: u32 = 16
+/// Resume address at an exit.
+const RESUME: u32 = 16
+const LINK: u32 = 17
 
 /// A slot is 8 bytes: index << 3.
 const SLOT_SHIFT: u32 = 3
@@ -376,13 +393,13 @@ priv enum IntOp {
     RemU
 }
 
-/// Lowers `f`, or `.None` if it uses an op this backend lacks.
-priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch) -> Option<Lowered> {
+/// Lowers `f`; `.None` if a branch is out of range. `native[i]` says
+/// whether batch function `i` is native code, which calls can branch to.
+priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
     let a = Asm.new()
     let calls: Vec<CallSite> = []
 
-    // Prologue: keep the return address, count the call, check the frame fits.
-    a.push_lr()
+    // Prologue: count the call, check the frame fits, zero the locals.
     a.sub_imm(.X, DEPTH, DEPTH, 1)
     a.cbz(.X, DEPTH, .Trap(wasm.JIT_STACK))
     a.slot_addr(T0, f.frame)
@@ -392,22 +409,28 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch) -> Option<Lowered>
         a.store(ZR, k)
     }
 
+    // Ops. Data ops after a `VShuffle` get no code but keep their index.
     let op_at: Vec<u64> = []
-    for pc in f.entry..f.end {
-        op_at.push(a.here())
-        if !a.op(code, pc, batch, mut calls) {
-            return .None
+    let pc = f.entry
+    while pc < f.end {
+        let at = a.here()
+        let n = a.op(code, pc, batch, native, mut calls)
+        for _ in 0..n {
+            op_at.push(at)
         }
+        pc += n
     }
+    a.b(.Trap(wasm.JIT_UNREACHABLE))
 
-    // Falling off the end returns normally.
-    a.mov_imm(X0, 0)
-    let exit = a.here()
-    a.add_imm(.X, DEPTH, DEPTH, 1)
-    a.pop_lr()
-    a.ret()
+    // Leaving: store the state for Blood, then exit through bw_jit_enter.
+    let leave = a.here()
+    a.str_x(FRAME, CTX, wasm.JIT_CTX_FRAME.to_u32())
+    a.str_x(DEPTH, CTX, wasm.JIT_CTX_DEPTH.to_u32())
+    a.str_x(SHADOW, CTX, wasm.JIT_CTX_SHADOW.to_u32())
+    a.str_x(RESUME, CTX, wasm.JIT_CTX_RESUME.to_u32())
+    a.br(EXIT)
 
-    // One stub per trap code: return it.
+    // One stub per trap code.
     let traps: Vec<u32> = []
     let trap_at: Vec<u64> = []
     for fx in a.fixes {
@@ -418,14 +441,14 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch) -> Option<Lowered>
     for c in traps {
         trap_at.push(a.here())
         a.mov_imm(X0, c.to_u64())
-        a.b(.Exit)
+        a.b(.Leave)
     }
 
     let fixes = a.fixes.clone()
     for fx in fixes {
         let to = match fx.to {
             .Op(i) => op_at[i - f.entry],
-            .Exit => exit,
+            .Leave => leave,
             .Trap(c) => trap_at[position(traps, c) ?? 0],
         }
         if !a.patch(fx.at, fx.reach, to) {
@@ -467,8 +490,9 @@ priv fn link(low: Vec<Option<Lowered>>, ok: Vec<bool>, batch: Batch) -> (Vec<u32
     (a.words, at)
 }
 
-/// Emits op `code[pc]`; false if unsupported.
-priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, mut calls: Vec<CallSite>) -> bool {
+/// Emits op `code[pc]`; returns how many ops it covered.
+/// Ops this backend lacks exit to the interpreter for one step.
+priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], mut calls: Vec<CallSite>) -> u64 {
     match code[pc] {
         // Control.
         .Unreachable => a.b(.Trap(wasm.JIT_UNREACHABLE)),
@@ -488,14 +512,23 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, mut calls: Ve
         .BrTable { idx, count } => a.br_table(pc, idx, count),
         .Return { from, n } => {
             a.copy_slots(from, 0, n)
-            a.mov_imm(X0, 0)
-            a.b(.Exit)
+            a.add_imm(.X, DEPTH, DEPTH, 1)
+            a.pop8(LINK, SHADOW)
+            a.br(LINK)
         }
         .Call { func, base } => {
-            if func < batch.first || func >= batch.first + batch.n {
-                return false
+            let inside = func >= batch.first && func < batch.first + batch.n
+            if inside && native[(func - batch.first).to_u64()] {
+                a.call(func, base, mut calls)
+            } else {
+                a.call_out(pc, base)
             }
-            a.call(func, base, mut calls)
+        }
+        .CallIndirect { base, .. } => a.call_out(pc, base),
+        // The shuffle mask rides in the next two ops.
+        .VShuffle { .. } => {
+            a.step(pc)
+            return 3
         }
 
         // Slots.
@@ -624,9 +657,9 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, mut calls: Ve
         .I64Extend16S(x) => a.extend(x, .X, 16),
         .I64Extend32S(x) => a.extend(x, .X, 32),
 
-        _ => return false,
+        _ => a.step(pc),
     }
-    true
+    1
 }
 
 // ── Slots ───────────────────────────────────────────────────────────────
@@ -709,16 +742,68 @@ priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
     }
 }
 
-// The callee's frame starts at slot `base`; a non-zero exit code propagates.
+// Calls a function in this batch: pushes the return address on the shadow
+// stack and moves the frame to slot `base`; its `Return` pops back here.
 priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
-    a.mov_imm(ADDR, base.to_u64())
-    a.add_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT)
+    let ret = a.adr_ahead(LINK)
+    a.push8(LINK, SHADOW)
+    a.frame_by(base, .Add)
     calls.push(CallSite { at: a.here(), callee: func })
-    a.bl()
-    a.mov_imm(ADDR, base.to_u64())
-    a.sub_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT)
-    a.cbnz(.W, X0, .Exit)
+    a.b_site()
+    a.adr_bind(ret)
+    a.frame_by(base, .Sub)
 }
+
+// A call Blood resolves: it performs it, or names a native entry in
+// `JIT_CTX_TARGET` for this code to call.
+//   exit JIT_CALL ─▶ resume: ldr x9, target; cbz x9, done; call x9; done:
+priv fn Asm.call_out(mut a: Asm, pc: u64, base: u32) {
+    a.exit(wasm.JIT_CALL, pc)
+    a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
+    a.cbz_ahead(T0, base)
+}
+
+// Skips, if `target` is 0, a native call to `target` at frame `base`.
+priv fn Asm.cbz_ahead(mut a: Asm, target: u32, base: u32) {
+    let skip = a.here()
+    a.put(0xb400_0000 | target)
+    let ret = a.adr_ahead(LINK)
+    a.push8(LINK, SHADOW)
+    a.frame_by(base, .Add)
+    a.br(target)
+    a.adr_bind(ret)
+    a.frame_by(base, .Sub)
+    let _ = a.patch(skip, .Imm19, a.here())
+}
+
+/// Frame pointer moves.
+@derive(Copy, Eq)
+priv enum Move {
+    Add
+    Sub
+}
+
+// FRAME += or -= base slots.
+priv fn Asm.frame_by(mut a: Asm, base: u32, m: Move) {
+    a.mov_imm(ADDR, base.to_u64())
+    match m {
+        .Add => a.add_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT),
+        .Sub => a.sub_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT),
+    }
+}
+
+// Exits with `code` about op `pc`; Blood resumes right after.
+priv fn Asm.exit(mut a: Asm, code: u32, pc: u64) {
+    a.mov_imm(T0, pc)
+    a.str_x(T0, CTX, wasm.JIT_CTX_PC.to_u32())
+    let resume = a.adr_ahead(RESUME)
+    a.mov_imm(X0, code.to_u64())
+    a.b(.Leave)
+    a.adr_bind(resume)
+}
+
+// The interpreter runs op `pc`.
+priv fn Asm.step(mut a: Asm, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
 
 // ── Memory ──────────────────────────────────────────────────────────────
 

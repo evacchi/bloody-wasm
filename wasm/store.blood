@@ -191,6 +191,8 @@ priv struct State {
     global_types: Vec<GlobalType>
     elems: Vec<Vec<u64>>
     datas: Vec<Vec<u8>>
+    /// Return addresses of native frames; see `Jit`.
+    shadow: Vec<u64>
 }
 
 pub struct Store {
@@ -203,7 +205,7 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [] },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [] },
         slots: [],
         insts: [],
     }
@@ -494,18 +496,73 @@ priv fn compile_native(mut p: Program, first: u32) needs { Jit } {
     }
 }
 
-// Runs native function `fi` with its frame at `fp`, `depth` calls deep at most.
-priv fn native_call(mut st: State, mut slots: Vec<u64>, fi: FuncInst, fp: u64, depth: u64) needs { Jit } fails { Trap } {
+/// Shadow stack entries: one per native frame, plus one per native entry.
+const SHADOW_SIZE: u64 = 2 * MAX_FRAMES
+
+// Runs native function `fi`, serving its exits until it returns.
+priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst, at: Nest) needs { Host, Jit } fails { Trap } {
     reserve(mut slots, MAX_SLOTS)
-    let none: Vec<u8> = []
-    let code = if fi.mem == NO_MEMORY {
-        Jit.call(fi.native, mut slots, fp, mut none, mut st.globals, depth)
-    } else {
-        Jit.call(fi.native, mut slots, fp, mut st.mems[fi.mem].bytes, mut st.globals, depth)
+    reserve(mut st.shadow, SHADOW_SIZE)
+    let ctx: Vec<u64> = []
+    reserve(mut ctx, JIT_CTX_SIZE)
+    ctx[JIT_CTX_FRAME] = at.fp
+    ctx[JIT_CTX_DEPTH] = at.depth
+    ctx[JIT_CTX_SHADOW] = at.shadow
+
+    let from = fi.native
+    let how = JitEntry.Start
+    while true {
+        let code = jit_run(mut st, mut slots, fi.mem, from, how, mut ctx)
+        if code == JIT_OK {
+            return
+        }
+        from = ctx[JIT_CTX_RESUME]
+        how = .Resume
+        let pc = ctx[JIT_CTX_PC]
+        let here = Nest { fp: ctx[JIT_CTX_FRAME], depth: ctx[JIT_CTX_DEPTH], shadow: ctx[JIT_CTX_SHADOW] }
+        if code == JIT_STEP {
+            // A shuffle's mask rides in the next two ops.
+            let n: u64 = if p.code[pc] is .VShuffle { .. } { 3 } else { 1 }
+            interp(p, mut st, mut slots, pc, fi.mem, pc + n, here)?
+        } else if code == JIT_CALL {
+            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, fi.mem, p.code[pc], here)?
+        } else {
+            fail jit_trap(code)
+        }
     }
-    if code != JIT_OK {
-        fail jit_trap(code)
+}
+
+priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
+    if mem == NO_MEMORY {
+        let none: Vec<u8> = []
+        return Jit.run(from, how, mut slots, mut none, mut st.globals, mut st.shadow, mut ctx)
     }
+    Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, mut ctx)
+}
+
+// Serves a call native code can't make itself. Returns the callee's native
+// entry when native code can call it directly, or 0 once it's done here.
+priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> u64 needs { Host, Jit } fails { Trap } {
+    let (f, base) = match op {
+        .Call { func, base } => (func.to_u64(), base),
+        .CallIndirect { ty, table, idx, base } => (indirect(p, st, table, get(slots, here.fp, idx).to_u32().to_u64(), ty)?, base),
+        _ => fail trap(TRAP_UNREACHABLE),
+    }
+    let callee = p.funcs[f]
+    let at = Nest { fp: here.fp + base.to_u64(), ..here }
+    if callee.kind == .Host {
+        host_call(mut st, mut slots, callee, at.fp, mem)?
+        return 0
+    }
+    if callee.native != 0 && callee.mem == mem {
+        return callee.native
+    }
+    if callee.native != 0 {
+        native_call(p, mut st, mut slots, callee, at)?
+        return 0
+    }
+    run(p, mut st, mut slots, f.to_u32(), at)?
+    0
 }
 
 // Evaluates a validated constant expression.

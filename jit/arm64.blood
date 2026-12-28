@@ -1,0 +1,838 @@
+namespace jit
+
+// The arm64 code generator: an encoder, then the lowering of IR ops.
+// One file, as Blood keeps private methods file-local.
+
+// ══ Encoding ═══════════════════════════════════════════════════════════
+//
+// Each fn appends one 32-bit word.
+// Names follow the Arm ARM; `sf` picks 32-bit (w) or 64-bit (x) registers.
+
+/// Register width.
+@derive(Copy, Eq)
+priv enum Sf {
+    W
+    X
+}
+
+priv fn sf_bit(sf: Sf) -> u32 {
+    match sf {
+        .W => 0,
+        .X => 1 << 31,
+    }
+}
+
+// Condition codes.
+const EQ: u32 = 0
+const NE: u32 = 1
+const HS: u32 = 2
+const LO: u32 = 3
+const VS: u32 = 6
+const HI: u32 = 8
+const LS: u32 = 9
+const GE: u32 = 10
+const LT: u32 = 11
+const GT: u32 = 12
+const LE: u32 = 13
+
+// Registers. 31 is the zero register or sp, by instruction.
+const X0: u32 = 0
+const ZR: u32 = 31
+const SP: u32 = 31
+const LR: u32 = 30
+
+const IMM12_MAX: u32 = 4095
+const HALF_BITS: u32 = 16
+const HALF_MASK: u64 = 0xffff
+
+/// Where a branch goes, resolved once the function is laid out.
+@derive(Copy, Eq)
+priv enum Target {
+    /// An IR op of the function, by absolute index.
+    Op(u64)
+    /// The epilogue: returns with the exit code in x0.
+    Exit
+    /// A stub returning a `wasm.JIT_*` code.
+    Trap(u32)
+}
+
+/// How a branch encodes its offset.
+@derive(Copy, Eq)
+priv enum Reach {
+    /// b, bl: 26 bits.
+    Imm26
+    /// b.cond, cbz, cbnz: 19 bits at bit 5.
+    Imm19
+}
+
+@derive(Copy)
+priv struct Fix {
+    at: u64
+    reach: Reach
+    to: Target
+}
+
+priv struct Asm {
+    words: Vec<u32>
+    fixes: Vec<Fix>
+}
+
+priv fn Asm.new() -> Asm {
+    Asm { words: [], fixes: [] }
+}
+
+priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
+
+priv fn Asm.put(mut a: Asm, w: u32) { a.words.push(w) }
+
+/// Patches the branch at `at` to reach word `to`; false if out of range.
+priv fn Asm.patch(mut a: Asm, at: u64, reach: Reach, to: u64) -> bool {
+    let d = to.to_i64() - at.to_i64()
+    let (bits, shift) = match reach {
+        .Imm26 => (26u32, 0u32),
+        .Imm19 => (19u32, 5u32),
+    }
+    let lim = 1i64 << (bits - 1).to_i64()
+    if d < 0 - lim || d >= lim {
+        return false
+    }
+    let field = (d.to_u64() & ((1u64 << bits) - 1)).to_u32()
+    a.words[at] = a.words[at] | (field << shift)
+    true
+}
+
+// ── Branches ────────────────────────────────────────────────────────────
+
+priv fn Asm.b(mut a: Asm, to: Target) {
+    a.fixes.push(Fix { at: a.here(), reach: .Imm26, to })
+    a.put(0x1400_0000)
+}
+
+priv fn Asm.b_cond(mut a: Asm, cond: u32, to: Target) {
+    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
+    a.put(0x5400_0000 | cond)
+}
+
+priv fn Asm.cbz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
+    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
+    a.put(0x3400_0000 | sf_bit(sf) | rt)
+}
+
+priv fn Asm.cbnz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
+    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
+    a.put(0x3500_0000 | sf_bit(sf) | rt)
+}
+
+/// bl with a zero offset: the caller records the call site.
+priv fn Asm.bl(mut a: Asm) { a.put(0x9400_0000) }
+
+priv fn Asm.br(mut a: Asm, rn: u32) { a.put(0xd61f_0000 | (rn << 5)) }
+
+priv fn Asm.ret(mut a: Asm) { a.put(0xd65f_03c0) }
+
+/// adr rd, +words
+priv fn Asm.adr(mut a: Asm, rd: u32, words: u32) {
+    let bytes = words * 4
+    a.put(0x1000_0000 | ((bytes & 3) << 29) | ((bytes >> 2) << 5) | rd)
+}
+
+// ── Data processing ─────────────────────────────────────────────────────
+
+priv fn Asm.rrr(mut a: Asm, base: u32, sf: Sf, rd: u32, rn: u32, rm: u32) {
+    a.put(base | sf_bit(sf) | (rm << 16) | (rn << 5) | rd)
+}
+
+priv fn Asm.add(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x0b00_0000, sf, rd, rn, rm) }
+priv fn Asm.sub(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x4b00_0000, sf, rd, rn, rm) }
+priv fn Asm.cmp(mut a: Asm, sf: Sf, rn: u32, rm: u32) { a.rrr(0x6b00_0000, sf, ZR, rn, rm) }
+priv fn Asm.and(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x0a00_0000, sf, rd, rn, rm) }
+priv fn Asm.orr(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x2a00_0000, sf, rd, rn, rm) }
+priv fn Asm.eor(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x4a00_0000, sf, rd, rn, rm) }
+priv fn Asm.mul(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1b00_7c00, sf, rd, rn, rm) }
+priv fn Asm.sdiv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_0c00, sf, rd, rn, rm) }
+priv fn Asm.udiv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_0800, sf, rd, rn, rm) }
+priv fn Asm.lslv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_2000, sf, rd, rn, rm) }
+priv fn Asm.lsrv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_2400, sf, rd, rn, rm) }
+priv fn Asm.asrv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_2800, sf, rd, rn, rm) }
+priv fn Asm.rorv(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32) { a.rrr(0x1ac0_2c00, sf, rd, rn, rm) }
+priv fn Asm.neg(mut a: Asm, sf: Sf, rd: u32, rm: u32) { a.sub(sf, rd, ZR, rm) }
+priv fn Asm.mov(mut a: Asm, sf: Sf, rd: u32, rm: u32) { a.orr(sf, rd, ZR, rm) }
+
+/// msub rd, rn, rm, ra: rd = ra - rn * rm
+priv fn Asm.msub(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32, ra: u32) {
+    a.put(0x1b00_8000 | sf_bit(sf) | (rm << 16) | (ra << 10) | (rn << 5) | rd)
+}
+
+priv fn Asm.clz(mut a: Asm, sf: Sf, rd: u32, rn: u32) { a.put(0x5ac0_1000 | sf_bit(sf) | (rn << 5) | rd) }
+priv fn Asm.rbit(mut a: Asm, sf: Sf, rd: u32, rn: u32) { a.put(0x5ac0_0000 | sf_bit(sf) | (rn << 5) | rd) }
+
+/// csel rd, rn, rm, cond: rd = cond ? rn : rm
+priv fn Asm.csel(mut a: Asm, sf: Sf, rd: u32, rn: u32, rm: u32, cond: u32) {
+    a.put(0x1a80_0000 | sf_bit(sf) | (rm << 16) | (cond << 12) | (rn << 5) | rd)
+}
+
+/// cset wd, cond: csinc wd, wzr, wzr, !cond
+priv fn Asm.cset(mut a: Asm, rd: u32, cond: u32) {
+    a.put(0x1a9f_07e0 | ((cond ^ 1) << 12) | rd)
+}
+
+/// ccmp rn, #imm5, #nzcv, cond
+priv fn Asm.ccmp_imm(mut a: Asm, sf: Sf, rn: u32, imm: u32, nzcv: u32, cond: u32) {
+    a.put(0x7a40_0800 | sf_bit(sf) | (imm << 16) | (cond << 12) | (rn << 5) | nzcv)
+}
+
+priv fn Asm.add_imm(mut a: Asm, sf: Sf, rd: u32, rn: u32, imm: u32) {
+    a.put(0x1100_0000 | sf_bit(sf) | (imm << 10) | (rn << 5) | rd)
+}
+
+priv fn Asm.sub_imm(mut a: Asm, sf: Sf, rd: u32, rn: u32, imm: u32) {
+    a.put(0x5100_0000 | sf_bit(sf) | (imm << 10) | (rn << 5) | rd)
+}
+
+priv fn Asm.cmp_imm(mut a: Asm, sf: Sf, rn: u32, imm: u32) {
+    a.put(0x7100_0000 | sf_bit(sf) | (imm << 10) | (rn << 5) | ZR)
+}
+
+priv fn Asm.cmn_imm(mut a: Asm, sf: Sf, rn: u32, imm: u32) {
+    a.put(0x3100_0000 | sf_bit(sf) | (imm << 10) | (rn << 5) | ZR)
+}
+
+/// add xd, xn, xm, lsl #shift
+priv fn Asm.add_lsl(mut a: Asm, rd: u32, rn: u32, rm: u32, shift: u32) {
+    a.put(0x8b00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd)
+}
+
+/// sub xd, xn, xm, lsl #shift
+priv fn Asm.sub_lsl(mut a: Asm, rd: u32, rn: u32, rm: u32, shift: u32) {
+    a.put(0xcb00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd)
+}
+
+/// lsr xd, xn, #shift: ubfm xd, xn, #shift, #63
+priv fn Asm.lsr_imm(mut a: Asm, rd: u32, rn: u32, shift: u32) {
+    a.put(0xd340_fc00 | (shift << 16) | (rn << 5) | rd)
+}
+
+/// add xd, xn, wm, uxtw #shift
+priv fn Asm.add_uxtw(mut a: Asm, rd: u32, rn: u32, rm: u32, shift: u32) {
+    a.put(0x8b20_4000 | (rm << 16) | (shift << 10) | (rn << 5) | rd)
+}
+
+/// sbfm: sign-extends the low `bits` bits of rn.
+priv fn Asm.sext(mut a: Asm, sf: Sf, rd: u32, rn: u32, bits: u32) {
+    let base: u32 = match sf {
+        .W => 0x1300_0000,
+        .X => 0x9340_0000,
+    }
+    a.put(base | ((bits - 1) << 10) | (rn << 5) | rd)
+}
+
+/// Loads a 64-bit constant with movz and movk.
+priv fn Asm.mov_imm(mut a: Asm, rd: u32, v: u64) {
+    a.put(0xd280_0000 | ((v & HALF_MASK).to_u32() << 5) | rd)
+    for hw in 1..4u32 {
+        let part = ((v >> (hw * HALF_BITS)) & HALF_MASK).to_u32()
+        if part != 0 {
+            a.put(0xf280_0000 | (hw << 21) | (part << 5) | rd)
+        }
+    }
+}
+
+/// popcnt through the vector unit: fmov d0, xn; cnt; addv; fmov.
+priv fn Asm.popcnt(mut a: Asm, rd: u32, rn: u32) {
+    a.put(0x9e67_0000 | (rn << 5))
+    a.put(0x0e20_5800)
+    a.put(0x0e31_b800)
+    a.put(0x1e26_0000 | rd)
+}
+
+// ── Loads and stores ────────────────────────────────────────────────────
+
+/// Memory access sizes, for the register-offset forms.
+@derive(Copy, Eq)
+priv enum Access {
+    U8
+    S8W
+    S8X
+    U16
+    S16W
+    S16X
+    U32
+    S32X
+    U64
+}
+
+/// ldr with a register offset: rt = mem[rn + rm]
+priv fn Asm.ldr_reg(mut a: Asm, acc: Access, rt: u32, rn: u32, rm: u32) {
+    let base: u32 = match acc {
+        .U8 => 0x3860_6800,
+        .S8W => 0x38e0_6800,
+        .S8X => 0x38a0_6800,
+        .U16 => 0x7860_6800,
+        .S16W => 0x78e0_6800,
+        .S16X => 0x78a0_6800,
+        .U32 => 0xb860_6800,
+        .S32X => 0xb8a0_6800,
+        .U64 => 0xf860_6800,
+    }
+    a.put(base | (rm << 16) | (rn << 5) | rt)
+}
+
+/// str with a register offset: mem[rn + rm] = rt, `bytes` wide.
+priv fn Asm.str_reg(mut a: Asm, bytes: u64, rt: u32, rn: u32, rm: u32) {
+    let base: u32 = match bytes {
+        1 => 0x3820_6800,
+        2 => 0x7820_6800,
+        4 => 0xb820_6800,
+        _ => 0xf820_6800,
+    }
+    a.put(base | (rm << 16) | (rn << 5) | rt)
+}
+
+/// ldr xt, [xn, #words * 8]
+priv fn Asm.ldr_x(mut a: Asm, rt: u32, rn: u32, words: u32) { a.put(0xf940_0000 | (words << 10) | (rn << 5) | rt) }
+
+/// ldr wt, [xn, #halves * 4]
+priv fn Asm.ldr_w(mut a: Asm, rt: u32, rn: u32, halves: u32) { a.put(0xb940_0000 | (halves << 10) | (rn << 5) | rt) }
+
+/// str xt, [xn, #words * 8]
+priv fn Asm.str_x(mut a: Asm, rt: u32, rn: u32, words: u32) { a.put(0xf900_0000 | (words << 10) | (rn << 5) | rt) }
+
+/// str x30, [sp, #-16]!
+priv fn Asm.push_lr(mut a: Asm) { a.put(0xf81f_0ffe) }
+
+/// ldr x30, [sp], #16
+priv fn Asm.pop_lr(mut a: Asm) { a.put(0xf841_07fe) }
+
+// ══ Lowering ═══════════════════════════════════════════════════════════
+
+// Lowers one function's IR ops to arm64.
+//
+//   prologue │ op │ op │ ... │ exit │ trap stubs
+//
+// Each op is a template: load operand slots into scratch registers, compute,
+// store the result slot. Slot offsets and branch targets are its holes.
+//   I32Add(Bin { d: 4, a: 4, b: 5 })  ─▶  ldr w9, [x19, #32]; ldr w10, [x19, #40]
+//                                         add w9, w9, w10;    str x9, [x19, #32]
+//
+// i32 values stay zero-extended in their slots, as the interpreter keeps them.
+
+// Pinned registers, loaded by `bw_jit_enter`.
+const FRAME: u32 = 19
+const MEM: u32 = 20
+const MEM_LEN: u32 = 21
+const GLOBALS: u32 = 22
+const LIMIT: u32 = 23
+const DEPTH: u32 = 24
+
+// Scratch registers.
+const T0: u32 = 9
+const T1: u32 = 10
+const T2: u32 = 11
+const ADDR: u32 = 16
+
+/// A slot is 8 bytes: index << 3.
+const SLOT_SHIFT: u32 = 3
+/// Largest slot an `ldr w` immediate reaches (its offset scales by 4).
+const W_SLOT_MAX: u32 = 2047
+const PAGE_SHIFT: u32 = 16
+
+/// A `bl` to patch once every function has an address.
+@derive(Copy)
+priv struct CallSite {
+    at: u64
+    callee: u32
+}
+
+/// One function's code; branches inside it are resolved.
+priv struct Lowered {
+    words: Vec<u32>
+    calls: Vec<CallSite>
+}
+
+/// The functions native code may call: store addresses `first..first + n`.
+@derive(Copy)
+priv struct Batch {
+    first: u32
+    n: u32
+}
+
+/// Integer binary operations.
+@derive(Copy, Eq)
+priv enum IntOp {
+    Add
+    Sub
+    Mul
+    And
+    Or
+    Xor
+    Shl
+    ShrS
+    ShrU
+    Rotl
+    Rotr
+    DivS
+    DivU
+    RemS
+    RemU
+}
+
+/// Lowers `f`, or `.None` if it uses an op this backend lacks.
+priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch) -> Option<Lowered> {
+    let a = Asm.new()
+    let calls: Vec<CallSite> = []
+
+    // Prologue: keep the return address, count the call, check the frame fits.
+    a.push_lr()
+    a.sub_imm(.X, DEPTH, DEPTH, 1)
+    a.cbz(.X, DEPTH, .Trap(wasm.JIT_STACK))
+    a.slot_addr(T0, f.frame)
+    a.cmp(.X, T0, LIMIT)
+    a.b_cond(HI, .Trap(wasm.JIT_STACK))
+    for k in f.params..f.locals {
+        a.store(ZR, k)
+    }
+
+    let op_at: Vec<u64> = []
+    for pc in f.entry..f.end {
+        op_at.push(a.here())
+        if !a.op(code, pc, batch, mut calls) {
+            return .None
+        }
+    }
+
+    // Falling off the end returns normally.
+    a.mov_imm(X0, 0)
+    let exit = a.here()
+    a.add_imm(.X, DEPTH, DEPTH, 1)
+    a.pop_lr()
+    a.ret()
+
+    // One stub per trap code: return it.
+    let traps: Vec<u32> = []
+    let trap_at: Vec<u64> = []
+    for fx in a.fixes {
+        if fx.to is .Trap(c) && position(traps, c).is_none() {
+            traps.push(c)
+        }
+    }
+    for c in traps {
+        trap_at.push(a.here())
+        a.mov_imm(X0, c.to_u64())
+        a.b(.Exit)
+    }
+
+    let fixes = a.fixes.clone()
+    for fx in fixes {
+        let to = match fx.to {
+            .Op(i) => op_at[i - f.entry],
+            .Exit => exit,
+            .Trap(c) => trap_at[position(traps, c) ?? 0],
+        }
+        if !a.patch(fx.at, fx.reach, to) {
+            return .None
+        }
+    }
+    .Some(Lowered { words: a.words, calls })
+}
+
+priv fn position(xs: Vec<u32>, x: u32) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == x {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Lays out the `ok` functions back to back and patches their calls.
+/// Returns the code and each function's word offset.
+priv fn link(low: Vec<Option<Lowered>>, ok: Vec<bool>, batch: Batch) -> (Vec<u32>, Vec<u64>) {
+    let a = Asm.new()
+    let at: Vec<u64> = []
+    for i in 0..low.len() {
+        at.push(a.here())
+        if ok[i] && low[i] is .Some(l) {
+            for w in l.words {
+                a.put(w)
+            }
+        }
+    }
+    for i in 0..low.len() {
+        if ok[i] && low[i] is .Some(l) {
+            for c in l.calls {
+                let _ = a.patch(at[i] + c.at, .Imm26, at[(c.callee - batch.first).to_u64()])
+            }
+        }
+    }
+    (a.words, at)
+}
+
+/// Emits op `code[pc]`; false if unsupported.
+priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, mut calls: Vec<CallSite>) -> bool {
+    match code[pc] {
+        // Control.
+        .Unreachable => a.b(.Trap(wasm.JIT_UNREACHABLE)),
+        .Jump(t) => a.b(.Op(t.to_u64())),
+        .Br(b) => {
+            a.copy_slots(b.from, b.to, b.n)
+            a.b(.Op(b.target.to_u64()))
+        }
+        .BrIf { cond, target } => {
+            a.load(.W, T0, cond)
+            a.cbnz(.W, T0, .Op(target.to_u64()))
+        }
+        .BrIfNot { cond, target } => {
+            a.load(.W, T0, cond)
+            a.cbz(.W, T0, .Op(target.to_u64()))
+        }
+        .BrTable { idx, count } => a.br_table(pc, idx, count),
+        .Return { from, n } => {
+            a.copy_slots(from, 0, n)
+            a.mov_imm(X0, 0)
+            a.b(.Exit)
+        }
+        .Call { func, base } => {
+            if func < batch.first || func >= batch.first + batch.n {
+                return false
+            }
+            a.call(func, base, mut calls)
+        }
+
+        // Slots.
+        .Const { d, v } => {
+            a.mov_imm(T0, v)
+            a.store(T0, d)
+        }
+        .Copy(x) => a.copy_slots(x.a, x.d, 1),
+        .Select { d, a: x, b, c } => {
+            a.load(.X, T0, x)
+            a.load(.X, T1, b)
+            a.load(.W, T2, c)
+            a.cmp_imm(.W, T2, 0)
+            a.csel(.X, T0, T0, T1, NE)
+            a.store(T0, d)
+        }
+        .GlobalGet { d, g } => a.global_get(d, g),
+        .GlobalSet { g, s } => a.global_set(g, s),
+        .GlobalGet2 { d, g } => {
+            a.global_get(d, g)
+            a.global_get(d + 1, g + 1)
+        }
+        .GlobalSet2 { g, s } => {
+            a.global_set(g, s)
+            a.global_set(g + 1, s + 1)
+        }
+
+        // Memory.
+        .MemorySize(d) => {
+            a.lsr_imm(T0, MEM_LEN, PAGE_SHIFT)
+            a.store(T0, d)
+        }
+        .I32Load(x) => a.ld(x, .U32, 4),
+        .I64Load(x) => a.ld(x, .U64, 8),
+        .F32Load(x) => a.ld(x, .U32, 4),
+        .F64Load(x) => a.ld(x, .U64, 8),
+        .I32Load8S(x) => a.ld(x, .S8W, 1),
+        .I32Load8U(x) => a.ld(x, .U8, 1),
+        .I32Load16S(x) => a.ld(x, .S16W, 2),
+        .I32Load16U(x) => a.ld(x, .U16, 2),
+        .I64Load8S(x) => a.ld(x, .S8X, 1),
+        .I64Load8U(x) => a.ld(x, .U8, 1),
+        .I64Load16S(x) => a.ld(x, .S16X, 2),
+        .I64Load16U(x) => a.ld(x, .U16, 2),
+        .I64Load32S(x) => a.ld(x, .S32X, 4),
+        .I64Load32U(x) => a.ld(x, .U32, 4),
+        .I32Store(x) => a.st(x, 4),
+        .I64Store(x) => a.st(x, 8),
+        .F32Store(x) => a.st(x, 4),
+        .F64Store(x) => a.st(x, 8),
+        .I32Store8(x) => a.st(x, 1),
+        .I32Store16(x) => a.st(x, 2),
+        .I64Store8(x) => a.st(x, 1),
+        .I64Store16(x) => a.st(x, 2),
+        .I64Store32(x) => a.st(x, 4),
+
+        // i32.
+        .I32Eqz(x) => a.eqz(.W, x),
+        .I32Eq(x) => a.cmp_op(.W, x, EQ),
+        .I32Ne(x) => a.cmp_op(.W, x, NE),
+        .I32LtS(x) => a.cmp_op(.W, x, LT),
+        .I32LtU(x) => a.cmp_op(.W, x, LO),
+        .I32GtS(x) => a.cmp_op(.W, x, GT),
+        .I32GtU(x) => a.cmp_op(.W, x, HI),
+        .I32LeS(x) => a.cmp_op(.W, x, LE),
+        .I32LeU(x) => a.cmp_op(.W, x, LS),
+        .I32GeS(x) => a.cmp_op(.W, x, GE),
+        .I32GeU(x) => a.cmp_op(.W, x, HS),
+        .I32Clz(x) => a.clz_op(.W, x),
+        .I32Ctz(x) => a.ctz_op(.W, x),
+        .I32Popcnt(x) => a.popcnt_op(.W, x),
+        .I32Add(x) => a.bin(.W, x, .Add),
+        .I32Sub(x) => a.bin(.W, x, .Sub),
+        .I32Mul(x) => a.bin(.W, x, .Mul),
+        .I32DivS(x) => a.bin(.W, x, .DivS),
+        .I32DivU(x) => a.bin(.W, x, .DivU),
+        .I32RemS(x) => a.bin(.W, x, .RemS),
+        .I32RemU(x) => a.bin(.W, x, .RemU),
+        .I32And(x) => a.bin(.W, x, .And),
+        .I32Or(x) => a.bin(.W, x, .Or),
+        .I32Xor(x) => a.bin(.W, x, .Xor),
+        .I32Shl(x) => a.bin(.W, x, .Shl),
+        .I32ShrS(x) => a.bin(.W, x, .ShrS),
+        .I32ShrU(x) => a.bin(.W, x, .ShrU),
+        .I32Rotl(x) => a.bin(.W, x, .Rotl),
+        .I32Rotr(x) => a.bin(.W, x, .Rotr),
+
+        // i64.
+        .I64Eqz(x) => a.eqz(.X, x),
+        .I64Eq(x) => a.cmp_op(.X, x, EQ),
+        .I64Ne(x) => a.cmp_op(.X, x, NE),
+        .I64LtS(x) => a.cmp_op(.X, x, LT),
+        .I64LtU(x) => a.cmp_op(.X, x, LO),
+        .I64GtS(x) => a.cmp_op(.X, x, GT),
+        .I64GtU(x) => a.cmp_op(.X, x, HI),
+        .I64LeS(x) => a.cmp_op(.X, x, LE),
+        .I64LeU(x) => a.cmp_op(.X, x, LS),
+        .I64GeS(x) => a.cmp_op(.X, x, GE),
+        .I64GeU(x) => a.cmp_op(.X, x, HS),
+        .I64Clz(x) => a.clz_op(.X, x),
+        .I64Ctz(x) => a.ctz_op(.X, x),
+        .I64Popcnt(x) => a.popcnt_op(.X, x),
+        .I64Add(x) => a.bin(.X, x, .Add),
+        .I64Sub(x) => a.bin(.X, x, .Sub),
+        .I64Mul(x) => a.bin(.X, x, .Mul),
+        .I64DivS(x) => a.bin(.X, x, .DivS),
+        .I64DivU(x) => a.bin(.X, x, .DivU),
+        .I64RemS(x) => a.bin(.X, x, .RemS),
+        .I64RemU(x) => a.bin(.X, x, .RemU),
+        .I64And(x) => a.bin(.X, x, .And),
+        .I64Or(x) => a.bin(.X, x, .Or),
+        .I64Xor(x) => a.bin(.X, x, .Xor),
+        .I64Shl(x) => a.bin(.X, x, .Shl),
+        .I64ShrS(x) => a.bin(.X, x, .ShrS),
+        .I64ShrU(x) => a.bin(.X, x, .ShrU),
+        .I64Rotl(x) => a.bin(.X, x, .Rotl),
+        .I64Rotr(x) => a.bin(.X, x, .Rotr),
+
+        // Integer conversions.
+        .I32WrapI64(x) => a.extend(x, .W, 0),
+        .I64ExtendI32U(x) => a.extend(x, .W, 0),
+        .I64ExtendI32S(x) => a.extend(x, .X, 32),
+        .I32Extend8S(x) => a.extend(x, .W, 8),
+        .I32Extend16S(x) => a.extend(x, .W, 16),
+        .I64Extend8S(x) => a.extend(x, .X, 8),
+        .I64Extend16S(x) => a.extend(x, .X, 16),
+        .I64Extend32S(x) => a.extend(x, .X, 32),
+
+        _ => return false,
+    }
+    true
+}
+
+// ── Slots ───────────────────────────────────────────────────────────────
+
+/// rd = address of slot `slot`
+priv fn Asm.slot_addr(mut a: Asm, rd: u32, slot: u32) {
+    a.mov_imm(rd, slot.to_u64())
+    a.add_lsl(rd, FRAME, rd, SLOT_SHIFT)
+}
+
+/// Loads a slot; a `.W` load zero-extends its low half.
+priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
+    if sf == .X && slot <= IMM12_MAX {
+        a.ldr_x(rt, FRAME, slot)
+        return
+    }
+    if sf == .W && slot <= W_SLOT_MAX {
+        a.ldr_w(rt, FRAME, slot * 2)
+        return
+    }
+    a.slot_addr(ADDR, slot)
+    if sf == .X {
+        a.ldr_x(rt, ADDR, 0)
+    } else {
+        a.ldr_w(rt, ADDR, 0)
+    }
+}
+
+priv fn Asm.store(mut a: Asm, rt: u32, slot: u32) {
+    if slot <= IMM12_MAX {
+        a.str_x(rt, FRAME, slot)
+        return
+    }
+    a.slot_addr(ADDR, slot)
+    a.str_x(rt, ADDR, 0)
+}
+
+priv fn Asm.copy_slots(mut a: Asm, from: u32, to: u32, n: u32) {
+    if from == to {
+        return
+    }
+    for k in 0..n {
+        a.load(.X, T0, from + k)
+        a.store(T0, to + k)
+    }
+}
+
+priv fn Asm.global_get(mut a: Asm, d: u32, g: u32) {
+    a.global_addr(g)
+    a.ldr_x(T0, ADDR, 0)
+    a.store(T0, d)
+}
+
+priv fn Asm.global_set(mut a: Asm, g: u32, s: u32) {
+    a.load(.X, T0, s)
+    a.global_addr(g)
+    a.str_x(T0, ADDR, 0)
+}
+
+/// ADDR = address of global `g`
+priv fn Asm.global_addr(mut a: Asm, g: u32) {
+    a.mov_imm(ADDR, g.to_u64())
+    a.add_lsl(ADDR, GLOBALS, ADDR, SLOT_SHIFT)
+}
+
+// ── Control ─────────────────────────────────────────────────────────────
+
+// Clamps the index, then jumps through a table of `b`s, one per label:
+//   adr x10, table; add x10, x10, w9, uxtw #2; br x10; table: b L0; b L1; ...
+priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
+    a.load(.W, T0, idx)
+    a.mov_imm(T1, count.to_u64())
+    a.cmp(.W, T0, T1)
+    a.csel(.W, T0, T0, T1, LO)
+    a.adr(T1, 3)
+    a.add_uxtw(T1, T1, T0, 2)
+    a.br(T1)
+    for i in 0..count.to_u64() + 1 {
+        a.b(.Op(pc + 1 + i))
+    }
+}
+
+// The callee's frame starts at slot `base`; a non-zero exit code propagates.
+priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
+    a.mov_imm(ADDR, base.to_u64())
+    a.add_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT)
+    calls.push(CallSite { at: a.here(), callee: func })
+    a.bl()
+    a.mov_imm(ADDR, base.to_u64())
+    a.sub_lsl(FRAME, FRAME, ADDR, SLOT_SHIFT)
+    a.cbnz(.W, X0, .Exit)
+}
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// T0 = effective address of an access of `size` bytes, bounds-checked.
+priv fn Asm.ea(mut a: Asm, addr: u32, off: u32, size: u32) {
+    a.load(.W, T0, addr)
+    if off != 0 {
+        a.mov_imm(T1, off.to_u64())
+        a.add(.X, T0, T0, T1)
+    }
+    a.add_imm(.X, T1, T0, size)
+    a.cmp(.X, T1, MEM_LEN)
+    a.b_cond(HI, .Trap(wasm.JIT_MEMORY))
+}
+
+priv fn Asm.ld(mut a: Asm, x: wasm.Ld, acc: Access, size: u32) {
+    a.ea(x.a, x.off, size)
+    a.ldr_reg(acc, T0, MEM, T0)
+    a.store(T0, x.d)
+}
+
+priv fn Asm.st(mut a: Asm, x: wasm.St, size: u32) {
+    a.ea(x.a, x.off, size)
+    a.load(.X, T1, x.v)
+    a.str_reg(size.to_u64(), T1, MEM, T0)
+}
+
+// ── Integers ────────────────────────────────────────────────────────────
+
+priv fn Asm.bin(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp) {
+    a.load(sf, T0, x.a)
+    a.load(sf, T1, x.b)
+    match k {
+        .Add => a.add(sf, T0, T0, T1),
+        .Sub => a.sub(sf, T0, T0, T1),
+        .Mul => a.mul(sf, T0, T0, T1),
+        .And => a.and(sf, T0, T0, T1),
+        .Or => a.orr(sf, T0, T0, T1),
+        .Xor => a.eor(sf, T0, T0, T1),
+        .Shl => a.lslv(sf, T0, T0, T1),
+        .ShrS => a.asrv(sf, T0, T0, T1),
+        .ShrU => a.lsrv(sf, T0, T0, T1),
+        .Rotr => a.rorv(sf, T0, T0, T1),
+        .Rotl => {
+            a.neg(sf, T1, T1)
+            a.rorv(sf, T0, T0, T1)
+        }
+        .DivS => {
+            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
+            // MIN / -1 overflows: b == -1 and a - 1 overflows.
+            a.cmn_imm(sf, T1, 1)
+            a.ccmp_imm(sf, T0, 1, 0, EQ)
+            a.b_cond(VS, .Trap(wasm.JIT_OVERFLOW))
+            a.sdiv(sf, T0, T0, T1)
+        }
+        .DivU => {
+            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
+            a.udiv(sf, T0, T0, T1)
+        }
+        // a - (a / b) * b; MIN % -1 is 0, as sdiv wraps.
+        .RemS => {
+            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
+            a.sdiv(sf, T2, T0, T1)
+            a.msub(sf, T0, T2, T1, T0)
+        }
+        .RemU => {
+            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
+            a.udiv(sf, T2, T0, T1)
+            a.msub(sf, T0, T2, T1, T0)
+        }
+    }
+    a.store(T0, x.d)
+}
+
+priv fn Asm.cmp_op(mut a: Asm, sf: Sf, x: wasm.Bin, cond: u32) {
+    a.load(sf, T0, x.a)
+    a.load(sf, T1, x.b)
+    a.cmp(sf, T0, T1)
+    a.cset(T0, cond)
+    a.store(T0, x.d)
+}
+
+priv fn Asm.eqz(mut a: Asm, sf: Sf, x: wasm.Un) {
+    a.load(sf, T0, x.a)
+    a.cmp_imm(sf, T0, 0)
+    a.cset(T0, EQ)
+    a.store(T0, x.d)
+}
+
+priv fn Asm.clz_op(mut a: Asm, sf: Sf, x: wasm.Un) {
+    a.load(sf, T0, x.a)
+    a.clz(sf, T0, T0)
+    a.store(T0, x.d)
+}
+
+priv fn Asm.ctz_op(mut a: Asm, sf: Sf, x: wasm.Un) {
+    a.load(sf, T0, x.a)
+    a.rbit(sf, T0, T0)
+    a.clz(sf, T0, T0)
+    a.store(T0, x.d)
+}
+
+// A `.W` load leaves the high half zero, so a 64-bit count is right for both.
+priv fn Asm.popcnt_op(mut a: Asm, sf: Sf, x: wasm.Un) {
+    a.load(sf, T0, x.a)
+    a.popcnt(T0, T0)
+    a.store(T0, x.d)
+}
+
+/// Loads `x.a` at width `sf`, sign-extending its low `bits` bits (0: none).
+priv fn Asm.extend(mut a: Asm, x: wasm.Un, sf: Sf, bits: u32) {
+    a.load(sf, T0, x.a)
+    if bits != 0 {
+        a.sext(sf, T0, T0, bits)
+    }
+    a.store(T0, x.d)
+}

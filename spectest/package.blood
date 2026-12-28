@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "spectest.main"
     caps: [.Fs, .Stdio, .Env]
-    deps: [Dep { name: "wasm", caps: [] }]
+    deps: [Dep { name: "wasm", caps: [] }, Dep { name: "jit", allow_ffi: true }]
 }

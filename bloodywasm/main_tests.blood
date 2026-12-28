@@ -13,7 +13,7 @@ test "cat reads a ramfs file" {
         ns.close(h)?
         wasip1.Config { args: ["cat", "/f"], env: [], ns, preopens: ["/"] }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasip1.Wasi(move cfg) } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasm.Jit.None, wasip1.Wasi(move cfg) } {
         assert start(mut store, move c, imports) == 0
         assert std.sys.Stdio.Capture.stdout_bytes() == b"from ramfs".to_vec()
     }
@@ -29,7 +29,7 @@ test "stdio reports a terminal when the host has one" {
         ns.bind(.Cons, DEV)?
         wasip1.Config { args: ["wasi", "stat"], env: [], ns, preopens: ["/"] }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasip1.Wasi(move cfg) } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasm.Jit.None, wasip1.Wasi(move cfg) } {
         std.sys.Stdio.Capture.set_tty(true)
         assert start(mut store, move c, imports) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?

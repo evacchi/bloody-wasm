@@ -1,0 +1,65 @@
+namespace jit
+
+// The arm64 backend behind `wasm.Jit`.
+//
+//   compile: lower each function ─▶ drop those calling a dropped one, until
+//            none changes ─▶ lay out the rest, patch calls ─▶ install
+//
+// On other architectures it compiles nothing.
+
+pub layer jit.Native: wasm.Jit needs { Rt } {
+    fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> { compile(code, funcs) }
+    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32 {
+        Rt.call(entry, mut slots, fp, mut mem, mut globals, depth)
+    }
+}
+
+priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
+    if Rt.supported() == 0 || funcs.is_empty() {
+        return []
+    }
+
+    let batch = Batch { first: funcs[0].addr, n: funcs.len().to_u32() }
+    let low: Vec<Option<Lowered>> = []
+    for f in funcs {
+        low.push(lower(code, f, batch))
+    }
+    let ok = callable(low, batch)
+
+    let (words, at) = link(low, ok, batch)
+    if words.is_empty() {
+        return []
+    }
+
+    let base = Rt.install(words)
+    let entries: Vec<u64> = []
+    for i in 0..low.len() {
+        entries.push(if ok[i] && base != 0 { base + at[i] * 4 } else { 0 })
+    }
+    entries
+}
+
+/// Which functions compile: lowered, and calling only functions that compile.
+priv fn callable(low: Vec<Option<Lowered>>, batch: Batch) -> Vec<bool> {
+    let ok: Vec<bool> = []
+    for l in low {
+        ok.push(l.is_some())
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..low.len() {
+            if !ok[i] {
+                continue
+            }
+            let .Some(l) = low[i] else { continue }
+            for c in l.calls {
+                if !ok[(c.callee - batch.first).to_u64()] {
+                    ok[i] = false
+                    changed = true
+                }
+            }
+        }
+    }
+    ok
+}

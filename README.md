@@ -10,10 +10,9 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 
 ## Status
 
-- **Wasm 2.0, scalar:** every non-SIMD spec test passes.
-- **SIMD (v128):** in progress.
+- **Wasm 2.0, SIMD included:** every spec test in binary format passes.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR. A copy-and-patch JIT for arm64 is the goal; the IR is its seam.
+- **Execution:** an interpreter over a register IR, and an arm64 JIT that stamps out a hand-encoded template per op. The JIT compiles whole functions that use integer, memory and control ops, and that call only such functions; the rest is interpreted.
 
 ## How it works
 
@@ -48,6 +47,7 @@ Each layer only talks to the one below it:
 | Package | What | Needs |
 |---|---|---|
 | `wasm` | Decoder, validator, compiler, store, interpreter | nothing from the host |
+| `jit` | arm64 backend behind `wasm.Jit` | FFI |
 | `vfs` | Namespace, ramfs, console, binds | `Stdio` |
 | `hostfs` | Host directories, confined to their root | `Fs`, FFI |
 | `wasip1` | WASI preview 1 over `wasm.Host` and `vfs` | `Stdio`, `Clock`, `Random` |
@@ -91,7 +91,8 @@ bloodywasm --mount "$PWD:/work" cat.wasm /work/README.md
 blood test                      # unit tests
 blood lint
 blood build spectest.main --release -o out/spectest
-out/spectest                    # the whole Wasm 2.0 spec suite
+out/spectest                    # the whole Wasm 2.0 spec suite, with the JIT
+out/spectest --interp           # the same, interpreter only
 ```
 
 The spec suite in `testdata/spectest` comes from [wazero](https://github.com/wazero/wazero).
@@ -105,7 +106,7 @@ blood build wasmbench.main --release -o out/wasmbench
 bench/run.sh 3 0                # iterations, warmup; writes results/
 ```
 
-CI runs them on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
+CI runs them on x86-64, where everything is interpreted, and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
 
 ## License
 

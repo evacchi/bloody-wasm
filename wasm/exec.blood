@@ -20,7 +20,7 @@ priv struct Frame {
 }
 
 /// Calls function `f` with `args` (one slot each); returns its results.
-pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host } fails { Trap } {
+pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host, Jit } fails { Trap } {
     let fi = s.p.funcs[f]
     reserve(mut s.slots, std.num.max(args.len(), fi.results.to_u64()))
     for i in 0..args.len() {
@@ -29,6 +29,8 @@ pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host 
 
     if fi.kind == .Host {
         host_call(mut s.st, mut s.slots, fi, 0, NO_MEMORY)?
+    } else if fi.native != 0 {
+        native_call(mut s.st, mut s.slots, fi, 0, MAX_FRAMES)?
     } else {
         run(s.p, mut s.st, mut s.slots, f)?
     }
@@ -134,7 +136,7 @@ priv fn mem_check(st: State, mem: u32, at: u64, n: u64) fails { Trap } {
 }
 
 /// Runs Wasm function `f` with its frame at slot 0 until it returns.
-priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } fails { Trap } {
+priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host, Jit } fails { Trap } {
     let frames: Vec<Frame> = []
     let fi = p.funcs[f]
     enter(mut s, fi, 0)?
@@ -182,6 +184,8 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } f
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.native != 0 {
+                    native_call(mut st, mut s, callee, at, MAX_FRAMES - frames.len())?
                 } else {
                     if frames.len() >= MAX_FRAMES {
                         fail trap(TRAP_STACK)
@@ -209,6 +213,8 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } f
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.native != 0 {
+                    native_call(mut st, mut s, callee, at, MAX_FRAMES - frames.len())?
                 } else {
                     if frames.len() >= MAX_FRAMES {
                         fail trap(TRAP_STACK)

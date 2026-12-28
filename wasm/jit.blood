@@ -1,0 +1,56 @@
+namespace wasm
+
+// The seam for a native backend. The core stays portable: a backend package
+// provides `Jit`; by default nothing compiles and everything is interpreted.
+//
+//   instantiate ──▶ Jit.compile(code, funcs) ──▶ a native entry per function (0: interpret)
+//   run: Call f ──▶ native? ──▶ Jit.call(entry, slots, fp, memory, globals) ──▶ exit code
+//
+// A backend compiles whole functions only, and native code calls only native
+// code of the same instance: the interpreter is never re-entered.
+
+/// A function a backend may compile: its ops are `code[entry..end]`.
+@derive(Copy)
+pub struct JitFunc {
+    /// Store address: the id `Call` ops name.
+    pub addr: u32
+    pub entry: u64
+    pub end: u64
+    pub params: u32
+    pub locals: u32
+    pub frame: u32
+}
+
+// Exit codes of native code.
+pub const JIT_OK: u32 = 0
+pub const JIT_UNREACHABLE: u32 = 1
+pub const JIT_DIV_ZERO: u32 = 2
+pub const JIT_OVERFLOW: u32 = 3
+pub const JIT_CONVERSION: u32 = 4
+pub const JIT_MEMORY: u32 = 5
+pub const JIT_STACK: u32 = 6
+
+pub service Jit default Jit.None {
+    /// Compiles what it can of one instance's functions; returns an entry per function, 0 where it declined.
+    fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64>
+    /// Runs native code with its frame at `slots[fp]`; returns a `JIT_*` code.
+    /// Frames may use slots up to the end of `slots`, and nest `depth` deep.
+    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32
+}
+
+/// No backend: everything is interpreted.
+pub layer Jit.None: Jit {
+    fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64> { [] }
+    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], mut globals: [u64], depth: u64) -> u32 { JIT_UNREACHABLE }
+}
+
+priv fn jit_trap(code: u32) -> Trap {
+    match code {
+        JIT_UNREACHABLE => trap(TRAP_UNREACHABLE),
+        JIT_DIV_ZERO => trap(TRAP_DIV_ZERO),
+        JIT_OVERFLOW => trap(TRAP_OVERFLOW),
+        JIT_CONVERSION => trap(TRAP_INVALID_CONVERSION),
+        JIT_MEMORY => trap(TRAP_MEMORY),
+        _ => trap(TRAP_STACK),
+    }
+}

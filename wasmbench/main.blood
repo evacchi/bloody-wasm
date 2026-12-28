@@ -100,7 +100,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     }
 
     let samples = try {
-        provide { wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock, vfs.HostIo.None } {
+        provide { jit.Rt, jit.Native, wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock, vfs.HostIo.None } {
             measure(mut store, move c, imports, iterations, warmup)?
         }
     } catch {
@@ -169,7 +169,7 @@ priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails 
 }
 
 // A clean exit (proc_exit 0) ends `_start` without being an error.
-priv fn call_ok(mut store: wasm.Store, f: u32) needs { wasm.Host } fails { wasm.Trap } {
+priv fn call_ok(mut store: wasm.Store, f: u32) needs { wasm.Host, wasm.Jit } fails { wasm.Trap } {
     let r = try store.invoke(f, [])
     if r is .Err(t) {
         let status = wasip1.exit_status(wasm.Trap { why: t.why.clone() })
@@ -186,7 +186,7 @@ priv fn export_func(store: wasm.Store, inst: u32, name: str) -> u32 fails { wasm
     f
 }
 
-priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Host, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
+priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Host, wasm.Jit, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
     let inst = store.instantiate(move c, imports)?
     call_ok(mut store, export_func(store, inst, "_start")?)?
     let run = export_func(store, inst, "run")?

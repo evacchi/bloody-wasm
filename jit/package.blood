@@ -1,0 +1,11 @@
+Package {
+    name: "jit"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "wasm" }]
+    // rt.c: executable memory and the native entry stub.
+    ffi: Ffi {
+        symbols: ["bw_jit_*"]
+        common: Link { c_sources: ["rt.c"] }
+    }
+}

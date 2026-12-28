@@ -1,0 +1,7 @@
+namespace jit
+
+extern service Rt {
+    fn supported() -> u32 = "bw_jit_supported"
+    fn install(words: [u32]) -> u64 = "bw_jit_install"
+    fn call(entry: u64, mut slots: [u64], fp: u64, mut mem: [u8], @ptr mut globals: [u64], depth: u64) -> u32 = "bw_jit_call"
+}

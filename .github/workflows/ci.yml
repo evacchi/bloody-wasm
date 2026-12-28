@@ -20,7 +20,10 @@ jobs:
       - name: Unit tests
         run: blood test
 
-      - name: Spec tests
+      - name: Spec tests (JIT)
         run: |
           blood build spectest.main --release -o out/spectest
           out/spectest
+
+      - name: Spec tests (interpreter)
+        run: out/spectest --interp

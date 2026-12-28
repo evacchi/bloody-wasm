@@ -113,12 +113,23 @@ priv struct Asm {
     block_end: u64
 }
 
-// The ops reading each slot, in order, from the dry run; a cursor per slot
-// moves forward as lowering does.
-//   slot 7: [12, 15, 40]   at op 13: next read 15
+// The ops reading and writing each slot, in order, from the dry run, and
+// the ops that flush; cursors move forward as lowering does.
+//   slot 7: reads [12, 15, 40], writes [20]   at op 13: next read 15
+// A slot written before any read or flush is dead: its value can go.
 priv struct Reads {
     at: Vec<Vec<u64>>
     cursor: Vec<u64>
+    writes: Vec<Vec<u64>>
+    wcursor: Vec<u64>
+    flushes: Vec<u64>
+    fcursor: u64
+}
+
+@derive(Copy, Eq)
+priv enum SlotUse {
+    Read
+    Write
 }
 
 /// Whether the dry run records reads.
@@ -165,7 +176,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: Reads { at: [], cursor: [] }, trace: .Off, pc: 0, block_end: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: Reads { at: [], cursor: [], writes: [], wcursor: [], flushes: [], fcursor: 0 }, trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -709,6 +720,7 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
     let a = Asm.new()
     a.set_homes(pick_homes(dry, code, f))
     a.reads = dry.reads
+    a.reads.rewind()
     lower_in(code, f, batch, native, mut a)
 }
 
@@ -737,14 +749,14 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
     let op_at: Vec<u64> = []
     let pc = f.entry
     while pc < f.end {
+        a.pc = pc
+        a.block_end = ends[pc - f.entry]
         if target[pc - f.entry] {
             a.flush()
             a.forget()
         }
         let at = a.here()
         a.unpin()
-        a.pc = pc
-        a.block_end = ends[pc - f.entry]
         a.weight = weight_of(depth[pc - f.entry])
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
@@ -1226,7 +1238,7 @@ priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into x`rt` without popping it: a copy leaves its source live.
 priv fn Asm.read(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Gp)
     if a.const_of(s) is .Some(v) {
         if v <= HALF_MASK {
@@ -1290,7 +1302,7 @@ priv fn Asm.cached(a: Asm, slot: u32) -> Option<u64> {
 priv fn Asm.claim(mut a: Asm, slot: u32, c: Class) -> u64 {
     let free = a.free_reg(c) ?? {
         let v = a.victim_reg(c)
-        if a.dirty[v] {
+        if a.dirty[v] && !a.dead(a.held[v].to_u64(), a.pc) {
             a.write_back(v)
         }
         v
@@ -1337,7 +1349,8 @@ priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
         if a.busy[i] || a.home[i] {
             continue
         }
-        let next = a.reads.next(a.held[i].to_u64(), a.pc, a.block_end)
+        let slot = a.held[i].to_u64()
+        let next = if a.dead(slot, a.pc) { DEAD } else { a.next_read(slot) }
         if v == NO_ENTRY || next > v_next || (next == v_next && a.evicts_first(i, v)) {
             v = i
             v_next = next
@@ -1345,6 +1358,24 @@ priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
     }
     v
 }
+
+// The dry run records; only the real run asks.
+priv fn Asm.dead(mut a: Asm, slot: u64, from: u64) -> bool {
+    if a.trace == .Record {
+        return false
+    }
+    a.reads.dead(slot, a.pc, from)
+}
+
+priv fn Asm.next_read(mut a: Asm, slot: u64) -> u64 {
+    if a.trace == .Record {
+        return a.block_end
+    }
+    a.reads.next(slot, a.pc, a.block_end)
+}
+
+/// Eviction rank of a dead value: above any op.
+const DEAD: u64 = 0xffff_ffff_ffff_ffff
 
 // Between two registers read again equally far: clean first, then older.
 priv fn Asm.evicts_first(a: Asm, i: u64, than: u64) -> bool {
@@ -1354,16 +1385,72 @@ priv fn Asm.evicts_first(a: Asm, i: u64, than: u64) -> bool {
     a.used[i] < a.used[than]
 }
 
-priv fn Reads.record(mut r: Reads, slot: u64, pc: u64) {
+priv fn Reads.record(mut r: Reads, slot: u64, pc: u64, how: SlotUse) {
     while r.at.len() <= slot {
         r.at.push([])
         r.cursor.push(0)
+        r.writes.push([])
+        r.wcursor.push(0)
     }
-    let n = r.at[slot].len()
-    if n > 0 && r.at[slot][n - 1] == pc {
+    if how == .Write {
+        push_once(mut r.writes[slot], pc)
         return
     }
-    r.at[slot].push(pc)
+    push_once(mut r.at[slot], pc)
+}
+
+priv fn push_once(mut v: Vec<u64>, pc: u64) {
+    let n = v.len()
+    if n > 0 && v[n - 1] == pc {
+        return
+    }
+    v.push(pc)
+}
+
+priv fn Reads.flushed(mut r: Reads, pc: u64) {
+    push_once(mut r.flushes, pc)
+}
+
+// Whether `slot`'s value from op `from` on is never read: written again
+// before any read of it and before any flush. Cursors move only to `pc`,
+// the op being lowered; `from` may be past it.
+priv fn Reads.dead(mut r: Reads, slot: u64, pc: u64, from: u64) -> bool {
+    if slot >= r.at.len() {
+        return false
+    }
+    let w = first_at(r.writes[slot], mut r.wcursor[slot], pc, from) ?? {
+        return false
+    }
+    let rd = first_at(r.at[slot], mut r.cursor[slot], pc, from)
+    if rd is .Some(x) && x <= w {
+        return false
+    }
+    let fl = first_at(r.flushes, mut r.fcursor, pc, from)
+    !(fl is .Some(x) && x <= w)
+}
+
+// The first of `v`, sorted, at or after `from`; moves `c` to `pc`.
+priv fn first_at(v: [u64], mut c: u64, pc: u64, from: u64) -> Option<u64> {
+    while c < v.len() && v[c] < pc {
+        c += 1
+    }
+    let k = c
+    while k < v.len() && v[k] < from {
+        k += 1
+    }
+    if k == v.len() {
+        return .None
+    }
+    .Some(v[k])
+}
+
+// For the real run: cursors back to the start.
+priv fn Reads.rewind(mut r: Reads) {
+    for i in 0..r.cursor.len() {
+        r.cursor[i] = 0
+        r.wcursor[i] = 0
+    }
+    r.fcursor = 0
 }
 
 // The first op at or after `pc` reading `slot`; `end` if none before it.
@@ -1400,7 +1487,7 @@ priv fn Asm.unpin(mut a: Asm) {
 /// Pops operand-stack slots. For `.W` use, the high half may be set:
 /// w-register views ignore it.
 priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Gp)
     if a.const_of(s) is .Some(v) {
         if v <= HALF_MASK {
@@ -1428,7 +1515,7 @@ priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
 /// registers; `scratch` takes a constant or a value in an x register.
 /// f32 bits are the low half: the s view.
 priv fn Asm.fsrc(mut a: Asm, slot: u32, scratch: u32) -> u32 {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Fp)
     if a.const_of(s) is .Some(v) {
         a.mov_imm(LINK, v)
@@ -1460,7 +1547,7 @@ priv fn Asm.dst(mut a: Asm, slot: u32) -> u32 { a.dst_in(slot, .Gp) }
 priv fn Asm.fdst(mut a: Asm, slot: u32) -> u32 { a.dst_in(slot, .Fp) }
 
 priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
-    a.count(slot, c)
+    a.count_write(slot, c)
     a.drop_bound(slot)
     a.drop_alias(slot)
     a.copy_aliases(slot)
@@ -1484,6 +1571,9 @@ priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
 
 /// Writes dirty registers and constants back; they stay cached.
 priv fn Asm.flush(mut a: Asm) {
+    if a.trace == .Record {
+        a.reads.flushed(a.pc)
+    }
     a.settle()
     a.store_aliases()
     for i in 0..a.held.len() {
@@ -1665,7 +1755,7 @@ priv fn Asm.copy_slots(mut a: Asm, from: u32, to: u32, n: u32) {
     }
     for k in 0..n {
         // An aliased slot reads its local.
-        let src = a.resolve(from + k)
+        let src = a.resolve_read(from + k)
         if a.const_of(src) is .Some(v) {
             a.set_const(to + k, v)
             continue
@@ -1973,10 +2063,21 @@ priv fn Asm.set_homes(mut a: Asm, homes: [Home]) {
     }
 }
 
+// A write counts as a use for homes, and is recorded as a write.
+priv fn Asm.count_write(mut a: Asm, slot: u32, c: Class) {
+    if a.trace == .Record {
+        a.reads.record(slot.to_u64(), a.pc, .Write)
+    }
+    let t = a.trace
+    a.trace = .Off
+    a.count(slot, c)
+    a.trace = t
+}
+
 priv fn Asm.count(mut a: Asm, slot: u32, c: Class) {
     let k = slot.to_u64()
     if a.trace == .Record {
-        a.reads.record(k, a.pc)
+        a.reads.record(k, a.pc, .Read)
     }
     if k >= a.uses.len() {
         return
@@ -2457,8 +2558,12 @@ priv fn Asm.drop_bound(mut a: Asm, slot: u32) {
 //   local.get $p ─▶ alias t ─▶ i32.load (t) reads $p, bounds keyed on $p
 //   local.set $p while t is live ─▶ copy $p into t's frame slot first
 
-// A local into a stack slot becomes an alias; other copies move values.
+// A local into a stack slot becomes an alias; a stack slot in a register
+// into a local renames the register; other copies move values.
 priv fn Asm.copy_op(mut a: Asm, from: u32, to: u32) {
+    if a.rename(from, to) {
+        return
+    }
     let local = a.resolve(from)
     if to < a.stack || local >= a.stack || to == local || a.const_of(local).is_some() {
         a.copy_slots(from, to, 1)
@@ -2469,6 +2574,54 @@ priv fn Asm.copy_op(mut a: Asm, from: u32, to: u32) {
     a.copy_aliases(to)
     a.uncache(to)
     a.aliases.push(Alias { temp: to, local })
+}
+
+// local.set/tee of a stack slot in a register: the register becomes the
+// local's, and the stack slot an alias of it, so a tee's value still
+// reads. No move. A local with a home keeps its own register.
+//   i64.load → t (x12); local.tee $l  ─▶  x12 holds $l; t aliases $l
+priv fn Asm.rename(mut a: Asm, from: u32, to: u32) -> bool {
+    if to >= a.stack || from < a.stack || a.resolve(from) != from {
+        return false
+    }
+    if a.home_of(to).is_some() {
+        return false
+    }
+    let i = a.cached(from) ?? {
+        return false
+    }
+    if a.home[i] {
+        return false
+    }
+    a.count(from, class_of(i))
+    a.count_write(to, class_of(i))
+
+    // The local's old value goes: its stack copies first.
+    a.drop_bound(to)
+    a.copy_aliases(to)
+    a.drop_const(to)
+    if a.cached(to) is .Some(j) {
+        a.held[j] = NO_SLOT
+        a.dirty[j] = false
+    }
+
+    // A local.set's stack slot is dead: no alias.
+    a.drop_bound(from)
+    a.held[i] = to
+    a.dirty[i] = true
+    if !a.dead(from.to_u64(), a.pc + 1) {
+        a.aliases.push(Alias { temp: from, local: to })
+    }
+    true
+}
+
+// `resolve` for a read: the dry run records the slot itself as read too,
+// so an alias's stack slot isn't taken for dead.
+priv fn Asm.resolve_read(mut a: Asm, slot: u32) -> u32 {
+    if a.trace == .Record {
+        a.reads.record(slot.to_u64(), a.pc, .Read)
+    }
+    a.resolve(slot)
 }
 
 /// The local a slot reads, or the slot itself.
@@ -2524,6 +2677,9 @@ priv fn Asm.store_aliases(mut a: Asm) {
 
 // The value of `from`, wherever it is, into `to`'s frame slot.
 priv fn Asm.store_slot(mut a: Asm, from: u32, to: u32) {
+    if a.trace == .Record {
+        a.reads.record(from.to_u64(), a.pc, .Read)
+    }
     if a.cached(from) is .Some(i) {
         match class_of(i) {
             .Gp => a.mem_store(reg_of(i), to),

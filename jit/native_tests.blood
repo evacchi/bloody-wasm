@@ -194,3 +194,31 @@ test "constant operands fold into immediates" {
         }
     }
 }
+
+// local.tee then local.set of one stack slot, which is written again
+// before any flush: the second copy must still read the value.
+//   slots: 0 p, 1 a, 2 b, 3 t, 4 scratch
+//   t = p + 1; a = t (tee); b = t (set); t = p + p; return b
+test "a tee's stack slot stays readable" {
+    provide { Rt } {
+        let code: Vec<wasm.Op> = [
+            .Const { d: 4, v: 1 },
+            .I64Add(wasm.Bin { d: 3, a: 0, b: 4 }),
+            .Copy(wasm.Un { d: 1, a: 3 }),
+            .Copy(wasm.Un { d: 2, a: 3 }),
+            .I64Add(wasm.Bin { d: 3, a: 0, b: 0 }),
+            .Return { from: 2, n: 1 },
+        ]
+        let e = compile(code, [func(0, 0, code.len(), 1, 3, 5)])
+        if Rt.supported() == 0 {
+            return
+        }
+
+        let s = frame([41])
+        let mem: Vec<u8> = []
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
+        assert s[0] == 42
+    }
+}

@@ -254,6 +254,12 @@ pub const FILETYPE_DIRECTORY: u8 = 3
 pub const FILETYPE_REGULAR_FILE: u8 = 4
 pub const FILETYPE_SYMBOLIC_LINK: u8 = 7
 
+// poll_oneoff event types and clock flags.
+pub const EVENTTYPE_CLOCK: u8 = 0
+pub const EVENTTYPE_FD_READ: u8 = 1
+pub const EVENTTYPE_FD_WRITE: u8 = 2
+pub const SUBCLOCK_ABSTIME: u16 = 1
+
 // lookupflags
 pub const LOOKUP_SYMLINK_FOLLOW: u32 = 1
 

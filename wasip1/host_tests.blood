@@ -67,3 +67,47 @@ priv fn walk_code(ns: vfs.Namespace, base: str, rel: str) -> u32 needs { vfs.Hos
         vfs.Error { kind, path } => errno_of(vfs.Error { kind, path }),
     }
 }
+
+// Subscriptions at 0, events at 1024, the event count at 2048.
+const SUBS: u32 = 0
+const EVENTS: u32 = 1024
+const NEVENTS: u32 = 2048
+
+test "poll_oneoff sleeps on clocks and reports fds" {
+    let cfg = provide { vfs.HostIo.None } {
+        Config { args: [], env: [], ns: cons_ns()? }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+
+        // A 5ms relative clock, then fd_read on fd 99 (bad) and fd 0.
+        store64(mut mem, SUBS, 7)?
+        store8(mut mem, SUBS + 8, EVENTTYPE_CLOCK)?
+        store64(mut mem, SUBS + 24, 5_000_000)?
+        store64(mut mem, SUBS + 48, 8)?
+        store8(mut mem, SUBS + 56, EVENTTYPE_FD_READ)?
+        store32(mut mem, SUBS + 64, 99)?
+        store64(mut mem, SUBS + 96, 9)?
+        store8(mut mem, SUBS + 104, EVENTTYPE_FD_READ)?
+        store32(mut mem, SUBS + 112, 0)?
+
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 3, NEVENTS)? == SUCCESS
+        assert load32(mem, NEVENTS)? == 3
+        assert load32(mem, EVENTS)? == 7
+        assert load32(mem, EVENTS + 32)? == 8
+        assert load32(mem, EVENTS + 40)? & 0xffff == EBADF
+        assert load32(mem, EVENTS + 64)? == 9
+        assert load32(mem, EVENTS + 72)? & 0xffff == SUCCESS
+
+        // Only clocks: the call sleeps until the earliest one.
+        let before = std.sys.Clock.now()
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 1, NEVENTS)? == SUCCESS
+        assert std.sys.Clock.now() - before >= 5_000_000
+
+        // Absolute times aren't supported.
+        store16(mut mem, SUBS + 40, SUBCLOCK_ABSTIME)?
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 1, NEVENTS)? == ENOTSUP
+        assert poll_oneoff(st, mut mem, SUBS, EVENTS, 0, NEVENTS)? == EINVAL
+    }
+}

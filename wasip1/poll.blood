@@ -1,0 +1,69 @@
+namespace wasip1
+
+// poll_oneoff, as wazero does it: no real readiness. Reads are always ready,
+// writes are ENOTSUP, and a poll on clocks alone sleeps until the earliest.
+//
+//   subscription (48 bytes)              event (32 bytes)
+//   0  userdata  u64                     0   userdata  u64
+//   8  tag       u8                      8   error     u16
+//   16 clock: id u32, timeout u64 @24,   10  type      u8
+//      precision u64 @32, flags u16 @40
+//   16 fd_read / fd_write: fd u32
+
+const SUB_SIZE: u32 = 48
+const EVENT_SIZE: u32 = 32
+const SUB_TAG: u32 = 8
+const SUB_FD: u32 = 16
+const SUB_TIMEOUT: u32 = 24
+const SUB_FLAGS: u32 = 40
+const EVENT_ERROR: u32 = 8
+const EVENT_TYPE: u32 = 10
+const EVENT_NBYTES: u32 = 16
+
+/// No clock subscribed.
+const NO_TIMEOUT: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn poll_oneoff(st: State, mut mem: wasm.Memory, subs: u32, events: u32, n: u32, nevents: u32) -> u32 needs { std.sys.Clock } fails { Fault } {
+    if n == 0 {
+        return EINVAL
+    }
+
+    let timeout = NO_TIMEOUT
+    let only_clocks = true
+    for i in 0..n {
+        let sub = subs + i * SUB_SIZE
+        let tag = load_bytes(mem, sub + SUB_TAG, 1)?[0]
+        let errno: u32 = if tag == EVENTTYPE_CLOCK {
+            if load32(mem, sub + SUB_FLAGS)? & 0xffff != 0 {
+                return ENOTSUP
+            }
+            timeout = std.num.min(timeout, load64(mem, sub + SUB_TIMEOUT)?)
+            SUCCESS
+        } else if tag == EVENTTYPE_FD_READ || tag == EVENTTYPE_FD_WRITE {
+            only_clocks = false
+            let open = try handle_of(st, load32(mem, sub + SUB_FD)?)
+            if open is .Err(_) { EBADF } else if tag == EVENTTYPE_FD_READ { SUCCESS } else { ENOTSUP }
+        } else {
+            return EINVAL
+        }
+
+        // Events are written in subscription order, one each.
+        let ev = events + i * EVENT_SIZE
+        store_bytes(mut mem, ev, load_bytes(mem, sub, 8)?.view_of())?
+        store16(mut mem, ev + EVENT_ERROR, errno.to_u16())?
+        store32(mut mem, ev + EVENT_TYPE, tag.to_u32())?
+        // fd_readwrite: nbytes and flags, unknown here.
+        store64(mut mem, ev + EVENT_NBYTES, 0)?
+        store64(mut mem, ev + EVENT_NBYTES + 8, 0)?
+    }
+    store32(mut mem, nevents, n)?
+
+    if only_clocks && timeout != NO_TIMEOUT && timeout > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(timeout, std.i64.MAX.to_u64()).to_i64() })
+    }
+    SUCCESS
+}
+
+priv fn load64(mem: wasm.Memory, at: u32) -> u64 fails { Fault } {
+    load32(mem, at)?.to_u64() | (load32(mem, at + 4)?.to_u64() << 32)
+}

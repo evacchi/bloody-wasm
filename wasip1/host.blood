@@ -101,6 +101,7 @@ priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 
         .PathUnlinkFile => path_remove(mut st, mem, a, .File)?,
         .PathRename => path_rename(mut st, mem, a)?,
         .PathSymlink => path_symlink(mut st, mem, a)?,
+        .PollOneoff => poll_oneoff(st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
         .PathReadlink => path_readlink(st, mut mem, a)?,
         .PathLink => path_link(mut st, mem, a)?,
         .FdFilestatSetTimes => fd_set_times(mut st, a)?,

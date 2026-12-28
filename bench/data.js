@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798482180144,
+  "lastUpdate": 1798482307240,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -602,6 +602,126 @@ window.BENCHMARK_DATA = {
             "value": 6.286,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 6.3, 6.3, 6.3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "2d2f2711a68affebeb77896edf7cac06c0594121",
+          "message": "Fix POSIX path cases found by Go's os tests\n\n- #cons gains null: reads end at once, writes are discarded. Go\n  opens /dev/null, and /dev is #cons.\n- A trailing slash follows a link in the last component: \"link/\"\n  names a directory.\n- O_CREAT|O_EXCL never follows a link, so a dangling one is EEXIST\n  rather than created through.\n- Removing \".\" is EINVAL and \"..\" ENOTEMPTY, instead of removing\n  the directory under another name.\n\nGo's wasip1 os tests now pass, as do the other 59 packages wazero\nbenchmarks.",
+          "timestamp": "2026-12-28T18:52:37+01:00",
+          "tree_id": "82170b00659e76404281286fe27701fea0a8491c",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/2d2f2711a68affebeb77896edf7cac06c0594121"
+        },
+        "date": 1798482305011,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 321.883,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 321.8, 321.9, 321.9"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 682.86,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 682.6, 682.9, 683.2"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 7608.105,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 7605.1, 7608.1, 7612.1"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1769.59,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1769.2, 1769.6, 1769.6"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 5.34,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5.3, 5.3, 5.3"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1537.034,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1537.0, 1537.0, 1537.5"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 17.377,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 17.4, 17.4, 17.4"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 413.084,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 413.0, 413.1, 413.1"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 19.641,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 19.6, 19.6, 19.7"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 1241.979,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1239.8, 1242.0, 1242.6"
+          },
+          {
+            "name": "shootout-random",
+            "value": 161.713,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 161.6, 161.7, 161.8"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 8884.525,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 8884.0, 8884.5, 8885.7"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 1481.947,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1481.7, 1481.9, 1482.6"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 69.392,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 69.4, 69.4, 69.4"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 2.861,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.9, 2.9, 2.9"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 4.059,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 4.1, 4.1, 4.1"
           }
         ]
       }

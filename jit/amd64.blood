@@ -127,6 +127,10 @@ priv struct X64 {
     used: Vec<u64>
     clock: u64
     consts: Vec<Known>
+    /// Address slots already bounds-checked in this block.
+    bounds: Vec<Bound>
+    /// Operand-stack slots that are copies of a local: see arm64.blood.
+    aliases: Vec<Alias>
     /// Slots from here up are the operand stack: dead once popped.
     stack: u32
     /// Registers the current op still reads.
@@ -160,7 +164,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -620,7 +624,7 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
 
         // Slots.
         .Const { d, v } => a.set_const(d, v),
-        .Copy(x) => a.copy_slots(x.a, x.d, 1),
+        .Copy(x) => a.copy_op(x.a, x.d),
         .Select { d, a: x, b, c } => {
             // A v128 select is two Selects sharing `c`: read it, don't pop it.
             a.read(.W, XT2, c)
@@ -857,17 +861,18 @@ priv fn X64.load_slot(mut a: X64, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into general register `rt` without popping it.
 priv fn X64.read(mut a: X64, sf: Sf, rt: u32, slot: u32) {
-    a.count(slot, .Gp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Gp)
+    if a.const_of(s) is .Some(v) {
         if v <= 0xffff_ffff {
             a.mov_imm(rt, v)
             return
         }
-        a.const_to_reg(slot, v)
+        a.const_to_reg(s, v)
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Gp)
-        a.load(.X, xreg(j), XFRAME, slot_at(slot))
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Gp)
+        a.load(.X, xreg(j), XFRAME, slot_at(s))
         j
     }
     if xclass(i) == .Fp {
@@ -885,6 +890,10 @@ priv fn X64.xmm_to_gp(mut a: X64, i: u64, rt: u32) {
 
 priv fn X64.popped(mut a: X64, slot: u32) {
     if slot < a.stack {
+        return
+    }
+    if a.resolve(slot) != slot {
+        a.drop_alias(slot)
         return
     }
     a.uncache(slot)
@@ -990,18 +999,19 @@ priv fn X64.unpin(mut a: X64) {
 /// The general register holding a slot, pinned for this op, loaded if
 /// needed; a 32-bit constant, or a value in an xmm, goes to `scratch`.
 priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
-    a.count(slot, .Gp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Gp)
+    if a.const_of(s) is .Some(v) {
         if v <= 0xffff_ffff {
             a.mov_imm(scratch, v)
             a.popped(slot)
             return scratch
         }
-        a.const_to_reg(slot, v)
+        a.const_to_reg(s, v)
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Gp)
-        a.load(.X, xreg(j), XFRAME, slot_at(slot))
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Gp)
+        a.load(.X, xreg(j), XFRAME, slot_at(s))
         j
     }
     if xclass(i) == .Fp {
@@ -1017,16 +1027,17 @@ priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
 /// The xmm holding a slot's float, as `src` does; `scratch` takes a
 /// constant or a value in a general register.
 priv fn X64.fsrc(mut a: X64, slot: u32, scratch: u32) -> u32 {
-    a.count(slot, .Fp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Fp)
+    if a.const_of(s) is .Some(v) {
         a.mov_imm(XLINK, v)
         a.to_xmm(.X, scratch, XLINK)
         a.popped(slot)
         return scratch
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Fp)
-        a.rm(PF3, .W, 0x0f7e, xreg(j), XFRAME, slot_at(slot), .IfNeeded)
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Fp)
+        a.rm(PF3, .W, 0x0f7e, xreg(j), XFRAME, slot_at(s), .IfNeeded)
         j
     }
     a.popped(slot)
@@ -1046,6 +1057,9 @@ priv fn X64.fdst(mut a: X64, slot: u32, sf: Sf) -> u32 { a.dst_in(slot, .Fp, sf)
 
 priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
     a.count(slot, c)
+    a.drop_bound(slot)
+    a.drop_alias(slot)
+    a.copy_aliases(slot)
     if a.home_of(slot) is .Some(h) {
         return a.home_dst(h, c, sf)
     }
@@ -1069,6 +1083,7 @@ priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
 /// flags and every scratch register but r10 alone.
 priv fn X64.flush(mut a: X64) {
     a.settle()
+    a.store_aliases()
     for i in 0..a.held.len() {
         if a.dirty[i] && !a.home[i] {
             a.write_back(i)
@@ -1091,6 +1106,8 @@ priv fn X64.flush(mut a: X64) {
 }
 
 priv fn X64.forget(mut a: X64) {
+    a.bounds = []
+    a.aliases = []
     for i in 0..a.held.len() {
         if a.home[i] {
             continue
@@ -1111,6 +1128,9 @@ priv fn X64.const_of(a: X64, slot: u32) -> Option<u64> {
 }
 
 priv fn X64.set_const(mut a: X64, slot: u32, v: u64) {
+    a.drop_bound(slot)
+    a.drop_alias(slot)
+    a.copy_aliases(slot)
     if a.home_of(slot) is .Some(i) {
         a.home_const(i, v)
         return
@@ -1151,16 +1171,19 @@ priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
         return
     }
     for k in 0..n {
-        if a.const_of(from + k) is .Some(v) {
+        // An aliased slot reads its local.
+        let src = a.resolve(from + k)
+        if a.const_of(src) is .Some(v) {
             a.set_const(to + k, v)
             continue
         }
         // Register to register: the source stays cached and live.
-        let i = a.cached(from + k) ?? {
-            let j = a.claim(from + k, .Gp)
-            a.load(.X, xreg(j), XFRAME, slot_at(from + k))
+        let i = a.cached(src) ?? {
+            let j = a.claim(src, .Gp)
+            a.load(.X, xreg(j), XFRAME, slot_at(src))
             j
         }
+        a.count(src, xclass(i))
         a.busy[i] = true
         if xclass(i) == .Fp {
             let wide: Sf = if a.half[i] { .W } else { .X }
@@ -1430,6 +1453,7 @@ priv fn X64.reload(mut a: X64) {
 // The address is an i32: the 32-bit move zero-extends it.
 //   mov eax, addr; lea rcx, [rax + off + size]; cmp rcx, [len]; ja trap
 priv fn X64.ea(mut a: X64, addr: u32, off: u32, size: u32) -> u32 {
+    let key = a.resolve(addr)
     let ra = a.src(addr, XT0)
     a.mov(.W, XT0, ra)
     let end = off.to_u64() + size.to_u64()
@@ -1438,6 +1462,12 @@ priv fn X64.ea(mut a: X64, addr: u32, off: u32, size: u32) -> u32 {
         a.mov_imm(XT1, off.to_u64())
         a.alu(ALU_ADD, .X, XT0, XT1)
     }
+
+    // Already checked this far: memory only grows.
+    if end <= a.bound_of(key) {
+        return disp
+    }
+    a.set_bound(key, end)
     a.lea(XT1, XT0, (disp + size).to_i64())
     a.cmp_mem(XT1, XCTX, ctx_at(CTX_MEM_LEN))
     a.jcc(CC_A, .Trap(wasm.JIT_MEMORY))
@@ -1985,4 +2015,111 @@ priv fn X64.cmp_with(mut a: X64, sf: Sf, rn: u32, slot: u32) {
     }
     let rm = a.src(slot, XT1)
     a.alu(ALU_CMP, sf, rn, rm)
+}
+
+// ── Known bounds ────────────────────────────────────────────────────────
+
+/// How far past an address slot's value memory is known to reach.
+priv fn X64.bound_of(a: X64, slot: u32) -> u64 {
+    for b in a.bounds {
+        if b.slot == slot {
+            return b.end
+        }
+    }
+    0
+}
+
+priv fn X64.set_bound(mut a: X64, slot: u32, end: u64) {
+    a.drop_bound(slot)
+    a.bounds.push(Bound { slot, end })
+}
+
+// The slot changes: what was checked about its old value no longer holds.
+priv fn X64.drop_bound(mut a: X64, slot: u32) {
+    if a.bounds.len() == 0 {
+        return
+    }
+    let kept: Vec<Bound> = []
+    for b in a.bounds {
+        if b.slot != slot {
+            kept.push(b)
+        }
+    }
+    a.bounds = kept
+}
+
+// ── Aliases ─────────────────────────────────────────────────────────────
+//
+// As on arm64: local.get into a stack slot is deferred.
+
+priv fn X64.copy_op(mut a: X64, from: u32, to: u32) {
+    let local = a.resolve(from)
+    if to < a.stack || local >= a.stack || to == local || a.const_of(local).is_some() {
+        a.copy_slots(from, to, 1)
+        return
+    }
+    a.drop_bound(to)
+    a.drop_alias(to)
+    a.copy_aliases(to)
+    a.uncache(to)
+    a.aliases.push(Alias { temp: to, local })
+}
+
+priv fn X64.resolve(a: X64, slot: u32) -> u32 {
+    for x in a.aliases {
+        if x.temp == slot {
+            return x.local
+        }
+    }
+    slot
+}
+
+priv fn X64.drop_alias(mut a: X64, temp: u32) {
+    if a.aliases.len() == 0 {
+        return
+    }
+    let kept: Vec<Alias> = []
+    for x in a.aliases {
+        if x.temp != temp {
+            kept.push(x)
+        }
+    }
+    a.aliases = kept
+}
+
+priv fn X64.copy_aliases(mut a: X64, local: u32) {
+    if a.aliases.len() == 0 {
+        return
+    }
+    let kept: Vec<Alias> = []
+    for x in a.aliases {
+        if x.local != local {
+            kept.push(x)
+            continue
+        }
+        a.store_slot(local, x.temp)
+    }
+    a.aliases = kept
+}
+
+priv fn X64.store_aliases(mut a: X64) {
+    let all = a.aliases.clone()
+    for x in all {
+        a.store_slot(x.local, x.temp)
+    }
+}
+
+// The value of `from` into `to`'s frame slot; only movs: flags survive.
+priv fn X64.store_slot(mut a: X64, from: u32, to: u32) {
+    if a.cached(from) is .Some(i) {
+        if xclass(i) == .Gp {
+            a.store(.X, XFRAME, slot_at(to), xreg(i))
+            return
+        }
+        a.xmm_to_gp(i, XLINK)
+        a.store(.X, XFRAME, slot_at(to), XLINK)
+        return
+    }
+    a.load(.X, XLINK, XFRAME, slot_at(from))
+    a.store(.X, XFRAME, slot_at(to), XLINK)
 }

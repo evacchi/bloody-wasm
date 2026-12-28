@@ -85,6 +85,10 @@ priv struct Asm {
     clock: u64
     /// Slots known to hold a constant, instead of a register.
     consts: Vec<Known>
+    /// Address slots already bounds-checked in this block.
+    bounds: Vec<Bound>
+    /// Operand-stack slots that are copies of a local: see `Alias`.
+    aliases: Vec<Alias>
     /// Slots from here up are the operand stack: dead once popped.
     stack: u32
     /// Registers the current op still reads: never evicted under it.
@@ -101,6 +105,21 @@ priv struct Asm {
     weight: u64
     /// Dry run: spills (calls, exits, returns) weighted by loop depth.
     spills: u64
+}
+
+/// `local.get` into a stack slot, not yet copied: reads of `temp` read
+/// `local`. Writing the local, or a flush, copies it first.
+@derive(Copy)
+priv struct Alias {
+    temp: u32
+    local: u32
+}
+
+/// An address slot checked in bounds up to `end` bytes past its value.
+@derive(Copy)
+priv struct Bound {
+    slot: u32
+    end: u64
 }
 
 /// A slot holding a constant; dirty until written to memory.
@@ -125,7 +144,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -911,7 +930,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
 
         // Slots.
         .Const { d, v } => a.set_const(d, v),
-        .Copy(x) => a.copy_slots(x.a, x.d, 1),
+        .Copy(x) => a.copy_op(x.a, x.d),
         .Select { d, a: x, b, c } => {
             // A v128 select is two Selects sharing `c`: read it, don't pop it.
             a.read(.W, T2, c)
@@ -1173,17 +1192,18 @@ priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into x`rt` without popping it: a copy leaves its source live.
 priv fn Asm.read(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
-    a.count(slot, .Gp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Gp)
+    if a.const_of(s) is .Some(v) {
         if v <= HALF_MASK {
             a.mov_imm(rt, v)
             return
         }
-        a.const_to_reg(slot, v)
+        a.const_to_reg(s, v)
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Gp)
-        a.mem_load(.X, reg_of(j), slot)
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Gp)
+        a.mem_load(.X, reg_of(j), s)
         j
     }
     if class_of(i) == .Fp {
@@ -1198,6 +1218,10 @@ priv fn Asm.read(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
 // forget it, so it is not written back.
 priv fn Asm.popped(mut a: Asm, slot: u32) {
     if slot < a.stack {
+        return
+    }
+    if a.alias_of(slot) != slot {
+        a.drop_alias(slot)
         return
     }
     a.uncache(slot)
@@ -1300,18 +1324,19 @@ priv fn Asm.unpin(mut a: Asm) {
 /// Pops operand-stack slots. For `.W` use, the high half may be set:
 /// w-register views ignore it.
 priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
-    a.count(slot, .Gp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Gp)
+    if a.const_of(s) is .Some(v) {
         if v <= HALF_MASK {
             a.mov_imm(scratch, v)
             a.popped(slot)
             return scratch
         }
-        a.const_to_reg(slot, v)
+        a.const_to_reg(s, v)
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Gp)
-        a.mem_load(.X, reg_of(j), slot)
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Gp)
+        a.mem_load(.X, reg_of(j), s)
         j
     }
     a.popped(slot)
@@ -1327,16 +1352,17 @@ priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
 /// registers; `scratch` takes a constant or a value in an x register.
 /// f32 bits are the low half: the s view.
 priv fn Asm.fsrc(mut a: Asm, slot: u32, scratch: u32) -> u32 {
-    a.count(slot, .Fp)
-    if a.const_of(slot) is .Some(v) {
+    let s = a.resolve(slot)
+    a.count(s, .Fp)
+    if a.const_of(s) is .Some(v) {
         a.mov_imm(LINK, v)
         a.fmov_to(.X, scratch, LINK)
         a.popped(slot)
         return scratch
     }
-    let i = a.cached(slot) ?? {
-        let j = a.claim(slot, .Fp)
-        a.fmem_load(reg_of(j), slot)
+    let i = a.cached(s) ?? {
+        let j = a.claim(s, .Fp)
+        a.fmem_load(reg_of(j), s)
         j
     }
     a.popped(slot)
@@ -1359,6 +1385,9 @@ priv fn Asm.fdst(mut a: Asm, slot: u32) -> u32 { a.dst_in(slot, .Fp) }
 
 priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
     a.count(slot, c)
+    a.drop_bound(slot)
+    a.drop_alias(slot)
+    a.copy_aliases(slot)
     if a.home_of(slot) is .Some(h) {
         return a.home_dst(h, c)
     }
@@ -1380,6 +1409,7 @@ priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
 /// Writes dirty registers and constants back; they stay cached.
 priv fn Asm.flush(mut a: Asm) {
     a.settle()
+    a.store_aliases()
     for i in 0..a.held.len() {
         if a.dirty[i] && !a.home[i] {
             a.write_back(i)
@@ -1403,6 +1433,8 @@ priv fn Asm.flush(mut a: Asm) {
 
 /// Empties the cache. Flush first, unless memory is already current.
 priv fn Asm.forget(mut a: Asm) {
+    a.bounds = []
+    a.aliases = []
     for i in 0..a.held.len() {
         if a.home[i] {
             continue
@@ -1424,6 +1456,9 @@ priv fn Asm.const_of(a: Asm, slot: u32) -> Option<u64> {
 
 // The slot now holds `v`: no code until it's read or flushed.
 priv fn Asm.set_const(mut a: Asm, slot: u32, v: u64) {
+    a.drop_bound(slot)
+    a.drop_alias(slot)
+    a.copy_aliases(slot)
     if a.home_of(slot) is .Some(i) {
         a.home_const(i, v)
         return
@@ -1534,16 +1569,19 @@ priv fn Asm.copy_slots(mut a: Asm, from: u32, to: u32, n: u32) {
         return
     }
     for k in 0..n {
-        if a.const_of(from + k) is .Some(v) {
+        // An aliased slot reads its local.
+        let src = a.resolve(from + k)
+        if a.const_of(src) is .Some(v) {
             a.set_const(to + k, v)
             continue
         }
         // Register to register: the source stays cached and live.
-        let i = a.cached(from + k) ?? {
-            let j = a.claim(from + k, .Gp)
-            a.mem_load(.X, reg_of(j), from + k)
+        let i = a.cached(src) ?? {
+            let j = a.claim(src, .Gp)
+            a.mem_load(.X, reg_of(j), src)
             j
         }
+        a.count(src, class_of(i))
         a.busy[i] = true
         match class_of(i) {
             .Fp => a.fmov_d(a.fdst(to + k), reg_of(i)),
@@ -1933,9 +1971,16 @@ priv fn Asm.reload(mut a: Asm) {
 /// offset `off` bounds-checked; the offset itself is the access's to add.
 //   add x9, x20, w_addr, uxtw; add x10, x9, #(off + size); cmp x10, x21; b.hi
 priv fn Asm.ea(mut a: Asm, addr: u32, off: u32, size: u32) {
+    let key = a.resolve(addr)
     let ra = a.src(addr, T0)
     a.add_uxtw(T0, MEM, ra, 0)
     let end = off.to_u64() + size.to_u64()
+
+    // Already checked this far: memory only grows.
+    if end <= a.bound_of(key) {
+        return
+    }
+    a.set_bound(key, end)
     if end <= IMM12_MAX.to_u64() {
         a.add_imm(.X, T1, T0, end.to_u32())
     } else {
@@ -2268,4 +2313,121 @@ priv fn Asm.cmp_with(mut a: Asm, sf: Sf, rn: u32, slot: u32) {
     }
     let rm = a.src(slot, T1)
     a.cmp(sf, rn, rm)
+}
+
+// ── Known bounds ────────────────────────────────────────────────────────
+
+/// How far past an address slot's value memory is known to reach.
+priv fn Asm.bound_of(a: Asm, slot: u32) -> u64 {
+    for b in a.bounds {
+        if b.slot == slot {
+            return b.end
+        }
+    }
+    0
+}
+
+priv fn Asm.set_bound(mut a: Asm, slot: u32, end: u64) {
+    a.drop_bound(slot)
+    a.bounds.push(Bound { slot, end })
+}
+
+// The slot changes: what was checked about its old value no longer holds.
+priv fn Asm.drop_bound(mut a: Asm, slot: u32) {
+    if a.bounds.len() == 0 {
+        return
+    }
+    let kept: Vec<Bound> = []
+    for b in a.bounds {
+        if b.slot != slot {
+            kept.push(b)
+        }
+    }
+    a.bounds = kept
+}
+
+// ── Aliases ─────────────────────────────────────────────────────────────
+//
+// local.get copies a local into a stack slot that the next ops pop. The
+// copy is deferred: the stack slot reads the local's register.
+//
+//   local.get $p ─▶ alias t ─▶ i32.load (t) reads $p, bounds keyed on $p
+//   local.set $p while t is live ─▶ copy $p into t's frame slot first
+
+// A local into a stack slot becomes an alias; other copies move values.
+priv fn Asm.copy_op(mut a: Asm, from: u32, to: u32) {
+    let local = a.resolve(from)
+    if to < a.stack || local >= a.stack || to == local || a.const_of(local).is_some() {
+        a.copy_slots(from, to, 1)
+        return
+    }
+    a.drop_bound(to)
+    a.drop_alias(to)
+    a.copy_aliases(to)
+    a.uncache(to)
+    a.aliases.push(Alias { temp: to, local })
+}
+
+/// The local a slot reads, or the slot itself.
+priv fn Asm.resolve(a: Asm, slot: u32) -> u32 {
+    for x in a.aliases {
+        if x.temp == slot {
+            return x.local
+        }
+    }
+    slot
+}
+
+priv fn Asm.alias_of(a: Asm, slot: u32) -> u32 { a.resolve(slot) }
+
+priv fn Asm.drop_alias(mut a: Asm, temp: u32) {
+    if a.aliases.len() == 0 {
+        return
+    }
+    let kept: Vec<Alias> = []
+    for x in a.aliases {
+        if x.temp != temp {
+            kept.push(x)
+        }
+    }
+    a.aliases = kept
+}
+
+// `local` is about to change: stack slots still reading it get their own
+// copy, in the frame.
+priv fn Asm.copy_aliases(mut a: Asm, local: u32) {
+    if a.aliases.len() == 0 {
+        return
+    }
+    let kept: Vec<Alias> = []
+    for x in a.aliases {
+        if x.local != local {
+            kept.push(x)
+            continue
+        }
+        a.store_slot(local, x.temp)
+    }
+    a.aliases = kept
+}
+
+// Before a branch or exit: every alias's slot gets the local's value. The
+// aliases stay: the slots now match.
+priv fn Asm.store_aliases(mut a: Asm) {
+    let all = a.aliases.clone()
+    for x in all {
+        a.store_slot(x.local, x.temp)
+    }
+}
+
+// The value of `from`, wherever it is, into `to`'s frame slot.
+priv fn Asm.store_slot(mut a: Asm, from: u32, to: u32) {
+    if a.cached(from) is .Some(i) {
+        match class_of(i) {
+            .Gp => a.mem_store(reg_of(i), to),
+            .Fp => a.fmem_store(reg_of(i), to),
+        }
+        return
+    }
+    a.mem_load(.X, LINK, from)
+    a.mem_store(LINK, to)
 }

@@ -2,25 +2,48 @@ namespace bloody
 
 // Runs a WASI preview1 program.
 //
-//   bloody [--env KEY=value]... FILE.wasm [ARGS...]
+//   bloody [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]
 //
 // The guest's argv[0] is FILE.wasm. Exits with the guest's `proc_exit` status.
+//
+// The guest's namespace, with "/" preopened:
+//
+//   /       #ramfs, or a host dir mounted at "/"
+//   /dev    #cons: stdin, stdout, stderr
+//   GUEST   HOST, for each --mount
 
 const ENV_FLAG: str = "--env"
+const MOUNT_FLAG: str = "--mount"
+const MOUNT_SEP: str = ":"
+const ROOT: str = "/"
+const DEV: str = "/dev"
 const EXIT_USAGE: u8 = 2
 const EXIT_FAILURE: u8 = 1
 const START: str = "_start"
+const USAGE: str = "usage: bloody [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]"
+
+priv struct Mount {
+    host: str
+    guest: str
+}
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let argv = std.os.args()
     let env: Vec<str> = []
+    let mounts: Vec<Mount> = []
     let i: u64 = 0
-    while i + 1 < argv.len() && argv[i] == ENV_FLAG {
-        env.push(argv[i + 1].clone())
+    while i + 1 < argv.len() {
+        if argv[i] == ENV_FLAG {
+            env.push(argv[i + 1].clone())
+        } else if argv[i] == MOUNT_FLAG {
+            mounts.push(parse_mount(argv[i + 1]))
+        } else {
+            break
+        }
         i += 2
     }
     if i >= argv.len() {
-        std.sys.Stdio.eprintln("usage: bloody [--env KEY=value]... FILE.wasm [ARGS...]")
+        std.sys.Stdio.eprintln(USAGE)
         return EXIT_USAGE
     }
 
@@ -30,13 +53,47 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     }
     let path = args[0].clone()
     let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bloody: cannot read $path")
-            return EXIT_FAILURE
-        }
+        std.sys.IoError { .. } => return fail_with("cannot read $path"),
     }
-    let cfg = wasip1.Config { args, env }
-    run(bytes, move cfg)
+
+    let c = try { wasm.load(bytes)? } catch {
+        wasm.DecodeError { why, at } => return fail_with("malformed module at $at: $why"),
+        wasm.ValidateError { why, at } => return fail_with("invalid module at $at: $why"),
+    }
+    let store = wasm.Store.new()
+    let imports = link(mut store, c) catch {
+        wasm.LinkError { why } => return fail_with(why),
+    }
+    let ns = build_ns(mounts) catch {
+        vfs.Error { kind, path } => return fail_with("mount $path: $kind"),
+    }
+
+    let cfg = wasip1.Config { args, env, ns, preopens: [ROOT.clone()] }
+    try {
+        provide { wasip1.Wasi(move cfg) } {
+            start(mut store, move c, imports)
+        }
+    } catch {
+        vfs.Error { kind, path } => fail_with("stdio $path: $kind"),
+    }
+}
+
+// "HOST:GUEST", or "HOST" at the root.
+priv fn parse_mount(s: str) -> Mount {
+    let parts = s.split(MOUNT_SEP)
+    if parts.len() < 2 {
+        return Mount { host: s.clone(), guest: ROOT.clone() }
+    }
+    Mount { host: parts[0].clone(), guest: parts[1].clone() }
+}
+
+priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { std.sys.Fs } fails { vfs.Error } {
+    let ns = vfs.Namespace.new()
+    for m in mounts {
+        ns.bind(.Host(m.host.clone()), m.guest)?
+    }
+    ns.bind(.Cons, DEV)?
+    ns
 }
 
 priv fn fail_with(msg: str) -> u8 needs { std.sys.Stdio } {
@@ -44,40 +101,36 @@ priv fn fail_with(msg: str) -> u8 needs { std.sys.Stdio } {
     EXIT_FAILURE
 }
 
-// Loads, links against WASI, instantiates and runs `_start`.
-priv fn run(bytes: Vec<u8>, move cfg: wasip1.Config) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let c = try { wasm.load(bytes)? } catch {
-        wasm.DecodeError { why, at } => return fail_with("malformed module at $at: $why"),
-        wasm.ValidateError { why, at } => return fail_with("invalid module at $at: $why"),
-    }
-
-    let store = wasm.Store.new()
+// Resolves every import against WASI.
+priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails { wasm.LinkError } {
     let wasi = wasip1.define(mut store)
     let imports: Vec<wasm.Extern> = []
     for imp in c.module.imports {
         let found: Option<wasm.Extern> = if imp.module == wasip1.MODULE { wasi.lookup(imp.name.clone()) } else { .None }
         let .Some(x) = found else {
-            return fail_with("unknown import ${imp.module}.${imp.name}")
+            fail wasm.LinkError { why: "unknown import ${imp.module}.${imp.name}" }
         }
         imports.push(x)
     }
+    imports
+}
 
-    provide { wasip1.Wasi(move cfg) } {
-        try {
-            let inst = store.instantiate(move c, imports)?
-            if store.export(inst, START) is .Some(.Func(f)) {
-                let _ = store.invoke(f, [])?
-            }
-            0
-        } catch {
-            wasm.LinkError { why } => fail_with("link: $why"),
-            wasm.Trap { why } => {
-                let t = wasm.Trap { why: why.clone() }
-                if wasip1.exit_status(t) is .Some(code) {
-                    code.to_u8()
-                } else {
-                    fail_with("trap: $why")
-                }
+// Instantiates and runs `_start`; returns the exit status.
+priv fn start(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>) -> u8 needs { wasm.Host, std.sys.Stdio } {
+    try {
+        let inst = store.instantiate(move c, imports)?
+        if store.export(inst, START) is .Some(.Func(f)) {
+            let _ = store.invoke(f, [])?
+        }
+        0
+    } catch {
+        wasm.LinkError { why } => fail_with("link: $why"),
+        wasm.Trap { why } => {
+            let t = wasm.Trap { why: why.clone() }
+            if wasip1.exit_status(t) is .Some(code) {
+                code.to_u8()
+            } else {
+                fail_with("trap: $why")
             }
         }
     }

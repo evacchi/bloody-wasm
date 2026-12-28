@@ -1,0 +1,20 @@
+namespace vfs
+
+test "clean normalizes paths" {
+    assert clean("") == "/"
+    assert clean("a//b/./c/") == "/a/b/c"
+    assert clean("/../../x") == "/x"
+    assert clean("/a/b/../c") == "/a/c"
+}
+
+test "below strips mount prefixes" {
+    assert below("/data/x", "/data") == .Some("x")
+    assert below("/data", "/data") == .Some("")
+    assert below("/database", "/data") == .None
+    assert below("/a/b", "/") == .Some("a/b")
+}
+
+test "split_last separates the leaf" {
+    assert split_last("/a/b") == ("/a", "b")
+    assert split_last("/a") == ("/", "a")
+}

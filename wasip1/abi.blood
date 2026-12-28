@@ -228,13 +228,16 @@ pub const EBADF: u32 = 8
 pub const EEXIST: u32 = 20
 pub const EFAULT: u32 = 21
 pub const EINVAL: u32 = 28
+pub const EILSEQ: u32 = 25
 pub const EIO: u32 = 29
 pub const EISDIR: u32 = 31
 pub const ENOENT: u32 = 44
 pub const ENOSYS: u32 = 52
 pub const ENOTDIR: u32 = 54
 pub const ENOTEMPTY: u32 = 55
+pub const ENOTSUP: u32 = 58
 pub const ESPIPE: u32 = 70
+pub const EXDEV: u32 = 75
 pub const ENOTCAPABLE: u32 = 76
 
 // Clock ids.
@@ -258,3 +261,26 @@ pub const IOVEC_SIZE: u32 = 8
 pub const FDSTAT_SIZE: u32 = 24
 // `prestat`: { tag: u8 @0 (0 = dir), name_len: u32 @4 }.
 pub const PRESTAT_DIR: u8 = 0
+
+// `filestat`: { dev @0, ino @8, filetype: u8 @16, nlink @24, size @32, atim @40, mtim @48, ctim @56 }.
+pub const FILESTAT_SIZE: u32 = 64
+// `dirent`: { next: u64 @0, ino: u64 @8, namlen: u32 @16, type: u8 @20 }, then the name.
+pub const DIRENT_SIZE: u32 = 24
+
+// `oflags` of `path_open`.
+pub const OFLAGS_CREAT: u32 = 1
+pub const OFLAGS_DIRECTORY: u32 = 2
+pub const OFLAGS_EXCL: u32 = 4
+pub const OFLAGS_TRUNC: u32 = 8
+
+// `fdflags`.
+pub const FDFLAGS_APPEND: u32 = 1
+
+// Rights that decide how `path_open` opens a file.
+pub const RIGHTS_FD_READ: u64 = 1 << 1
+pub const RIGHTS_FD_WRITE: u64 = 1 << 6
+
+// `whence` of `fd_seek`.
+pub const WHENCE_SET: u32 = 0
+pub const WHENCE_CUR: u32 = 1
+pub const WHENCE_END: u32 = 2

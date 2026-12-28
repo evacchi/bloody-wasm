@@ -5,10 +5,8 @@ namespace wasip1
 //   guest ──call──▶ wasm interpreter ──Host.call(id, ..)──▶ wasip1.Wasi ──▶ std.sys.*
 //
 // `define` registers the imports in a store; providing `wasip1.Wasi` serves them.
+// Files, stdio included, come from a `vfs.Namespace` (see fs.blood).
 
-const STDIN: u32 = 0
-const STDOUT: u32 = 1
-const STDERR: u32 = 2
 const EXIT_PREFIX: str = "wasi exit "
 
 /// What a program sees of its host.
@@ -16,6 +14,13 @@ pub struct Config {
     pub args: Vec<str>
     /// `KEY=value` entries.
     pub env: Vec<str>
+    pub ns: vfs.Namespace
+    /// Namespace paths opened as fds 0, 1 and 2.
+    pub stdin: str = "/dev/stdin"
+    pub stdout: str = "/dev/stdout"
+    pub stderr: str = "/dev/stderr"
+    /// Directories opened as fds 3.., in order.
+    pub preopens: Vec<str> = []
 }
 
 /// Registers every WASI function in `s`; returns them by import name.
@@ -41,7 +46,9 @@ pub fn exit_status(t: wasm.Trap) -> Option<u32> {
 }
 
 /// Serves WASI imports registered by `define`.
-pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { vfs.Error } {
+    let st: std.sync.Shared<std.sync.Mutex<State>> = new_state(move cfg)?
+
     fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
         if id >= FUNCS.len() {
             fail wasm.trap("unknown WASI function $id")
@@ -50,8 +57,12 @@ pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Stdio, std.sy
         if f == .ProcExit {
             fail wasm.trap("$EXIT_PREFIX${arg32(args, 0)}")
         }
-        let errno = try { dispatch(cfg, f, args, mut mem)? } catch {
-            Fault { .. } => EFAULT,
+        let errno = st.with_mutex { s =>
+            try { dispatch(mut s, f, args, mut mem)? } catch {
+                Fault { .. } => EFAULT,
+                Errno { code } => code,
+                vfs.Error { kind, path } => errno_of(vfs.Error { kind, path }),
+            }
         }
         results.push(errno.to_u64())
     }
@@ -59,27 +70,39 @@ pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Stdio, std.sy
 
 priv fn arg32(args: [u64], i: u64) -> u32 { args[i].to_u32() }
 
-priv fn dispatch(cfg: Config, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault, Errno, vfs.Error } {
     match f {
-        .ArgsSizesGet => sizes(cfg.args, mut mem, arg32(a, 0), arg32(a, 1))?,
-        .ArgsGet => strings(cfg.args, mut mem, arg32(a, 0), arg32(a, 1))?,
-        .EnvironSizesGet => sizes(cfg.env, mut mem, arg32(a, 0), arg32(a, 1))?,
-        .EnvironGet => strings(cfg.env, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .ArgsSizesGet => sizes(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .ArgsGet => strings(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .EnvironSizesGet => sizes(st.env, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .EnvironGet => strings(st.env, mut mem, arg32(a, 0), arg32(a, 1))?,
         .ClockResGet => clock_res(mut mem, arg32(a, 0), arg32(a, 1))?,
         .ClockTimeGet => clock_time(mut mem, arg32(a, 0), arg32(a, 2))?,
         .RandomGet => random(mut mem, arg32(a, 0), arg32(a, 1))?,
-        .SchedYield => SUCCESS,
-        .FdWrite => fd_write(mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
-        .FdRead => fd_read(mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
-        .FdFdstatGet => fdstat(mut mem, arg32(a, 0), arg32(a, 1))?,
-        .FdClose => if is_stdio(arg32(a, 0)) { SUCCESS } else { EBADF },
-        .FdSeek | .FdTell => if is_stdio(arg32(a, 0)) { ESPIPE } else { EBADF },
-        .FdPrestatGet | .FdPrestatDirName => EBADF,
+        .SchedYield | .FdSync | .FdDatasync => SUCCESS,
+        .FdWrite => fd_write(mut st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
+        .FdPwrite => fd_pwrite(mut st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), a[3], arg32(a, 4))?,
+        .FdRead => fd_read(mut st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
+        .FdPread => fd_pread(mut st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), a[3], arg32(a, 4))?,
+        .FdSeek => fd_seek(mut st, mut mem, arg32(a, 0), a[1], arg32(a, 2), arg32(a, 3))?,
+        .FdTell => fd_seek(mut st, mut mem, arg32(a, 0), 0, WHENCE_CUR, arg32(a, 1))?,
+        .FdClose => fd_close(mut st, arg32(a, 0))?,
+        .FdRenumber => fd_renumber(mut st, arg32(a, 0), arg32(a, 1))?,
+        .FdFdstatGet => fd_fdstat(st, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .FdFilestatGet => fd_filestat(st, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .FdFilestatSetSize => fd_set_size(mut st, arg32(a, 0), a[1])?,
+        .FdPrestatGet => prestat(st, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .FdPrestatDirName => prestat_name(st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2))?,
+        .FdReaddir => fd_readdir(st, mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), a[3], arg32(a, 4))?,
+        .PathOpen => path_open(mut st, mut mem, a)?,
+        .PathFilestatGet => path_filestat(st, mut mem, a)?,
+        .PathCreateDirectory => path_mkdir(mut st, mem, a)?,
+        .PathRemoveDirectory => path_remove(mut st, mem, a, .Dir)?,
+        .PathUnlinkFile => path_remove(mut st, mem, a, .File)?,
+        .PathRename => path_rename(mut st, mem, a)?,
         _ => ENOSYS,
     }
 }
-
-priv fn is_stdio(fd: u32) -> bool { fd <= STDERR }
 
 // ── args / environ ──────────────────────────────────────────────────────
 
@@ -137,54 +160,5 @@ priv fn random(mut mem: wasm.Memory, buf: u32, len: u32) -> u32 needs { std.sys.
         std.os.Errno { .. } => return EIO,
     }
     store_bytes(mut mem, buf, bytes)?
-    SUCCESS
-}
-
-// ── fds ─────────────────────────────────────────────────────────────────
-
-priv fn fd_write(mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, written_at: u32) -> u32 needs { std.sys.Stdio } fails { Fault } {
-    if fd != STDOUT && fd != STDERR {
-        return EBADF
-    }
-    let data = gather(mem, iovs, n)?
-    let ok = try {
-        if fd == STDOUT {
-            std.sys.Stdio.write_out(data)?
-        } else {
-            std.sys.Stdio.write_err_bytes(data)?
-        }
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !ok {
-        return EIO
-    }
-    store32(mut mem, written_at, data.len().to_u32())?
-    SUCCESS
-}
-
-priv fn fd_read(mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, read_at: u32) -> u32 needs { std.sys.Stdio } fails { Fault } {
-    if fd != STDIN {
-        return EBADF
-    }
-    let want = iov_len(mem, iovs, n)?
-    let data = std.bytes.Bytes.new()
-    let got = std.sys.Stdio.read_in_max(mut data, want) catch {
-        std.sys.IoError { .. } => return EIO,
-    }
-    let done = scatter(mut mem, iovs, n, data.view_of()[0..got])?
-    store32(mut mem, read_at, done.to_u32())?
-    SUCCESS
-}
-
-priv fn fdstat(mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault } {
-    if !is_stdio(fd) {
-        return EBADF
-    }
-    store8(mut mem, at, FILETYPE_CHARACTER_DEVICE)?
-    store16(mut mem, at + 2, 0)?
-    store64(mut mem, at + 8, RIGHTS_ALL)?
-    store64(mut mem, at + 16, RIGHTS_ALL)?
     SUCCESS
 }

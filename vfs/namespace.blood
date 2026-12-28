@@ -1,0 +1,438 @@
+namespace vfs
+
+// The namespace: binds and open handles.
+//
+//   bind(#ramfs, "/")             open("/data/x") ─▶ longest prefix "/data"
+//   bind(host("/srv"), "/data")                   ─▶ HostFs("/srv"), rel "x"
+//   bind(#cons, "/dev")
+//
+// A later bind at the same path replaces the earlier one. Mount points show
+// up in their parent's listing even when the parent has no such entry.
+
+/// What to bind.
+pub enum Source {
+    /// A fresh in-memory filesystem.
+    RamFs
+    /// The console: `stdin`, `stdout`, `stderr`.
+    Cons
+    /// A host directory, by absolute path.
+    Host(str)
+    /// A directory already in the namespace.
+    Path(str)
+}
+
+pub const CONS_STDIN: str = "stdin"
+pub const CONS_STDOUT: str = "stdout"
+pub const CONS_STDERR: str = "stderr"
+
+@derive(Copy, Eq)
+priv enum Backend {
+    Mem(u32)
+    Host(u32)
+    Cons
+}
+
+priv struct Mount {
+    at: str
+    backend: Backend
+    /// Path inside the backend that `at` shows.
+    root: str
+}
+
+@derive(Copy, Eq)
+priv enum Dev {
+    None
+    Stdin
+    Stdout
+    Stderr
+}
+
+const NO_RAW: i32 = -1
+
+priv struct Handle {
+    live: bool
+    backend: Backend
+    rel: str
+    path: str
+    kind: Kind
+    node: u32
+    raw: i32
+    dev: Dev
+    offset: u64
+    append: bool
+    readable: bool
+    writable: bool
+}
+
+pub struct Namespace {
+    priv mounts: Vec<Mount>
+    priv mems: Vec<MemFs>
+    priv hosts: Vec<HostFs>
+    priv handles: Vec<Handle>
+}
+
+/// An empty namespace with a fresh `#ramfs` at `/`.
+pub fn Namespace.new() -> Namespace {
+    let ns = Namespace { mounts: [], mems: [], hosts: [], handles: [] }
+    ns.mems.push(MemFs.new(1))
+    ns.mounts.push(Mount { at: "/", backend: .Mem(0), root: "" })
+    ns
+}
+
+// Device ids: one per backend instance, `Cons` is 0.
+priv fn Namespace.next_dev(ns: Namespace) -> u64 {
+    ns.mems.len() + ns.hosts.len() + 1
+}
+
+/// Binds `src` at `dst`, replacing any bind there.
+pub fn Namespace.bind(mut ns: Namespace, src: Source, dst: str) needs { std.sys.Fs } fails { Error } {
+    let at = clean(dst)
+    let m: Mount = match src {
+        .RamFs => {
+            let dev = ns.next_dev()
+            ns.mems.push(MemFs.new(dev))
+            Mount { at: at.clone(), backend: .Mem((ns.mems.len() - 1).to_u32()), root: "" }
+        }
+        .Cons => Mount { at: at.clone(), backend: .Cons, root: "" },
+        .Host(dir) => {
+            let dev = ns.next_dev()
+            ns.hosts.push(HostFs.new(dir, dev))
+            Mount { at: at.clone(), backend: .Host((ns.hosts.len() - 1).to_u32()), root: "" }
+        }
+        .Path(p) => {
+            if ns.stat(p)?.kind != .Dir {
+                fail err(.NotDir, p)
+            }
+            let (backend, rel) = ns.resolve(clean(p))
+            Mount { at: at.clone(), backend, root: rel }
+        }
+    }
+    ns.mounts.retain { x => x.at != at }
+    ns.mounts.push(m)
+}
+
+// The backend and backend-relative path for a clean guest path.
+priv fn Namespace.resolve(ns: Namespace, p: str) -> (Backend, str) {
+    let best: u64 = 0
+    let best_len: u64 = 0
+    let found = false
+    for i in 0..ns.mounts.len() {
+        let m = ns.mounts[i]
+        if below(p, m.at) is .Some(_) && (!found || m.at.len() > best_len) {
+            best = i
+            best_len = m.at.len()
+            found = true
+        }
+    }
+    let m = ns.mounts[best]
+    let rest = below(p, m.at) ?? ""
+    let rel = if m.root.is_empty() { rest } else if rest.is_empty() { m.root.clone() } else { "${m.root}/$rest" }
+    (m.backend, rel)
+}
+
+// ── Paths ───────────────────────────────────────────────────────────────
+
+const CONS_DEV: u64 = 0
+
+priv fn cons_dev(rel: str) -> Dev {
+    let c = clean(rel)
+    if c == "/$CONS_STDIN" { .Stdin } else if c == "/$CONS_STDOUT" { .Stdout } else if c == "/$CONS_STDERR" { .Stderr } else { .None }
+}
+
+priv fn cons_stat(rel: str) -> Stat fails { Error } {
+    let c = clean(rel)
+    let kind: Kind = if c == "/" {
+        .Dir
+    } else if cons_dev(rel) != .None {
+        .Device
+    } else {
+        fail err(.NotFound, rel)
+    }
+    Stat { kind, size: 0, ino: 1, dev: CONS_DEV, nlink: 1, mtime_ns: 0 }
+}
+
+pub fn Namespace.stat(ns: Namespace, path: str) -> Stat needs { std.sys.Fs } fails { Error } {
+    let (b, rel) = ns.resolve(clean(path))
+    match b {
+        .Mem(i) => {
+            let n = ns.mems[i].lookup(rel)?
+            ns.mems[i].stat_node(n)
+        }
+        .Host(i) => ns.hosts[i].stat(rel)?,
+        .Cons => cons_stat(rel)?,
+    }
+}
+
+pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { std.sys.Fs } fails { Error } {
+    let p = clean(path)
+    let (b, rel) = ns.resolve(p)
+    let out: Vec<DirEntry> = match b {
+        .Mem(i) => ns.mems[i].read_dir(rel)?,
+        .Host(i) => ns.hosts[i].read_dir(rel)?,
+        .Cons => {
+            if cons_stat(rel)?.kind != .Dir {
+                fail err(.NotDir, path)
+            }
+            [
+                DirEntry { name: CONS_STDIN.clone(), kind: .Device, ino: 2 },
+                DirEntry { name: CONS_STDOUT.clone(), kind: .Device, ino: 3 },
+                DirEntry { name: CONS_STDERR.clone(), kind: .Device, ino: 4 },
+            ]
+        }
+    }
+
+    // Mount points directly below `p`.
+    for m in ns.mounts {
+        if m.at == "/" {
+            continue
+        }
+        let (parent, leaf) = split_last(m.at)
+        if parent != p || out.any({ e => e.name == leaf }) {
+            continue
+        }
+        out.push(DirEntry { name: leaf, kind: .Dir, ino: 0 })
+    }
+    out
+}
+
+pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { std.sys.Fs } fails { Error } {
+    let (b, rel) = ns.resolve(clean(path))
+    match b {
+        .Mem(i) => ns.mems[i].mkdir(rel)?,
+        .Host(i) => ns.hosts[i].mkdir(rel)?,
+        .Cons => fail err(.Denied, path),
+    }
+}
+
+pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { std.sys.Fs } fails { Error } {
+    let p = clean(path)
+    for m in ns.mounts {
+        if m.at == p {
+            fail err(.Denied, path)
+        }
+    }
+    let (b, rel) = ns.resolve(p)
+    match b {
+        .Mem(i) => ns.mems[i].remove(rel, what)?,
+        .Host(i) => ns.hosts[i].remove(rel, what)?,
+        .Cons => fail err(.Denied, path),
+    }
+}
+
+/// Renames within one bound filesystem.
+pub fn Namespace.rename(mut ns: Namespace, from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    let (fb, frel) = ns.resolve(clean(from))
+    let (tb, trel) = ns.resolve(clean(to))
+    if fb != tb {
+        fail err(.CrossDevice, to)
+    }
+    match fb {
+        .Mem(i) => ns.mems[i].rename(frel, trel)?,
+        .Host(i) => ns.hosts[i].rename(frel, trel)?,
+        .Cons => fail err(.Denied, from),
+    }
+}
+
+// ── Handles ─────────────────────────────────────────────────────────────
+
+priv fn Namespace.handle(ns: Namespace, h: u32) -> view Handle fails { Error } {
+    if h.to_u64() >= ns.handles.len() || !ns.handles[h].live {
+        fail err(.BadHandle, "")
+    }
+    ns.handles[h]
+}
+
+// Reuses the lowest free slot.
+priv fn Namespace.add_handle(mut ns: Namespace, move h: Handle) -> u32 {
+    for i in 0..ns.handles.len() {
+        if !ns.handles[i].live {
+            ns.handles[i] = h
+            return i.to_u32()
+        }
+    }
+    ns.handles.push(h)
+    (ns.handles.len() - 1).to_u32()
+}
+
+/// Opens `path`; returns a handle.
+pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs { std.sys.Fs } fails { Error } {
+    let p = clean(path)
+    let (b, rel) = ns.resolve(p)
+    let h = Handle {
+        live: true,
+        backend: b,
+        rel: rel.clone(),
+        path: p.clone(),
+        kind: .File,
+        node: 0,
+        raw: NO_RAW,
+        dev: .None,
+        offset: 0,
+        append: o.append,
+        readable: o.read,
+        writable: o.write || o.append,
+    }
+
+    match b {
+        .Mem(i) => {
+            h.node = ns.mems[i].open(rel, o)?
+            h.kind = ns.mems[i].stat_node(h.node).kind
+        }
+        .Host(i) => {
+            if ns.hosts[i].open(rel, o)? is .Some(raw) {
+                h.raw = raw
+            } else {
+                h.kind = .Dir
+            }
+        }
+        .Cons => {
+            let st = cons_stat(rel)?
+            h.kind = st.kind
+            h.dev = cons_dev(rel)
+            if o.create && o.exclusive {
+                fail err(.Exists, path)
+            }
+        }
+    }
+    if o.directory && h.kind != .Dir {
+        fail err(.NotDir, path)
+    }
+    ns.add_handle(move h)
+}
+
+pub fn Namespace.close(mut ns: Namespace, h: u32) needs { std.sys.Fs } fails { Error } {
+    let raw = ns.handle(h)?.raw
+    if raw != NO_RAW {
+        host_close(raw)
+    }
+    ns.handles[h].live = false
+}
+
+/// The guest path a handle was opened with.
+pub fn Namespace.handle_path(ns: Namespace, h: u32) -> str fails { Error } {
+    ns.handle(h)?.path.clone()
+}
+
+pub fn Namespace.fstat(ns: Namespace, h: u32) -> Stat needs { std.sys.Fs } fails { Error } {
+    let x = ns.handle(h)?
+    match x.backend {
+        .Mem(i) => ns.mems[i].stat_node(x.node),
+        .Host(i) => {
+            if x.raw == NO_RAW {
+                return ns.hosts[i].stat(x.rel)?
+            }
+            let st = ns.hosts[i].stat(x.rel)?
+            Stat { size: host_size(x.raw)?, ..st }
+        }
+        .Cons => cons_stat(x.rel)?,
+    }
+}
+
+/// Reads up to `n` bytes at the handle's offset, advancing it.
+pub fn Namespace.read(mut ns: Namespace, h: u32, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let at = ns.handle(h)?.offset
+    let data = ns.pread(h, at, n)?
+    ns.handles[h].offset = at + data.len()
+    data
+}
+
+/// Writes at the handle's offset (or the end, when appending), advancing it.
+pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let x = ns.handle(h)?
+    let at = if x.append { ns.fstat(h)?.size } else { x.offset }
+    let n = ns.pwrite(h, at, bytes)?
+    ns.handles[h].offset = at + n
+    n
+}
+
+/// Reads up to `n` bytes at `at`; devices ignore `at`.
+pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let x = ns.handle(h)?
+    if !x.readable {
+        fail err(.Denied, x.path)
+    }
+    if x.kind == .Dir {
+        fail err(.IsDir, x.path)
+    }
+    match x.backend {
+        .Mem(i) => ns.mems[i].read_at(x.node, at, n),
+        .Host(_) => host_read_at(x.raw, at, n)?,
+        .Cons => {
+            if x.dev != .Stdin {
+                fail err(.Denied, x.path)
+            }
+            let buf = std.bytes.Bytes.new()
+            let got = std.sys.Stdio.read_in_max(mut buf, n) catch { e => fail from_io(e) }
+            buf.view_of()[0..got].to_vec()
+        }
+    }
+}
+
+/// Writes at `at`; devices ignore `at`.
+pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let x = ns.handle(h)?
+    if !x.writable {
+        fail err(.Denied, x.path)
+    }
+    if x.kind == .Dir {
+        fail err(.IsDir, x.path)
+    }
+    let node = x.node
+    let raw = x.raw
+    let dev = x.dev
+    match x.backend {
+        .Mem(i) => {
+            ns.mems[i].write_at(node, at, bytes)
+            bytes.len()
+        }
+        .Host(_) => host_write_at(raw, at, bytes)?,
+        .Cons => {
+            let r = if dev == .Stdout {
+                try std.sys.Stdio.write_out(bytes)
+            } else if dev == .Stderr {
+                try std.sys.Stdio.write_err_bytes(bytes)
+            } else {
+                fail err(.Denied, "")
+            }
+            if r is .Err(e) {
+                fail from_io(e)
+            }
+            bytes.len()
+        }
+    }
+}
+
+/// Moves the handle's offset; returns the new one.
+pub fn Namespace.seek(mut ns: Namespace, h: u32, delta: i64, whence: Whence) -> u64 needs { std.sys.Fs } fails { Error } {
+    let x = ns.handle(h)?
+    if x.backend == .Cons {
+        fail err(.NotSupported, x.path)
+    }
+    let base: u64 = match whence {
+        .Set => 0,
+        .Current => x.offset,
+        .End => ns.fstat(h)?.size,
+    }
+    let target = base.to_i64() + delta
+    if target < 0 {
+        fail err(.Invalid, x.path)
+    }
+    ns.handles[h].offset = target.to_u64()
+    target.to_u64()
+}
+
+pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { std.sys.Fs } fails { Error } {
+    let x = ns.handle(h)?
+    if !x.writable {
+        fail err(.Denied, x.path)
+    }
+    match x.backend {
+        .Mem(i) => ns.mems[i].truncate(x.node, len),
+        .Host(_) => host_truncate(x.raw, len)?,
+        .Cons => fail err(.NotSupported, x.path),
+    }
+}
+
+pub fn Namespace.handle_kind(ns: Namespace, h: u32) -> Kind fails { Error } {
+    ns.handle(h)?.kind
+}

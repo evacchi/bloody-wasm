@@ -1,0 +1,93 @@
+namespace vfs
+
+// A Plan 9 style namespace of bound filesystems (Wanix-like, replace binds only).
+//
+//   Namespace
+//     mounts:  "/"     ← #ramfs
+//              "/dev"  ← #cons     (stdin, stdout, stderr)
+//              "/data" ← host dir  (confined to its root)
+//     handles: open files and directories, by number
+//
+// Lookup picks the longest mount prefix of a cleaned absolute path.
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    File
+    Dir
+    /// A character device such as `#cons/stdout`.
+    Device
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stat {
+    pub kind: Kind
+    pub size: u64
+    /// Unique within its filesystem.
+    pub ino: u64
+    /// Identifies the filesystem.
+    pub dev: u64
+    pub nlink: u64
+    pub mtime_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct DirEntry {
+    pub name: str
+    pub kind: Kind
+    pub ino: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrKind {
+    NotFound
+    Exists
+    NotDir
+    IsDir
+    NotEmpty
+    Denied
+    Invalid
+    BadHandle
+    /// Across filesystems, e.g. a rename between two binds.
+    CrossDevice
+    NotSupported
+    Io
+}
+
+@derive(Show)
+pub struct Error {
+    pub kind: ErrKind
+    pub path: str
+}
+
+pub fn err(kind: ErrKind, path: str) -> Error {
+    Error { kind, path: path.clone() }
+}
+
+/// How `open` treats a path.
+@derive(Copy, Eq)
+pub struct OpenOptions {
+    pub read: bool = true
+    pub write: bool = false
+    pub create: bool = false
+    /// With `create`: fail if it exists.
+    pub exclusive: bool = false
+    pub truncate: bool = false
+    pub append: bool = false
+    /// Fail unless it is a directory.
+    pub directory: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Whence {
+    Set
+    Current
+    End
+}
+
+/// What `remove` accepts.
+@derive(Copy, Eq)
+pub enum RemoveKind {
+    File
+    /// An empty directory.
+    Dir
+}

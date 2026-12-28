@@ -1,0 +1,76 @@
+namespace vfs
+
+// Guest paths are absolute and cleaned: "/", "/a/b". `..` at the root stays at the root.
+
+const SEP: str = "/"
+
+/// The cleaned components of `p`, relative to the root.
+pub fn components(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in p.split(SEP) {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !out.is_empty() {
+                out.truncate(out.len() - 1)
+            }
+            continue
+        }
+        out.push(part.clone())
+    }
+    out
+}
+
+/// `p` cleaned and absolute.
+pub fn clean(p: str) -> str {
+    let cs = components(p)
+    if cs.is_empty() {
+        return SEP.clone()
+    }
+    let out = ""
+    for c in cs {
+        out.push(SEP)
+        out.push(c)
+    }
+    out
+}
+
+/// `rel` resolved against the absolute `base`.
+pub fn join(base: str, rel: str) -> str {
+    if rel.starts_with(SEP) {
+        return clean(rel)
+    }
+    clean("$base/$rel")
+}
+
+/// The part of the clean path `p` below the clean prefix `at`, or `.None` if `at` doesn't contain it.
+pub fn below(p: str, at: str) -> Option<str> {
+    if at == SEP {
+        return .Some(p[1..].clone())
+    }
+    if p == at {
+        return .Some("")
+    }
+    if p.starts_with("$at/") {
+        return .Some(p[at.len() + 1..].clone())
+    }
+    .None
+}
+
+/// The parent and the last component of a clean path: "/a/b" is ("/a", "b").
+pub fn split_last(p: str) -> (str, str) {
+    let cs = components(p)
+    if cs.is_empty() {
+        return (SEP.clone(), "")
+    }
+    let parent = ""
+    for i in 0..cs.len() - 1 {
+        parent.push(SEP)
+        parent.push(cs[i])
+    }
+    if parent.is_empty() {
+        parent = SEP.clone()
+    }
+    (parent, cs[cs.len() - 1].clone())
+}

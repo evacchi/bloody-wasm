@@ -1,0 +1,311 @@
+namespace wasip1
+
+// WASI file descriptors over a `vfs.Namespace`.
+//
+//   guest fd ──▶ fds[fd] ──▶ vfs handle ──▶ #ramfs | host dir | #cons
+//   0, 1, 2      Config.stdin/stdout/stderr paths, e.g. "/dev/stdout"
+//   3..          Config.preopens, e.g. "/"
+//
+// The namespace is the sandbox: a path relative to any directory fd may
+// name anything in the namespace, and nothing outside it.
+
+/// A WASI error, short-circuiting a call.
+@derive(Copy, Show)
+priv struct Errno { code: u32 }
+
+priv struct Fd {
+    handle: u32
+    /// The guest path, for preopened directories.
+    preopen: Option<str>
+}
+
+priv struct State {
+    args: Vec<str>
+    env: Vec<str>
+    ns: vfs.Namespace
+    fds: Vec<Option<Fd>>
+}
+
+// Opens stdio and preopens, in fd order.
+priv fn open_state(move cfg: Config) -> State needs { std.sys.Fs } fails { vfs.Error } {
+    let ns = cfg.ns
+    let fds: Vec<Option<Fd>> = []
+    let read = vfs.OpenOptions {}
+    let write = vfs.OpenOptions { read: false, write: true }
+    fds.push(.Some(Fd { handle: ns.open(cfg.stdin, read)?, preopen: .None }))
+    fds.push(.Some(Fd { handle: ns.open(cfg.stdout, write)?, preopen: .None }))
+    fds.push(.Some(Fd { handle: ns.open(cfg.stderr, write)?, preopen: .None }))
+    for p in cfg.preopens {
+        let h = ns.open(p, vfs.OpenOptions { directory: true })?
+        fds.push(.Some(Fd { handle: h, preopen: .Some(vfs.clean(p)) }))
+    }
+    State { args: cfg.args, env: cfg.env, ns, fds }
+}
+
+priv fn new_state(move cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs } fails { vfs.Error } {
+    std.sync.Shared.new_mutex(open_state(move cfg)?)
+}
+
+/// The WASI errno for a namespace failure.
+pub fn errno_of(e: vfs.Error) -> u32 {
+    match e.kind {
+        .NotFound => ENOENT,
+        .Exists => EEXIST,
+        .NotDir => ENOTDIR,
+        .IsDir => EISDIR,
+        .NotEmpty => ENOTEMPTY,
+        .Denied => EACCES,
+        .Invalid => EINVAL,
+        .BadHandle => EBADF,
+        .CrossDevice => EXDEV,
+        .NotSupported => ENOTSUP,
+        .Io => EIO,
+    }
+}
+
+priv fn filetype(k: vfs.Kind) -> u8 {
+    match k {
+        .File => FILETYPE_REGULAR_FILE,
+        .Dir => FILETYPE_DIRECTORY,
+        .Device => FILETYPE_CHARACTER_DEVICE,
+    }
+}
+
+priv fn handle_of(st: State, fd: u32) -> u32 fails { Errno } {
+    if fd.to_u64() >= st.fds.len() {
+        fail Errno { code: EBADF }
+    }
+    let .Some(f) = st.fds[fd] else {
+        fail Errno { code: EBADF }
+    }
+    f.handle
+}
+
+// Puts `h` in the lowest free fd.
+priv fn add_fd(mut st: State, h: u32) -> u32 {
+    for i in 0..st.fds.len() {
+        if st.fds[i].is_none() {
+            st.fds[i] = .Some(Fd { handle: h, preopen: .None })
+            return i.to_u32()
+        }
+    }
+    st.fds.push(.Some(Fd { handle: h, preopen: .None }))
+    (st.fds.len() - 1).to_u32()
+}
+
+// The guest path at `ptr`, resolved against directory fd `dir`.
+priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32) -> str fails { Fault, Errno, vfs.Error } {
+    let base = st.ns.handle_path(handle_of(st, dir)?)?
+    let raw = load_bytes(mem, ptr, len)?
+    let rel = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => fail Errno { code: EILSEQ },
+    }
+    vfs.join(base, rel)
+}
+
+// ── Reads and writes ────────────────────────────────────────────────────
+
+priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let data = gather(mem, iovs, n)?
+    let done = st.ns.write(h, data.view_of())?
+    store32(mut mem, out, done.to_u32())?
+    SUCCESS
+}
+
+priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let data = gather(mem, iovs, n)?
+    let done = st.ns.pwrite(h, at, data.view_of())?
+    store32(mut mem, out, done.to_u32())?
+    SUCCESS
+}
+
+priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let data = st.ns.read(h, iov_len(mem, iovs, n)?)?
+    let done = scatter(mut mem, iovs, n, data)?
+    store32(mut mem, out, done.to_u32())?
+    SUCCESS
+}
+
+priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Fs, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let data = st.ns.pread(h, at, iov_len(mem, iovs, n)?)?
+    let done = scatter(mut mem, iovs, n, data)?
+    store32(mut mem, out, done.to_u32())?
+    SUCCESS
+}
+
+// Devices can't seek: ESPIPE, as POSIX says.
+priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence: u32, out: u32) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let w: vfs.Whence = match whence {
+        WHENCE_SET => .Set,
+        WHENCE_CUR => .Current,
+        WHENCE_END => .End,
+        _ => fail Errno { code: EINVAL },
+    }
+    let r = try st.ns.seek(h, delta.to_i64(), w)
+    let pos = match r {
+        .Ok(pos) => pos,
+        .Err(vfs.Error { kind: .NotSupported, .. }) => fail Errno { code: ESPIPE },
+        .Err(e) => fail e,
+    }
+    store64(mut mem, out, pos)?
+    SUCCESS
+}
+
+// ── Descriptors ─────────────────────────────────────────────────────────
+
+priv fn fd_close(mut st: State, fd: u32) -> u32 needs { std.sys.Fs } fails { Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    st.ns.close(h)?
+    st.fds[fd] = .None
+    SUCCESS
+}
+
+// Moves `from` onto `to`, closing what `to` held.
+priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { std.sys.Fs } fails { Errno, vfs.Error } {
+    let h = handle_of(st, from)?
+    st.ns.close(handle_of(st, to)?)?
+    let preopen: Option<str> = if st.fds[from] is .Some(f) { f.preopen.clone() } else { .None }
+    st.fds[to] = .Some(Fd { handle: h, preopen })
+    st.fds[from] = .None
+    SUCCESS
+}
+
+priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault, Errno, vfs.Error } {
+    let kind = st.ns.handle_kind(handle_of(st, fd)?)?
+    store8(mut mem, at, filetype(kind))?
+    store16(mut mem, at + 2, 0)?
+    store64(mut mem, at + 8, RIGHTS_ALL)?
+    store64(mut mem, at + 16, RIGHTS_ALL)?
+    SUCCESS
+}
+
+priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) fails { Fault } {
+    store64(mut mem, at, s.dev)?
+    store64(mut mem, at + 8, s.ino)?
+    store8(mut mem, at + 16, filetype(s.kind))?
+    store64(mut mem, at + 24, s.nlink)?
+    store64(mut mem, at + 32, s.size)?
+    store64(mut mem, at + 40, s.mtime_ns)?
+    store64(mut mem, at + 48, s.mtime_ns)?
+    store64(mut mem, at + 56, s.mtime_ns)?
+}
+
+priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let s = st.ns.fstat(handle_of(st, fd)?)?
+    store_filestat(mut mem, at, s)?
+    SUCCESS
+}
+
+priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { std.sys.Fs } fails { Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    st.ns.truncate(h, size)?
+    SUCCESS
+}
+
+priv fn preopen_of(st: State, fd: u32) -> str fails { Errno } {
+    let _ = handle_of(st, fd)?
+    let .Some(f) = st.fds[fd] else {
+        fail Errno { code: EBADF }
+    }
+    let .Some(p) = f.preopen else {
+        fail Errno { code: EBADF }
+    }
+    p.clone()
+}
+
+priv fn prestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault, Errno } {
+    let p = preopen_of(st, fd)?
+    store8(mut mem, at, PRESTAT_DIR)?
+    store32(mut mem, at + 4, p.len().to_u32())?
+    SUCCESS
+}
+
+priv fn prestat_name(st: State, mut mem: wasm.Memory, fd: u32, at: u32, len: u32) -> u32 fails { Fault, Errno } {
+    let p = preopen_of(st, fd)?
+    let n = std.num.min(p.len(), len.to_u64())
+    store_bytes(mut mem, at, p[0..n])?
+    SUCCESS
+}
+
+// Entries from index `cookie` on, "." and ".." first; the last one may be cut
+// short, which tells the guest to call again with a bigger buffer.
+priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32, cookie: u64, out: u32) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let path = st.ns.handle_path(handle_of(st, fd)?)?
+    let here = st.ns.stat(path)?
+    let all: Vec<vfs.DirEntry> = [
+        vfs.DirEntry { name: ".", kind: .Dir, ino: here.ino },
+        vfs.DirEntry { name: "..", kind: .Dir, ino: 0 },
+    ]
+    for e in st.ns.read_dir(path)? {
+        all.push(e.clone())
+    }
+
+    let bytes = std.bytes.Bytes.new()
+    let i = cookie
+    while i < all.len() && bytes.len() < len.to_u64() {
+        let e = all[i]
+        bytes.push_u64_le(i + 1)
+        bytes.push_u64_le(e.ino)
+        bytes.push_u32_le(e.name.len().to_u32())
+        bytes.push_u32_le(filetype(e.kind).to_u32())
+        bytes.push_str(e.name)
+        i += 1
+    }
+    let n = std.num.min(bytes.len(), len.to_u64())
+    store_bytes(mut mem, buf, bytes.view_of()[0..n])?
+    store32(mut mem, out, n.to_u32())?
+    SUCCESS
+}
+
+// ── Paths ───────────────────────────────────────────────────────────────
+
+priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
+    let oflags = a[4].to_u32()
+    let rights = a[5]
+    let fdflags = a[7].to_u32()
+    let dir = oflags & OFLAGS_DIRECTORY != 0
+    let o = vfs.OpenOptions {
+        read: rights & RIGHTS_FD_READ != 0,
+        write: !dir && rights & RIGHTS_FD_WRITE != 0,
+        create: oflags & OFLAGS_CREAT != 0,
+        exclusive: oflags & OFLAGS_EXCL != 0,
+        truncate: oflags & OFLAGS_TRUNC != 0,
+        append: fdflags & FDFLAGS_APPEND != 0,
+        directory: dir,
+    }
+    let h = st.ns.open(path, o)?
+    let fd = add_fd(mut st, h)
+    store32(mut mem, a[8].to_u32(), fd)?
+    SUCCESS
+}
+
+priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
+    store_filestat(mut mem, a[4].to_u32(), st.ns.stat(path)?)?
+    SUCCESS
+}
+
+priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
+    st.ns.mkdir(path)?
+    SUCCESS
+}
+
+priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
+    st.ns.remove(path, what)?
+    SUCCESS
+}
+
+priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Fs } fails { Fault, Errno, vfs.Error } {
+    let from = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
+    let to = path_at(st, mem, a[3].to_u32(), a[4].to_u32(), a[5].to_u32())?
+    st.ns.rename(from, to)?
+    SUCCESS
+}

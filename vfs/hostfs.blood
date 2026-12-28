@@ -1,0 +1,182 @@
+namespace vfs
+
+// A host directory bound into the namespace. Relative paths are cleaned
+// before joining, so `..` can't climb above `root`. Symlinks inside the
+// directory are followed by the host and may point outside it.
+
+pub struct HostFs {
+    priv root: str
+    priv dev: u64
+}
+
+pub fn HostFs.new(root: str, dev: u64) -> HostFs {
+    HostFs { root: root.clone(), dev }
+}
+
+priv fn HostFs.path(h: HostFs, rel: str) -> str {
+    let cs = components(rel)
+    let p = h.root.clone()
+    for c in cs {
+        p = std.path.join(p, c)
+    }
+    p
+}
+
+/// Maps a host failure to a VFS one.
+pub fn from_io(e: std.sys.IoError) -> Error {
+    let kind: ErrKind = match e.kind {
+        .NotFound => .NotFound,
+        .Denied | .NotPermitted => .Denied,
+        .Exists => .Exists,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .NotEmpty => .NotEmpty,
+        .Invalid => .Invalid,
+        _ => .Io,
+    }
+    Error { kind, path: e.path.clone() }
+}
+
+priv fn kind_of(k: std.sys.FileKind) -> Kind {
+    match k {
+        .Dir => .Dir,
+        .File | .Symlink => .File,
+        .Other => .Device,
+    }
+}
+
+pub fn HostFs.stat(h: HostFs, rel: str) -> Stat needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat(h.path(rel)) catch { e => fail from_io(e) }
+    Stat {
+        kind: kind_of(st.kind),
+        size: st.len,
+        ino: st.inode,
+        dev: h.dev,
+        nlink: st.nlink,
+        mtime_ns: std.num.max(st.modified.ns, 0).to_u64(),
+    }
+}
+
+// The host open mode for `o`; `.None` for a directory.
+priv fn open_how(o: OpenOptions) -> std.sys.OpenHow {
+    if o.create && o.exclusive {
+        return .ReadWriteCreateNew
+    }
+    if o.create && o.truncate {
+        return .ReadWriteCreateTrunc
+    }
+    if o.create {
+        return .ReadWriteCreate
+    }
+    if o.write || o.truncate || o.append {
+        return .ReadWrite
+    }
+    .Read
+}
+
+/// Opens a file; returns its raw host descriptor, or `.None` for a directory.
+pub fn HostFs.open(h: HostFs, rel: str, o: OpenOptions) -> Option<i32> needs { std.sys.Fs } fails { Error } {
+    let path = h.path(rel)
+    let existing = try { Option<Stat>.Some(h.stat(rel)?) } catch {
+        Error { kind: .NotFound, .. } => Option<Stat>.None,
+        e => fail e,
+    }
+
+    if existing is .Some(st) && st.kind == .Dir {
+        if o.write || o.truncate || (o.create && o.exclusive) {
+            fail err(.IsDir, rel)
+        }
+        return .None
+    }
+    if o.directory {
+        fail err(if existing.is_some() { ErrKind.NotDir } else { ErrKind.NotFound }, rel)
+    }
+
+    let fd = std.sys.Fs.open(path, open_how(o)) catch { e => fail from_io(e) }
+    if o.truncate && !o.create {
+        std.sys.Fs.truncate(fd, 0) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail from_io(e)
+            }
+        }
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+// Each call borrows the raw descriptor as an `Fd`, then gives it back unclosed.
+
+pub fn host_read_at(raw: i32, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.read_at(fd, at, n, mut buf)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(got) => buf.view_of()[0..got].to_vec(),
+        .Err(e) => fail from_io(e),
+    }
+}
+
+pub fn host_write_at(raw: i32, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.write_at(fd, at, bytes)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => n,
+        .Err(e) => fail from_io(e),
+    }
+}
+
+pub fn host_size(raw: i32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.size(fd)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => n,
+        .Err(e) => fail from_io(e),
+    }
+}
+
+pub fn host_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.truncate(fd, len)
+    let _ = std.os.into_raw(move fd)
+    if r is .Err(e) {
+        fail from_io(e)
+    }
+}
+
+pub fn host_close(raw: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+pub fn HostFs.read_dir(h: HostFs, rel: str) -> Vec<DirEntry> needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(h.path(rel)) catch { e => fail from_io(e) }
+    let out: Vec<DirEntry> = []
+    for e in entries {
+        out.push(DirEntry { name: e.name.clone(), kind: kind_of(e.kind), ino: 0 })
+    }
+    out
+}
+
+pub fn HostFs.mkdir(h: HostFs, rel: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.create_dir(h.path(rel)) catch { e => fail from_io(e) }
+}
+
+pub fn HostFs.remove(h: HostFs, rel: str, what: RemoveKind) needs { std.sys.Fs } fails { Error } {
+    let st = h.stat(rel)?
+    if what == .File && st.kind == .Dir {
+        fail err(.IsDir, rel)
+    }
+    if what == .Dir && st.kind != .Dir {
+        fail err(.NotDir, rel)
+    }
+    if what == .Dir && !h.read_dir(rel)?.is_empty() {
+        fail err(.NotEmpty, rel)
+    }
+    std.sys.Fs.remove(h.path(rel)) catch { e => fail from_io(e) }
+}
+
+pub fn HostFs.rename(h: HostFs, from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.rename(h.path(from), h.path(to)) catch { e => fail from_io(e) }
+}

@@ -1,0 +1,160 @@
+namespace vfs
+
+const RW_CREATE: OpenOptions = OpenOptions { write: true, create: true }
+
+priv fn put(mut ns: Namespace, path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let h = ns.open(path, RW_CREATE)?
+    let _ = ns.write(h, data)?
+    ns.close(h)?
+}
+
+priv fn get(mut ns: Namespace, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let h = ns.open(path, OpenOptions {})?
+    let data = ns.read(h, 1 << 20)?
+    ns.close(h)?
+    data
+}
+
+priv fn names(es: Vec<DirEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in es {
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+test "ramfs write, read, seek" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        ns.mkdir("/tmp")?
+        put(mut ns, "/tmp/a", b"hello")?
+        assert get(mut ns, "/tmp/a")? == b"hello".to_vec()
+
+        let h = ns.open("/tmp/a", OpenOptions { write: true })?
+        assert ns.seek(h, 2, .Set)? == 2
+        let _ = ns.write(h, b"LLO world")?
+        assert ns.fstat(h)?.size == 11
+        ns.close(h)?
+        assert get(mut ns, "/tmp/a")? == b"heLLO world".to_vec()
+    }
+}
+
+test "ramfs errors" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        let missing = try ns.open("/nope", OpenOptions {})
+        assert missing is .Err(Error { kind: .NotFound, .. })
+
+        put(mut ns, "/f", b"x")?
+        let excl = try ns.open("/f", OpenOptions { write: true, create: true, exclusive: true })
+        assert excl is .Err(Error { kind: .Exists, .. })
+
+        ns.mkdir("/d")?
+        put(mut ns, "/d/x", b"1")?
+        let busy = try ns.remove("/d", .Dir)
+        assert busy is .Err(Error { kind: .NotEmpty, .. })
+        let notdir = try ns.open("/f/x", OpenOptions {})
+        assert notdir is .Err(Error { kind: .NotDir, .. })
+    }
+}
+
+test "handle survives unlink" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        put(mut ns, "/f", b"keep")?
+        let h = ns.open("/f", OpenOptions {})?
+        ns.remove("/f", .File)?
+        assert ns.read(h, 10)? == b"keep".to_vec()
+        ns.close(h)?
+        assert names(ns.read_dir("/")?).is_empty()
+    }
+}
+
+test "handles reuse lowest slot" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        put(mut ns, "/f", b"")?
+        let a = ns.open("/f", OpenOptions {})?
+        let b = ns.open("/f", OpenOptions {})?
+        ns.close(a)?
+        assert ns.open("/f", OpenOptions {})? == a
+        assert b != a
+        let bad = try ns.close(99)
+        assert bad is .Err(Error { kind: .BadHandle, .. })
+    }
+}
+
+test "bind replaces and shows mount points" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        put(mut ns, "/x", b"root")?
+        ns.bind(.RamFs, "/mnt")?
+        put(mut ns, "/mnt/y", b"mnt")?
+        assert names(ns.read_dir("/")?) == ["mnt", "x"]
+        assert names(ns.read_dir("/mnt")?) == ["y"]
+
+        // A new bind hides the old contents.
+        ns.bind(.RamFs, "/mnt")?
+        assert names(ns.read_dir("/mnt")?).is_empty()
+
+        let cross = try ns.rename("/x", "/mnt/x")
+        assert cross is .Err(Error { kind: .CrossDevice, .. })
+        let busy = try ns.remove("/mnt", .Dir)
+        assert busy is .Err(Error { kind: .Denied, .. })
+    }
+}
+
+test "bind a path aliases a directory" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        ns.mkdir("/src")?
+        put(mut ns, "/src/f", b"shared")?
+        ns.bind(.Path("/src"), "/alias")?
+        assert get(mut ns, "/alias/f")? == b"shared".to_vec()
+        put(mut ns, "/alias/g", b"back")?
+        assert get(mut ns, "/src/g")? == b"back".to_vec()
+    }
+}
+
+test "cons maps to stdio" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("in")
+        let ns = Namespace.new()
+        ns.bind(.Cons, "/dev")?
+        assert names(ns.read_dir("/dev")?) == ["stderr", "stdin", "stdout"]
+
+        let out = ns.open("/dev/stdout", OpenOptions { read: false, write: true })?
+        let _ = ns.write(out, b"hi")?
+        assert std.sys.Stdio.Capture.stdout_bytes() == b"hi".to_vec()
+
+        let inp = ns.open("/dev/stdin", OpenOptions {})?
+        assert ns.read(inp, 10)? == b"in".to_vec()
+        let seek = try ns.seek(inp, 0, .Set)
+        assert seek is .Err(Error { kind: .NotSupported, .. })
+    }
+}
+
+test "hostfs is confined to its root" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
+        let base = ".blood/vfs-hostfs-test"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
+        std.sys.write_text(std.path.join(base, "sub/f"), "host")?
+
+        let ns = Namespace.new()
+        ns.bind(.Host(std.path.join(base, "sub")), "/data")?
+        assert get(mut ns, "/data/f")? == b"host".to_vec()
+
+        // `..` never climbs above the bound directory: "../f" is "<root>/f".
+        std.sys.write_text(std.path.join(base, "f"), "outside")?
+        assert HostFs.new(std.path.join(base, "sub"), 1).stat("../../f")?.size == 4
+
+        put(mut ns, "/data/g", b"guest")?
+        assert std.sys.Fs.read_text(std.path.join(base, "sub/g"))? == "guest"
+        assert names(ns.read_dir("/data")?) == ["f", "g"]
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+

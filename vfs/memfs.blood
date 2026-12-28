@@ -1,0 +1,187 @@
+namespace vfs
+
+// `#ramfs`: an in-memory tree. Nodes live in an arena and are never reused,
+// so a handle keeps working after its file is unlinked, as on POSIX.
+
+const ROOT: u32 = 0
+
+priv struct MemNode {
+    kind: Kind
+    /// Child names to node ids, for directories.
+    children: Map<str, u32>
+    data: Vec<u8>
+    nlink: u64
+}
+
+pub struct MemFs {
+    priv nodes: Vec<MemNode>
+    priv dev: u64
+}
+
+pub fn MemFs.new(dev: u64) -> MemFs {
+    let root = MemNode { kind: .Dir, children: Map.new(), data: [], nlink: 1 }
+    MemFs { nodes: [root], dev }
+}
+
+priv fn new_node(mut m: MemFs, kind: Kind) -> u32 {
+    m.nodes.push(MemNode { kind, children: Map.new(), data: [], nlink: 1 })
+    (m.nodes.len() - 1).to_u32()
+}
+
+/// The node at a relative path.
+pub fn MemFs.lookup(m: MemFs, rel: str) -> u32 fails { Error } {
+    let n = ROOT
+    for c in components(rel) {
+        if m.nodes[n].kind != .Dir {
+            fail err(.NotDir, rel)
+        }
+        n = m.nodes[n].children.lookup(c) ?? fail err(.NotFound, rel)
+    }
+    n
+}
+
+// The parent directory node and the leaf name of a relative path.
+priv fn parent_of(m: MemFs, rel: str) -> (u32, str) fails { Error } {
+    let (parent, leaf) = split_last(clean(rel))
+    if leaf.is_empty() {
+        fail err(.Exists, rel)
+    }
+    let p = m.lookup(parent)?
+    if m.nodes[p].kind != .Dir {
+        fail err(.NotDir, rel)
+    }
+    (p, leaf)
+}
+
+pub fn MemFs.stat_node(m: MemFs, n: u32) -> Stat {
+    let node = m.nodes[n]
+    Stat {
+        kind: node.kind,
+        size: node.data.len(),
+        ino: n.to_u64() + 1,
+        dev: m.dev,
+        nlink: node.nlink,
+        mtime_ns: 0,
+    }
+}
+
+/// Opens or creates a node for `open`; returns its id.
+pub fn MemFs.open(mut m: MemFs, rel: str, o: OpenOptions) -> u32 fails { Error } {
+    let found = try { Option<u32>.Some(m.lookup(rel)?) } catch {
+        Error { kind: .NotFound, .. } => Option<u32>.None,
+        e => fail e,
+    }
+
+    let n = match found {
+        .Some(n) => {
+            if o.create && o.exclusive {
+                fail err(.Exists, rel)
+            }
+            n
+        }
+        .None => {
+            if !o.create {
+                fail err(.NotFound, rel)
+            }
+            let (p, leaf) = parent_of(m, rel)?
+            let n = new_node(mut m, .File)
+            m.nodes[p].children.insert(leaf, n)
+            n
+        }
+    }
+
+    let kind = m.nodes[n].kind
+    if o.directory && kind != .Dir {
+        fail err(.NotDir, rel)
+    }
+    if kind == .Dir && (o.write || o.truncate) {
+        fail err(.IsDir, rel)
+    }
+    if o.truncate {
+        m.nodes[n].data.clear()
+    }
+    n
+}
+
+/// Reads up to `n` bytes at `at`.
+pub fn MemFs.read_at(m: MemFs, node: u32, at: u64, n: u64) -> Vec<u8> {
+    let data = m.nodes[node].data
+    if at >= data.len() {
+        return []
+    }
+    let end = std.num.min(data.len(), at + n)
+    data.view_of()[at..end].to_vec()
+}
+
+/// Writes `bytes` at `at`, zero-filling any gap.
+pub fn MemFs.write_at(mut m: MemFs, node: u32, at: u64, bytes: [u8]) {
+    let end = at + bytes.len()
+    if end > m.nodes[node].data.len() {
+        m.nodes[node].data.resize_u8(end, 0)
+    }
+    m.nodes[node].data.copy_from_slice(at, bytes, 0, bytes.len())
+}
+
+pub fn MemFs.truncate(mut m: MemFs, node: u32, len: u64) {
+    m.nodes[node].data.resize_u8(len, 0)
+}
+
+pub fn MemFs.size(m: MemFs, node: u32) -> u64 {
+    m.nodes[node].data.len()
+}
+
+pub fn MemFs.read_dir(m: MemFs, rel: str) -> Vec<DirEntry> fails { Error } {
+    let n = m.lookup(rel)?
+    if m.nodes[n].kind != .Dir {
+        fail err(.NotDir, rel)
+    }
+    let out: Vec<DirEntry> = []
+    for name in m.nodes[n].children.keys_view() {
+        let c = m.nodes[n].children.lookup(name) ?? ROOT
+        out.push(DirEntry { name: name.clone(), kind: m.nodes[c].kind, ino: c.to_u64() + 1 })
+    }
+    out
+}
+
+pub fn MemFs.mkdir(mut m: MemFs, rel: str) fails { Error } {
+    let (p, leaf) = parent_of(m, rel)?
+    if m.nodes[p].children.contains(leaf) {
+        fail err(.Exists, rel)
+    }
+    let n = new_node(mut m, .Dir)
+    m.nodes[p].children.insert(leaf, n)
+}
+
+pub fn MemFs.remove(mut m: MemFs, rel: str, what: RemoveKind) fails { Error } {
+    let (p, leaf) = parent_of(m, rel)?
+    let n = m.nodes[p].children.lookup(leaf) ?? fail err(.NotFound, rel)
+    let kind = m.nodes[n].kind
+    if what == .File && kind == .Dir {
+        fail err(.IsDir, rel)
+    }
+    if what == .Dir && kind != .Dir {
+        fail err(.NotDir, rel)
+    }
+    if kind == .Dir && m.nodes[n].children.len() > 0 {
+        fail err(.NotEmpty, rel)
+    }
+    let _ = m.nodes[p].children.remove(leaf)
+    m.nodes[n].nlink = 0
+}
+
+/// Moves `from` to `to`, replacing a file (or empty directory) there.
+pub fn MemFs.rename(mut m: MemFs, from: str, to: str) fails { Error } {
+    let (fp, fleaf) = parent_of(m, from)?
+    let n = m.nodes[fp].children.lookup(fleaf) ?? fail err(.NotFound, from)
+    let (tp, tleaf) = parent_of(m, to)?
+    if m.nodes[tp].children.lookup(tleaf) is .Some(old) {
+        if m.nodes[old].kind == .Dir && m.nodes[old].children.len() > 0 {
+            fail err(.NotEmpty, to)
+        }
+        if (m.nodes[old].kind == .Dir) != (m.nodes[n].kind == .Dir) {
+            fail err(if m.nodes[old].kind == .Dir { ErrKind.IsDir } else { ErrKind.NotDir }, to)
+        }
+    }
+    let _ = m.nodes[fp].children.remove(fleaf)
+    m.nodes[tp].children.insert(tleaf, n)
+}

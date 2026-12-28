@@ -181,6 +181,14 @@ priv fn open(root: str, rel: str, o: vfs.OpenOptions) -> Option<i32> needs { std
         if o.write || o.truncate || (o.create && o.exclusive) {
             fail vfs.err(.IsDir, rel)
         }
+        // Look up "." in it, so an unsearchable one fails here, as opendir
+        // does elsewhere, not midway through listing it.
+        let d = open_dir(root, rel)?
+        let r = try std.os.DirFd.fstatat(d, SELF, std.os.AT_SYMLINK_NOFOLLOW)
+        std.os.DirFd.close_quiet(move d)
+        if r is .Err(e) {
+            fail from_errno(e, rel)
+        }
         return .None
     }
     if o.directory {
@@ -320,7 +328,12 @@ priv fn rename(root: str, from: str, to: str) needs { std.os.Libc } fails { vfs.
 
 // Links are created and read in their directory, never followed.
 
+// An absolute target would point outside the root for the host's other
+// readers: refused, as WASI path resolution requires.
 priv fn symlink(root: str, target: str, rel: str) needs { std.os.Libc } fails { vfs.Error } {
+    if target.starts_with("/") {
+        fail vfs.err(.NotPermitted, rel)
+    }
     let (dir, leaf) = walk(root, rel)?
     let r = try std.os.symlinkat(target, dir, leaf)
     std.os.DirFd.close_quiet(move dir)

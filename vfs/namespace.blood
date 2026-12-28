@@ -622,6 +622,16 @@ pub fn Namespace.handle_kind(ns: Namespace, h: u32) -> Kind fails { Error } {
     ns.handle(h)?.kind
 }
 
+pub fn Namespace.write_at(ns: Namespace, h: u32) -> WriteAt fails { Error } {
+    if ns.handle(h)?.append { .End } else { .Offset }
+}
+
+/// Switches a handle between writing at its offset and appending.
+pub fn Namespace.set_write_at(mut ns: Namespace, h: u32, w: WriteAt) fails { Error } {
+    let _ = ns.handle(h)?
+    ns.handles[h].append = w == .End
+}
+
 // Host stdio descriptors behind #cons devices.
 const STDIN_FD: i32 = 0
 const STDOUT_FD: i32 = 1

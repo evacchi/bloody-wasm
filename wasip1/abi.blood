@@ -231,6 +231,7 @@ pub const EINVAL: u32 = 28
 pub const EILSEQ: u32 = 25
 pub const EIO: u32 = 29
 pub const EFBIG: u32 = 22
+pub const EPERM: u32 = 63
 pub const EISDIR: u32 = 31
 pub const ELOOP: u32 = 32
 pub const ENOENT: u32 = 44
@@ -293,6 +294,13 @@ pub const OFLAGS_TRUNC: u32 = 8
 
 // `fdflags`.
 pub const FDFLAGS_APPEND: u32 = 1
+pub const FDFLAGS_DSYNC: u32 = 2
+pub const FDFLAGS_NONBLOCK: u32 = 4
+pub const FDFLAGS_RSYNC: u32 = 8
+pub const FDFLAGS_SYNC: u32 = 16
+/// The last `advice` value, `noreuse`; `dontneed` is 4.
+pub const ADVICE_DONTNEED: u32 = 4
+pub const ADVICE_LAST: u32 = 5
 
 // Rights that decide how `path_open` opens a file.
 pub const RIGHTS_FD_READ: u64 = 1 << 1

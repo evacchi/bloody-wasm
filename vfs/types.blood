@@ -57,6 +57,8 @@ pub enum ErrKind {
     NotSupported
     /// Past the largest file the host allows.
     TooBig
+    /// Never allowed, whatever the permissions: EPERM.
+    NotPermitted
     Io
 }
 
@@ -82,6 +84,13 @@ pub struct OpenOptions {
     pub append: bool = false
     /// Fail unless it is a directory.
     pub directory: bool = false
+}
+
+/// Where a handle's writes go: at its offset, or appended at the end.
+@derive(Copy, Eq)
+pub enum WriteAt {
+    Offset
+    End
 }
 
 @derive(Copy, Eq)

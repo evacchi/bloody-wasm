@@ -89,7 +89,7 @@ test "hostfs links and times" {
         assert get(mut ns, ns.lookup("/data/l", .Follow)?)? == b"hi".to_vec()
 
         // A link out of the mount names the guest's path, not the host's.
-        ns.symlink("/passwd", "/data/out")?
+        ns.symlink("../passwd", "/data/out")?
         assert ns.lookup("/data/out", .Follow)? == "/passwd"
         let escaped = try ns.stat(ns.lookup("/data/out", .Follow)?)
         assert escaped is .Err(vfs.Error { kind: .NotFound, .. })
@@ -124,6 +124,49 @@ test "hostfs truncate past the limit is TooBig" {
         }
         assert kind == .TooBig
         ns.close(h)?
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+// A directory that can't be searched fails at open, not mid-listing
+// (wazero issue 1859).
+test "hostfs opens only searchable directories" {
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let base = ".blood/vfs-hostfs-mode"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.create_dir_mode(std.path.join(base, "d"), READ_ONLY_DIR)?
+
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(base.clone()), "/data")?
+        let kind = try { let _ = ns.open("/data/d", vfs.OpenOptions { directory: true })?; vfs.ErrKind.Io } catch {
+            vfs.Error { kind, .. } => kind,
+        }
+        assert kind == .Denied
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+/// Readable, not searchable: names only.
+const READ_ONLY_DIR: u32 = 0o600
+
+// A host symlink to an absolute path is refused: on the host it would
+// point outside the sandbox (wazero issue 2586).
+test "hostfs refuses absolute symlink targets" {
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let base = ".blood/vfs-hostfs-abs"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(base)?
+
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(base.clone()), "/data")?
+        let kind = try { ns.symlink("/etc/passwd", "/data/l")?; vfs.ErrKind.Io } catch {
+            vfs.Error { kind, .. } => kind,
+        }
+        assert kind == .NotPermitted
+        ns.symlink("x", "/data/rel")?
 
         let _ = try std.sys.Fs.remove_tree(base)
     }

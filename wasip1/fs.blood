@@ -61,6 +61,7 @@ pub fn errno_of(e: vfs.Error) -> u32 {
         .Loop => ELOOP,
         .NotSupported => ENOTSUP,
         .TooBig => EFBIG,
+        .NotPermitted => EPERM,
         .Io => EIO,
     }
 }
@@ -234,8 +235,9 @@ priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 need
     let h = handle_of(st, fd)?
     let kind = st.ns.handle_kind(h)?
     let rights = if st.ns.is_tty(h)? { RIGHTS_TTY } else { RIGHTS_ALL }
+    let flags = if st.ns.write_at(h)? == .End { FDFLAGS_APPEND } else { 0 }
     store8(mut mem, at, filetype(kind))?
-    store16(mut mem, at + 2, 0)?
+    store16(mut mem, at + 2, flags.to_u16())?
     store64(mut mem, at + 8, rights)?
     store64(mut mem, at + 16, rights)?
     SUCCESS
@@ -261,6 +263,46 @@ priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 ne
 priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     st.ns.truncate(h, size)?
+    SUCCESS
+}
+
+// Append only, as wazero: sync flags are EINVAL, nonblocking ENOSYS.
+priv fn fd_fdstat_set_flags(mut st: State, fd: u32, flags: u32) -> u32 fails { Errno, vfs.Error } {
+    if flags & (FDFLAGS_DSYNC | FDFLAGS_RSYNC | FDFLAGS_SYNC) != 0 {
+        return EINVAL
+    }
+    let h = handle_of(st, fd)?
+    if flags & FDFLAGS_NONBLOCK != 0 {
+        return ENOSYS
+    }
+    if st.ns.handle_kind(h)? == .Dir {
+        return EISDIR
+    }
+    let w: vfs.WriteAt = if flags & FDFLAGS_APPEND != 0 { .End } else { .Offset }
+    st.ns.set_write_at(h, w)?
+    SUCCESS
+}
+
+// Grows the file to cover offset + len; never shrinks it.
+priv fn fd_allocate(mut st: State, fd: u32, off: u64, len: u64) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let end = off + len
+    if end < off || end > std.i64.MAX.to_u64() {
+        return EINVAL
+    }
+    if st.ns.fstat(h)?.size >= end {
+        return SUCCESS
+    }
+    st.ns.truncate(h, end)?
+    SUCCESS
+}
+
+// Advice is a hint: valid advice is accepted and ignored.
+priv fn fd_advise(st: State, fd: u32, advice: u32) -> u32 fails { Errno } {
+    let _ = handle_of(st, fd)?
+    if advice > ADVICE_LAST {
+        return EINVAL
+    }
     SUCCESS
 }
 

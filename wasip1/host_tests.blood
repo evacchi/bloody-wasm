@@ -195,3 +195,53 @@ test "the empty path is ENOENT" {
         assert code == ENOENT
     }
 }
+
+// A file in a fresh ramfs as fd 4, holding "ab", its offset back at 0.
+priv fn file_fd(mut st: State) -> u32 needs { vfs.HostIo, std.sys.Stdio, std.sys.Clock } fails { vfs.Error } {
+    let h = st.ns.open("/f", vfs.OpenOptions { write: true, read: true, create: true })?
+    let _ = st.ns.write(h, b"ab")?
+    let _ = st.ns.seek(h, 0, .Set)?
+    st.fds.push(.Some(Fd { handle: h, preopen: .None }))
+    (st.fds.len() - 1).to_u32()
+}
+
+priv fn ram_cfg() -> Config needs { vfs.HostIo } fails { vfs.Error } {
+    let ns = vfs.Namespace.new()
+    ns.bind(.RamFs, "/")?
+    ns.bind(.Cons, "/dev")?
+    Config { args: [], env: [], ns }
+}
+
+// Append set after open moves writes to the end (wazero issues 1862, 2318).
+test "fd_fdstat_set_flags sets append" {
+    let cfg = provide { vfs.HostIo.None } { ram_cfg()? }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let fd = file_fd(mut st)?
+
+        assert fd_fdstat_set_flags(mut st, fd, FDFLAGS_APPEND)? == SUCCESS
+        assert fd_fdstat(st, mut mem, fd, 0)? == SUCCESS
+        assert load32(mem, 0)? >> 16 == FDFLAGS_APPEND
+
+        let h = handle_of(st, fd)?
+        let _ = st.ns.write(h, b"cd")?
+        assert st.ns.fstat(h)?.size == 4
+    }
+}
+
+// fd_allocate grows a file; fd_advise is a hint, accepted.
+test "fd_allocate grows and fd_advise accepts" {
+    let cfg = provide { vfs.HostIo.None } { ram_cfg()? }
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let st = open_state(move cfg)?
+        let fd = file_fd(mut st)?
+
+        assert fd_allocate(mut st, fd, 4, 6)? == SUCCESS
+        assert st.ns.fstat(handle_of(st, fd)?)?.size == 10
+        assert fd_allocate(mut st, fd, 0, 1)? == SUCCESS
+        assert st.ns.fstat(handle_of(st, fd)?)?.size == 10
+        assert fd_advise(st, fd, ADVICE_DONTNEED)? == SUCCESS
+        assert fd_advise(st, fd, 9)? == EINVAL
+    }
+}

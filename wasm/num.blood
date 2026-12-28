@@ -1,0 +1,409 @@
+namespace wasm
+
+// Numeric semantics on raw slot bits. A slot holds an i32/f32 in its low
+// 32 bits (zero-extended) and an i64/f64 in all 64; floats are IEEE bits.
+// Pure functions: the interpreter's reference, and a future stencil's spec.
+
+/// A runtime trap: `why` uses the spec's wording.
+@derive(Show)
+pub struct Trap {
+    pub why: str
+}
+
+pub const TRAP_UNREACHABLE: str = "unreachable"
+pub const TRAP_DIV_ZERO: str = "integer divide by zero"
+pub const TRAP_OVERFLOW: str = "integer overflow"
+pub const TRAP_INVALID_CONVERSION: str = "invalid conversion to integer"
+pub const TRAP_MEMORY: str = "out of bounds memory access"
+pub const TRAP_TABLE: str = "out of bounds table access"
+pub const TRAP_UNDEFINED: str = "undefined element"
+pub const TRAP_UNINITIALIZED: str = "uninitialized element"
+pub const TRAP_SIGNATURE: str = "indirect call type mismatch"
+pub const TRAP_STACK: str = "call stack exhausted"
+
+pub fn trap(why: str) -> Trap {
+    Trap { why: why.clone() }
+}
+
+const F32_QUIET: u32 = 0x0040_0000
+const F64_QUIET: u64 = 0x0008_0000_0000_0000
+const F32_CANONICAL_NAN: u32 = 0x7fc0_0000
+const F64_CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000
+const F32_SIGN: u32 = 0x8000_0000
+const F64_SIGN: u64 = 0x8000_0000_0000_0000
+const I32_SHIFT_MASK: u32 = 31
+const I64_SHIFT_MASK: u64 = 63
+
+// ── Slot conversions ────────────────────────────────────────────────────
+
+priv fn u32_of(a: u64) -> u32 { a.to_u32() }
+priv fn i32_of(a: u64) -> i32 { a.to_u32().to_i32() }
+priv fn i64_of(a: u64) -> i64 { a.to_i64() }
+priv fn f32_of(a: u64) -> f32 { std.f32.from_bits(a.to_u32()) }
+priv fn f64_of(a: u64) -> f64 { std.f64.from_bits(a) }
+
+priv fn w32(x: u32) -> u64 { x.to_u64() }
+priv fn ws32(x: i32) -> u64 { x.to_u32().to_u64() }
+priv fn ws64(x: i64) -> u64 { x.to_u64() }
+priv fn wf32(x: f32) -> u64 { x.to_bits().to_u64() }
+priv fn wf64(x: f64) -> u64 { x.to_bits() }
+priv fn wb(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+// ── i32 ─────────────────────────────────────────────────────────────────
+
+pub fn i32_eqz(a: u64) -> u64 { wb(u32_of(a) == 0) }
+pub fn i32_eq(a: u64, b: u64) -> u64 { wb(u32_of(a) == u32_of(b)) }
+pub fn i32_ne(a: u64, b: u64) -> u64 { wb(u32_of(a) != u32_of(b)) }
+pub fn i32_lt_s(a: u64, b: u64) -> u64 { wb(i32_of(a) < i32_of(b)) }
+pub fn i32_lt_u(a: u64, b: u64) -> u64 { wb(u32_of(a) < u32_of(b)) }
+pub fn i32_gt_s(a: u64, b: u64) -> u64 { wb(i32_of(a) > i32_of(b)) }
+pub fn i32_gt_u(a: u64, b: u64) -> u64 { wb(u32_of(a) > u32_of(b)) }
+pub fn i32_le_s(a: u64, b: u64) -> u64 { wb(i32_of(a) <= i32_of(b)) }
+pub fn i32_le_u(a: u64, b: u64) -> u64 { wb(u32_of(a) <= u32_of(b)) }
+pub fn i32_ge_s(a: u64, b: u64) -> u64 { wb(i32_of(a) >= i32_of(b)) }
+pub fn i32_ge_u(a: u64, b: u64) -> u64 { wb(u32_of(a) >= u32_of(b)) }
+
+pub fn i32_clz(a: u64) -> u64 { w32(u32_of(a).leading_zeros()) }
+pub fn i32_ctz(a: u64) -> u64 { w32(u32_of(a).trailing_zeros()) }
+pub fn i32_popcnt(a: u64) -> u64 { w32(u32_of(a).popcount()) }
+pub fn i32_add(a: u64, b: u64) -> u64 { w32(u32_of(a).wrapping_add(u32_of(b))) }
+pub fn i32_sub(a: u64, b: u64) -> u64 { w32(u32_of(a).wrapping_sub(u32_of(b))) }
+pub fn i32_mul(a: u64, b: u64) -> u64 { w32(u32_of(a).wrapping_mul(u32_of(b))) }
+
+pub fn i32_div_s(a: u64, b: u64) -> u64 fails { Trap } {
+    let x = i32_of(a)
+    let y = i32_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    if x == std.i32.MIN && y == -1 {
+        fail trap(TRAP_OVERFLOW)
+    }
+    ws32(x / y)
+}
+
+pub fn i32_div_u(a: u64, b: u64) -> u64 fails { Trap } {
+    let y = u32_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    w32(u32_of(a) / y)
+}
+
+pub fn i32_rem_s(a: u64, b: u64) -> u64 fails { Trap } {
+    let x = i32_of(a)
+    let y = i32_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    // MIN % -1 is 0 in Wasm; Blood would trap.
+    if y == -1 {
+        return 0
+    }
+    ws32(x % y)
+}
+
+pub fn i32_rem_u(a: u64, b: u64) -> u64 fails { Trap } {
+    let y = u32_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    w32(u32_of(a) % y)
+}
+
+pub fn i32_and(a: u64, b: u64) -> u64 { w32(u32_of(a) & u32_of(b)) }
+pub fn i32_or(a: u64, b: u64) -> u64 { w32(u32_of(a) | u32_of(b)) }
+pub fn i32_xor(a: u64, b: u64) -> u64 { w32(u32_of(a) ^ u32_of(b)) }
+pub fn i32_shl(a: u64, b: u64) -> u64 { w32(u32_of(a) << (u32_of(b) & I32_SHIFT_MASK)) }
+pub fn i32_shr_s(a: u64, b: u64) -> u64 { ws32(i32_of(a) >> (u32_of(b) & I32_SHIFT_MASK).to_i32()) }
+pub fn i32_shr_u(a: u64, b: u64) -> u64 { w32(u32_of(a) >> (u32_of(b) & I32_SHIFT_MASK)) }
+pub fn i32_rotl(a: u64, b: u64) -> u64 { w32(u32_of(a).rotate_left(u32_of(b))) }
+pub fn i32_rotr(a: u64, b: u64) -> u64 { w32(u32_of(a).rotate_right(u32_of(b))) }
+
+// ── i64 ─────────────────────────────────────────────────────────────────
+
+pub fn i64_eqz(a: u64) -> u64 { wb(a == 0) }
+pub fn i64_eq(a: u64, b: u64) -> u64 { wb(a == b) }
+pub fn i64_ne(a: u64, b: u64) -> u64 { wb(a != b) }
+pub fn i64_lt_s(a: u64, b: u64) -> u64 { wb(i64_of(a) < i64_of(b)) }
+pub fn i64_lt_u(a: u64, b: u64) -> u64 { wb(a < b) }
+pub fn i64_gt_s(a: u64, b: u64) -> u64 { wb(i64_of(a) > i64_of(b)) }
+pub fn i64_gt_u(a: u64, b: u64) -> u64 { wb(a > b) }
+pub fn i64_le_s(a: u64, b: u64) -> u64 { wb(i64_of(a) <= i64_of(b)) }
+pub fn i64_le_u(a: u64, b: u64) -> u64 { wb(a <= b) }
+pub fn i64_ge_s(a: u64, b: u64) -> u64 { wb(i64_of(a) >= i64_of(b)) }
+pub fn i64_ge_u(a: u64, b: u64) -> u64 { wb(a >= b) }
+
+pub fn i64_clz(a: u64) -> u64 { a.leading_zeros() }
+pub fn i64_ctz(a: u64) -> u64 { a.trailing_zeros() }
+pub fn i64_popcnt(a: u64) -> u64 { a.popcount() }
+pub fn i64_add(a: u64, b: u64) -> u64 { a.wrapping_add(b) }
+pub fn i64_sub(a: u64, b: u64) -> u64 { a.wrapping_sub(b) }
+pub fn i64_mul(a: u64, b: u64) -> u64 { a.wrapping_mul(b) }
+
+pub fn i64_div_s(a: u64, b: u64) -> u64 fails { Trap } {
+    let x = i64_of(a)
+    let y = i64_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    if x == std.i64.MIN && y == -1 {
+        fail trap(TRAP_OVERFLOW)
+    }
+    ws64(x / y)
+}
+
+pub fn i64_div_u(a: u64, b: u64) -> u64 fails { Trap } {
+    if b == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    a / b
+}
+
+pub fn i64_rem_s(a: u64, b: u64) -> u64 fails { Trap } {
+    let x = i64_of(a)
+    let y = i64_of(b)
+    if y == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    if y == -1 {
+        return 0
+    }
+    ws64(x % y)
+}
+
+pub fn i64_rem_u(a: u64, b: u64) -> u64 fails { Trap } {
+    if b == 0 {
+        fail trap(TRAP_DIV_ZERO)
+    }
+    a % b
+}
+
+pub fn i64_and(a: u64, b: u64) -> u64 { a & b }
+pub fn i64_or(a: u64, b: u64) -> u64 { a | b }
+pub fn i64_xor(a: u64, b: u64) -> u64 { a ^ b }
+pub fn i64_shl(a: u64, b: u64) -> u64 { a << (b & I64_SHIFT_MASK) }
+pub fn i64_shr_s(a: u64, b: u64) -> u64 { ws64(i64_of(a) >> (b & I64_SHIFT_MASK).to_i64()) }
+pub fn i64_shr_u(a: u64, b: u64) -> u64 { a >> (b & I64_SHIFT_MASK) }
+pub fn i64_rotl(a: u64, b: u64) -> u64 { a.rotate_left(b) }
+pub fn i64_rotr(a: u64, b: u64) -> u64 { a.rotate_right(b) }
+
+// ── f32 ─────────────────────────────────────────────────────────────────
+
+pub fn f32_eq(a: u64, b: u64) -> u64 { wb(f32_of(a) == f32_of(b)) }
+pub fn f32_ne(a: u64, b: u64) -> u64 { wb(f32_of(a) != f32_of(b)) }
+pub fn f32_lt(a: u64, b: u64) -> u64 { wb(f32_of(a) < f32_of(b)) }
+pub fn f32_gt(a: u64, b: u64) -> u64 { wb(f32_of(a) > f32_of(b)) }
+pub fn f32_le(a: u64, b: u64) -> u64 { wb(f32_of(a) <= f32_of(b)) }
+pub fn f32_ge(a: u64, b: u64) -> u64 { wb(f32_of(a) >= f32_of(b)) }
+
+// Bitwise ops never touch NaN payloads.
+pub fn f32_abs(a: u64) -> u64 { w32(u32_of(a) & ~F32_SIGN) }
+pub fn f32_neg(a: u64) -> u64 { w32(u32_of(a) ^ F32_SIGN) }
+pub fn f32_copysign(a: u64, b: u64) -> u64 { w32((u32_of(a) & ~F32_SIGN) | (u32_of(b) & F32_SIGN)) }
+
+// Rounding ops return a quiet NaN for any NaN input.
+priv fn f32_round(a: u64, r: f32) -> u64 {
+    if f32_of(a).is_nan() {
+        return w32(u32_of(a) | F32_QUIET)
+    }
+    wf32(r)
+}
+
+pub fn f32_ceil(a: u64) -> u64 { f32_round(a, f32_of(a).ceil()) }
+pub fn f32_floor(a: u64) -> u64 { f32_round(a, f32_of(a).floor()) }
+pub fn f32_trunc(a: u64) -> u64 { f32_round(a, f32_of(a).trunc()) }
+pub fn f32_nearest(a: u64) -> u64 { f32_round(a, f32_of(a).round_ties_even()) }
+pub fn f32_sqrt(a: u64) -> u64 { wf32(f32_of(a).sqrt()) }
+pub fn f32_add(a: u64, b: u64) -> u64 { wf32(f32_of(a) + f32_of(b)) }
+pub fn f32_sub(a: u64, b: u64) -> u64 { wf32(f32_of(a) - f32_of(b)) }
+pub fn f32_mul(a: u64, b: u64) -> u64 { wf32(f32_of(a) * f32_of(b)) }
+pub fn f32_div(a: u64, b: u64) -> u64 { wf32(f32_of(a) / f32_of(b)) }
+
+// NaN if either is NaN; -0 is below +0.
+pub fn f32_min(a: u64, b: u64) -> u64 {
+    let x = f32_of(a)
+    let y = f32_of(b)
+    if x.is_nan() || y.is_nan() {
+        return w32(F32_CANONICAL_NAN)
+    }
+    if x == y {
+        return w32(u32_of(a) | u32_of(b))
+    }
+    if x < y { a } else { b }
+}
+
+pub fn f32_max(a: u64, b: u64) -> u64 {
+    let x = f32_of(a)
+    let y = f32_of(b)
+    if x.is_nan() || y.is_nan() {
+        return w32(F32_CANONICAL_NAN)
+    }
+    if x == y {
+        return w32(u32_of(a) & u32_of(b))
+    }
+    if x > y { a } else { b }
+}
+
+// ── f64 ─────────────────────────────────────────────────────────────────
+
+pub fn f64_eq(a: u64, b: u64) -> u64 { wb(f64_of(a) == f64_of(b)) }
+pub fn f64_ne(a: u64, b: u64) -> u64 { wb(f64_of(a) != f64_of(b)) }
+pub fn f64_lt(a: u64, b: u64) -> u64 { wb(f64_of(a) < f64_of(b)) }
+pub fn f64_gt(a: u64, b: u64) -> u64 { wb(f64_of(a) > f64_of(b)) }
+pub fn f64_le(a: u64, b: u64) -> u64 { wb(f64_of(a) <= f64_of(b)) }
+pub fn f64_ge(a: u64, b: u64) -> u64 { wb(f64_of(a) >= f64_of(b)) }
+
+pub fn f64_abs(a: u64) -> u64 { a & ~F64_SIGN }
+pub fn f64_neg(a: u64) -> u64 { a ^ F64_SIGN }
+pub fn f64_copysign(a: u64, b: u64) -> u64 { (a & ~F64_SIGN) | (b & F64_SIGN) }
+
+priv fn f64_round(a: u64, r: f64) -> u64 {
+    if f64_of(a).is_nan() {
+        return a | F64_QUIET
+    }
+    wf64(r)
+}
+
+pub fn f64_ceil(a: u64) -> u64 { f64_round(a, f64_of(a).ceil()) }
+pub fn f64_floor(a: u64) -> u64 { f64_round(a, f64_of(a).floor()) }
+pub fn f64_trunc(a: u64) -> u64 { f64_round(a, f64_of(a).trunc()) }
+pub fn f64_nearest(a: u64) -> u64 { f64_round(a, f64_of(a).round_ties_even()) }
+pub fn f64_sqrt(a: u64) -> u64 { wf64(f64_of(a).sqrt()) }
+pub fn f64_add(a: u64, b: u64) -> u64 { wf64(f64_of(a) + f64_of(b)) }
+pub fn f64_sub(a: u64, b: u64) -> u64 { wf64(f64_of(a) - f64_of(b)) }
+pub fn f64_mul(a: u64, b: u64) -> u64 { wf64(f64_of(a) * f64_of(b)) }
+pub fn f64_div(a: u64, b: u64) -> u64 { wf64(f64_of(a) / f64_of(b)) }
+
+pub fn f64_min(a: u64, b: u64) -> u64 {
+    let x = f64_of(a)
+    let y = f64_of(b)
+    if x.is_nan() || y.is_nan() {
+        return F64_CANONICAL_NAN
+    }
+    if x == y {
+        return a | b
+    }
+    if x < y { a } else { b }
+}
+
+pub fn f64_max(a: u64, b: u64) -> u64 {
+    let x = f64_of(a)
+    let y = f64_of(b)
+    if x.is_nan() || y.is_nan() {
+        return F64_CANONICAL_NAN
+    }
+    if x == y {
+        return a & b
+    }
+    if x > y { a } else { b }
+}
+
+// ── Conversions ─────────────────────────────────────────────────────────
+
+pub fn i32_wrap_i64(a: u64) -> u64 { w32(a.to_u32()) }
+pub fn i64_extend_i32_s(a: u64) -> u64 { ws64(i32_of(a).to_i64()) }
+pub fn i64_extend_i32_u(a: u64) -> u64 { w32(u32_of(a)) }
+pub fn i32_extend8_s(a: u64) -> u64 { ws32(a.to_u8().to_i8().to_i32()) }
+pub fn i32_extend16_s(a: u64) -> u64 { ws32(a.to_u16().to_i16().to_i32()) }
+pub fn i64_extend8_s(a: u64) -> u64 { ws64(a.to_u8().to_i8().to_i64()) }
+pub fn i64_extend16_s(a: u64) -> u64 { ws64(a.to_u16().to_i16().to_i64()) }
+pub fn i64_extend32_s(a: u64) -> u64 { ws64(i32_of(a).to_i64()) }
+
+pub fn f32_convert_i32_s(a: u64) -> u64 { wf32(i32_of(a).to_f32()) }
+pub fn f32_convert_i32_u(a: u64) -> u64 { wf32(u32_of(a).to_f32()) }
+pub fn f32_convert_i64_s(a: u64) -> u64 { wf32(i64_of(a).to_f32()) }
+pub fn f32_convert_i64_u(a: u64) -> u64 { wf32(a.to_f32()) }
+pub fn f32_demote_f64(a: u64) -> u64 { wf32(f64_of(a).to_f32()) }
+pub fn f64_convert_i32_s(a: u64) -> u64 { wf64(i32_of(a).to_f64()) }
+pub fn f64_convert_i32_u(a: u64) -> u64 { wf64(u32_of(a).to_f64()) }
+pub fn f64_convert_i64_s(a: u64) -> u64 { wf64(i64_of(a).to_f64()) }
+pub fn f64_convert_i64_u(a: u64) -> u64 { wf64(a.to_f64()) }
+pub fn f64_promote_f32(a: u64) -> u64 { wf64(f32_of(a).to_f64()) }
+
+// Trapping truncation: `x` must lie strictly between `lo` and `hi` after
+// truncation, i.e. `lo < x < hi` with the bounds one past the target range.
+priv fn trunc_check(x: f64, lo: f64, hi: f64) fails { Trap } {
+    if x.is_nan() {
+        fail trap(TRAP_INVALID_CONVERSION)
+    }
+    if x <= lo || x >= hi {
+        fail trap(TRAP_OVERFLOW)
+    }
+}
+
+// Bounds: one past each target range, exactly representable in f64.
+const I32_LO: f64 = -2147483649.0
+const I32_HI: f64 = 2147483648.0
+const U32_HI: f64 = 4294967296.0
+const I64_HI: f64 = 9223372036854775808.0
+const U64_HI: f64 = 18446744073709551616.0
+const U_LO: f64 = -1.0
+
+// -2^63 itself is in range but -2^63 - 1 is not representable: compare with `<`.
+priv fn trunc_check_i64(x: f64) fails { Trap } {
+    if x.is_nan() {
+        fail trap(TRAP_INVALID_CONVERSION)
+    }
+    if x < -I64_HI || x >= I64_HI {
+        fail trap(TRAP_OVERFLOW)
+    }
+}
+
+pub fn i32_trunc_f32_s(a: u64) -> u64 fails { Trap } {
+    let x = f32_of(a).to_f64()
+    trunc_check(x, I32_LO, I32_HI)?
+    ws32(x.to_i32())
+}
+
+pub fn i32_trunc_f32_u(a: u64) -> u64 fails { Trap } {
+    let x = f32_of(a).to_f64()
+    trunc_check(x, U_LO, U32_HI)?
+    w32(x.to_u32())
+}
+
+pub fn i32_trunc_f64_s(a: u64) -> u64 fails { Trap } {
+    let x = f64_of(a)
+    trunc_check(x, I32_LO, I32_HI)?
+    ws32(x.to_i32())
+}
+
+pub fn i32_trunc_f64_u(a: u64) -> u64 fails { Trap } {
+    let x = f64_of(a)
+    trunc_check(x, U_LO, U32_HI)?
+    w32(x.to_u32())
+}
+
+pub fn i64_trunc_f32_s(a: u64) -> u64 fails { Trap } {
+    let x = f32_of(a).to_f64()
+    trunc_check_i64(x)?
+    ws64(x.to_i64())
+}
+
+pub fn i64_trunc_f32_u(a: u64) -> u64 fails { Trap } {
+    let x = f32_of(a).to_f64()
+    trunc_check(x, U_LO, U64_HI)?
+    x.to_u64()
+}
+
+pub fn i64_trunc_f64_s(a: u64) -> u64 fails { Trap } {
+    let x = f64_of(a)
+    trunc_check_i64(x)?
+    ws64(x.to_i64())
+}
+
+pub fn i64_trunc_f64_u(a: u64) -> u64 fails { Trap } {
+    let x = f64_of(a)
+    trunc_check(x, U_LO, U64_HI)?
+    x.to_u64()
+}
+
+// Saturating truncation: Blood's float-to-int casts already saturate and map NaN to 0.
+pub fn i32_trunc_sat_f32_s(a: u64) -> u64 { ws32(f32_of(a).to_i32()) }
+pub fn i32_trunc_sat_f32_u(a: u64) -> u64 { w32(f32_of(a).to_u32()) }
+pub fn i32_trunc_sat_f64_s(a: u64) -> u64 { ws32(f64_of(a).to_i32()) }
+pub fn i32_trunc_sat_f64_u(a: u64) -> u64 { w32(f64_of(a).to_u32()) }
+pub fn i64_trunc_sat_f32_s(a: u64) -> u64 { ws64(f32_of(a).to_i64()) }
+pub fn i64_trunc_sat_f32_u(a: u64) -> u64 { f32_of(a).to_u64() }
+pub fn i64_trunc_sat_f64_s(a: u64) -> u64 { ws64(f64_of(a).to_i64()) }
+pub fn i64_trunc_sat_f64_u(a: u64) -> u64 { f64_of(a).to_u64() }

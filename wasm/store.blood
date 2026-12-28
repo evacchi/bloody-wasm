@@ -1,0 +1,537 @@
+namespace wasm
+
+// The runtime store: every function, table, memory and global of every
+// instance, addressed by store-wide indices.
+//
+//   Compiled ──instantiate──▶ ops copied into Store.code, module indices
+//                             patched to store addresses (a copy-and-patch
+//                             step in its own right)
+//
+// References in slots: funcref = function address + 1, externref = host
+// value + 1; 0 is null.
+
+pub const PAGE_SIZE: u64 = 65536
+const MAX_PAGES_U64: u64 = 65536
+/// Marks a function whose instance has no memory.
+pub const NO_MEMORY: u32 = std.u32.MAX
+pub const NULL_REF: u64 = 0
+
+/// A store-wide address of an exported or importable entity.
+@derive(Copy, Eq, Show)
+pub enum Extern {
+    Func(u32)
+    Table(u32)
+    Memory(u32)
+    Global(u32)
+}
+
+/// Instantiation failed before running anything.
+@derive(Show)
+pub struct LinkError {
+    pub why: str
+}
+
+/// Host functions. An embedder provides a layer; `id` is the one given to `Store.add_host_func`.
+/// `mem` is the calling instance's memory (empty when it has none).
+pub service Host default Host.None {
+    fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: Memory) fails { Trap }
+}
+
+/// No host functions: any call traps.
+pub layer Host.None: Host {
+    fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: Memory) fails { Trap } {
+        fail trap("unknown host function $id")
+    }
+}
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// A linear memory.
+pub struct Memory {
+    priv bytes: Vec<u8>
+    priv max_pages: u64
+}
+
+pub fn Memory.new(l: Limits) -> Memory {
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(l.min.to_u64() * PAGE_SIZE, 0)
+    let max = if l.max is .Some(m) { m.to_u64() } else { MAX_PAGES_U64 }
+    Memory { bytes, max_pages: max }
+}
+
+pub fn Memory.empty() -> Memory {
+    Memory { bytes: [], max_pages: 0 }
+}
+
+pub fn Memory.pages(m: Memory) -> u64 { m.bytes.len() / PAGE_SIZE }
+
+pub fn Memory.len(m: Memory) -> u64 { m.bytes.len() }
+
+/// Grows by `delta` pages; returns the old size in pages, or `.None` if it can't.
+pub fn Memory.grow(mut m: Memory, delta: u64) -> Option<u64> {
+    let old = m.pages()
+    if delta > m.max_pages - std.num.min(old, m.max_pages) {
+        return .None
+    }
+    m.bytes.resize_u8((old + delta) * PAGE_SIZE, 0)
+    .Some(old)
+}
+
+/// Whether `[at, at + n)` lies inside the memory.
+pub fn Memory.fits(m: Memory, at: u64, n: u64) -> bool {
+    at <= m.bytes.len() && n <= m.bytes.len() - at
+}
+
+/// Reads `n` (≤ 8) bytes little-endian. The caller has checked bounds.
+pub fn Memory.read(m: Memory, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n {
+        v |= m.bytes[at + k].to_u64() << (8 * k)
+    }
+    v
+}
+
+/// Writes the low `n` (≤ 8) bytes of `v` little-endian. The caller has checked bounds.
+pub fn Memory.write(mut m: Memory, at: u64, n: u64, v: u64) {
+    for k in 0..n {
+        m.bytes[at + k] = (v >> (8 * k)).to_u8()
+    }
+}
+
+pub fn Memory.view(m: Memory, at: u64, n: u64) -> [u8] {
+    m.bytes[at..at + n]
+}
+
+pub fn Memory.copy_in(mut m: Memory, at: u64, src: [u8]) {
+    m.bytes.copy_from_slice(at, src, 0, src.len())
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────
+
+pub struct Table {
+    pub elem: ValType
+    priv items: Vec<u64>
+    priv max: u64
+}
+
+pub fn Table.new(t: TableType, init: u64) -> Table {
+    let max = if t.limits.max is .Some(m) { m.to_u64() } else { std.u32.MAX.to_u64() }
+    Table { elem: t.elem, items: Vec.filled(t.limits.min.to_u64(), init), max }
+}
+
+pub fn Table.len(t: Table) -> u64 { t.items.len() }
+
+pub fn Table.get(t: Table, i: u64) -> u64 fails { Trap } {
+    if i >= t.items.len() {
+        fail trap(TRAP_TABLE)
+    }
+    t.items[i]
+}
+
+pub fn Table.set(mut t: Table, i: u64, v: u64) fails { Trap } {
+    if i >= t.items.len() {
+        fail trap(TRAP_TABLE)
+    }
+    t.items[i] = v
+}
+
+/// Grows by `delta` entries of `init`; returns the old size, or `.None` if it can't.
+pub fn Table.grow(mut t: Table, delta: u64, init: u64) -> Option<u64> {
+    let old = t.items.len()
+    if delta > t.max - std.num.min(old, t.max) {
+        return .None
+    }
+    for _ in 0..delta {
+        t.items.push(init)
+    }
+    .Some(old)
+}
+
+// ── Functions and the store ─────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum FuncKind {
+    Wasm
+    Host
+}
+
+/// A function instance. Wasm functions start at `entry` in `Store.code`.
+@derive(Copy)
+priv struct FuncInst {
+    kind: FuncKind
+    /// Canonical type id: equal ids mean equal function types.
+    ty: u32
+    entry: u64
+    params: u32
+    locals: u32
+    frame: u32
+    results: u32
+    mem: u32
+    host: u64
+}
+
+priv struct Instance {
+    exports: Map<str, Extern>
+}
+
+/// Immutable while code runs.
+priv struct Program {
+    code: Vec<Op>
+    funcs: Vec<FuncInst>
+    types: Vec<FuncType>
+}
+
+/// Mutable while code runs.
+priv struct State {
+    mems: Vec<Memory>
+    tables: Vec<Table>
+    globals: Vec<u64>
+    global_types: Vec<GlobalType>
+    elems: Vec<Vec<u64>>
+    datas: Vec<Vec<u8>>
+}
+
+pub struct Store {
+    priv p: Program
+    priv st: State
+    priv slots: Vec<u64>
+    priv insts: Vec<Instance>
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        p: Program { code: [], funcs: [], types: [] },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [] },
+        slots: [],
+        insts: [],
+    }
+}
+
+// The canonical id of a function type, adding it if new.
+priv fn Program.canon(mut p: Program, ft: FuncType) -> u32 {
+    for i in 0..p.types.len() {
+        if p.types[i].params == ft.params && p.types[i].results == ft.results {
+            return i.to_u32()
+        }
+    }
+    p.types.push(ft.clone())
+    (p.types.len() - 1).to_u32()
+}
+
+/// The type of function `f`.
+pub fn Store.func_type(s: Store, f: u32) -> FuncType {
+    s.p.types[s.p.funcs[f].ty].clone()
+}
+
+pub fn Store.add_host_func(mut s: Store, ft: FuncType, id: u64) -> Extern {
+    let ty = s.p.canon(ft)
+    s.p.funcs.push(FuncInst {
+        kind: .Host,
+        ty,
+        entry: 0,
+        params: ft.params.len().to_u32(),
+        locals: 0,
+        frame: 0,
+        results: ft.results.len().to_u32(),
+        mem: NO_MEMORY,
+        host: id,
+    })
+    .Func((s.p.funcs.len() - 1).to_u32())
+}
+
+pub fn Store.add_table(mut s: Store, t: TableType) -> Extern {
+    s.st.tables.push(Table.new(t, NULL_REF))
+    .Table((s.st.tables.len() - 1).to_u32())
+}
+
+pub fn Store.add_memory(mut s: Store, l: Limits) -> Extern {
+    s.st.mems.push(Memory.new(l))
+    .Memory((s.st.mems.len() - 1).to_u32())
+}
+
+pub fn Store.add_global(mut s: Store, t: GlobalType, v: u64) -> Extern {
+    s.st.globals.push(v)
+    s.st.global_types.push(t)
+    .Global((s.st.globals.len() - 1).to_u32())
+}
+
+pub fn Store.global_get(s: Store, g: u32) -> u64 { s.st.globals[g] }
+
+pub fn Store.global_type(s: Store, g: u32) -> GlobalType { s.st.global_types[g] }
+
+pub fn Store.table_type(s: Store, t: u32) -> TableType {
+    let tab = s.st.tables[t]
+    let max: Option<u32> = if tab.max == std.u32.MAX.to_u64() { .None } else { .Some(tab.max.to_u32()) }
+    TableType { elem: tab.elem, limits: Limits { min: tab.items.len().to_u32(), max } }
+}
+
+pub fn Store.memory_limits(s: Store, m: u32) -> Limits {
+    let mem = s.st.mems[m]
+    let max: Option<u32> = if mem.max_pages == MAX_PAGES_U64 { .None } else { .Some(mem.max_pages.to_u32()) }
+    Limits { min: mem.pages().to_u32(), max }
+}
+
+pub fn Store.memory(s: Store, m: u32) -> view Memory { s.st.mems[m] }
+
+/// An instance's export by name.
+pub fn Store.export(s: Store, inst: u32, name: str) -> Option<Extern> {
+    s.insts[inst].exports.lookup(name.clone())
+}
+
+// ── Instantiation ───────────────────────────────────────────────────────
+
+// Module index spaces mapped to store addresses.
+priv struct Reloc {
+    base: u32
+    funcs: Vec<u32>
+    tables: Vec<u32>
+    mems: Vec<u32>
+    globals: Vec<u32>
+    elems: Vec<u32>
+    datas: Vec<u32>
+    types: Vec<u32>
+}
+
+priv fn link_error(why: str) -> LinkError {
+    LinkError { why: why.clone() }
+}
+
+const INCOMPATIBLE: str = "incompatible import type"
+
+// `have` can stand in for `want`: at least as large, at most as permissive.
+priv fn limits_match(have: Limits, want: Limits) -> bool {
+    if have.min < want.min {
+        return false
+    }
+    let .Some(wmax) = want.max else {
+        return true
+    }
+    have.max is .Some(hmax) && hmax <= wmax
+}
+
+/// Instantiates `c`, binding its imports to `imports` in order; returns the instance id.
+pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -> u32 needs { Host } fails { LinkError, Trap } {
+    let m = c.module
+    if imports.len() != m.imports.len() {
+        fail link_error("unknown import")
+    }
+
+    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], elems: [], datas: [], types: [] }
+    for ft in m.types {
+        r.types.push(s.p.canon(ft))
+    }
+
+    // Imports.
+    for i in 0..imports.len() {
+        let x = imports[i]
+        match m.imports[i].desc {
+            .Func(t) => {
+                let .Func(f) = x else { fail link_error(INCOMPATIBLE) }
+                if s.p.funcs[f].ty != r.types[t] {
+                    fail link_error(INCOMPATIBLE)
+                }
+                r.funcs.push(f)
+            }
+            .Table(want) => {
+                let .Table(t) = x else { fail link_error(INCOMPATIBLE) }
+                let have = s.table_type(t)
+                if have.elem != want.elem || !limits_match(have.limits, want.limits) {
+                    fail link_error(INCOMPATIBLE)
+                }
+                r.tables.push(t)
+            }
+            .Memory(want) => {
+                let .Memory(mm) = x else { fail link_error(INCOMPATIBLE) }
+                if !limits_match(s.memory_limits(mm), want) {
+                    fail link_error(INCOMPATIBLE)
+                }
+                r.mems.push(mm)
+            }
+            .Global(want) => {
+                let .Global(g) = x else { fail link_error(INCOMPATIBLE) }
+                if s.st.global_types[g] != want {
+                    fail link_error(INCOMPATIBLE)
+                }
+                r.globals.push(g)
+            }
+        }
+    }
+
+    // Definitions. Function addresses come first: initializers may reference them.
+    let first_func = s.p.funcs.len().to_u32()
+    for i in 0..c.funcs.len() {
+        r.funcs.push(first_func + i.to_u32())
+    }
+    for t in m.tables {
+        r.tables.push(s.st.tables.len().to_u32())
+        s.st.tables.push(Table.new(t, NULL_REF))
+    }
+    for l in m.memories {
+        r.mems.push(s.st.mems.len().to_u32())
+        s.st.mems.push(Memory.new(l))
+    }
+    for g in m.globals {
+        let v = s.eval(r, g.init)
+        r.globals.push(s.st.globals.len().to_u32())
+        s.st.globals.push(v)
+        s.st.global_types.push(g.ty)
+    }
+    for e in m.elems {
+        let refs: Vec<u64> = []
+        for item in e.items {
+            refs.push(s.eval(r, item))
+        }
+        r.elems.push(s.st.elems.len().to_u32())
+        s.st.elems.push(refs)
+    }
+    for d in m.datas {
+        r.datas.push(s.st.datas.len().to_u32())
+        s.st.datas.push(d.bytes.clone())
+    }
+
+    // Code: copy each function's ops, patching indices.
+    let mem = if r.mems.is_empty() { NO_MEMORY } else { r.mems[0] }
+    for i in 0..c.funcs.len() {
+        let f = c.funcs[i]
+        let entry = s.p.code.len()
+        r.base = entry.to_u32()
+        for op in f.code {
+            s.p.code.push(relocate(op, r))
+        }
+        let ft = m.types[f.ty]
+        s.p.funcs.push(FuncInst {
+            kind: .Wasm,
+            ty: r.types[f.ty],
+            entry,
+            params: f.params,
+            locals: f.locals,
+            frame: f.frame,
+            results: widths(ft.results),
+            mem,
+            host: 0,
+        })
+    }
+
+    let exports: Map<str, Extern> = Map.new()
+    for x in m.exports {
+        let e: Extern = match x.kind {
+            .Func => .Func(r.funcs[x.index]),
+            .Table => .Table(r.tables[x.index]),
+            .Memory => .Memory(r.mems[x.index]),
+            .Global => .Global(r.globals[x.index]),
+        }
+        exports.insert(x.name.clone(), e)
+    }
+    s.insts.push(Instance { exports })
+    let id = (s.insts.len() - 1).to_u32()
+
+    // Active segments, in order, then start. Earlier writes stay on a trap.
+    for i in 0..m.elems.len() {
+        let e = m.elems[i]
+        let addr = r.elems[i]
+        match e.mode {
+            .Active { table, offset } => {
+                let at = s.eval(r, offset)
+                let n = s.st.elems[addr].len()
+                table_init(mut s.st, r.tables[table], addr, at, 0, n)?
+                s.st.elems[addr] = []
+            }
+            .Declarative => s.st.elems[addr] = [],
+            .Passive => {}
+        }
+    }
+    for i in 0..m.datas.len() {
+        let d = m.datas[i]
+        let addr = r.datas[i]
+        if d.mode is .Active { memory, offset } {
+            let at = s.eval(r, offset)
+            let n = s.st.datas[addr].len()
+            memory_init(mut s.st, r.mems[memory], addr, at, 0, n)?
+            s.st.datas[addr] = []
+        }
+    }
+
+    if m.start is .Some(f) {
+        let _ = s.invoke(r.funcs[f], [])?
+    }
+    id
+}
+
+// Evaluates a validated constant expression.
+priv fn Store.eval(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> u64 {
+    match expr[0] {
+        .I32(v) => v.to_u32().to_u64(),
+        .I64(v) => v.to_u64(),
+        .F32(v) => v.to_u64(),
+        .F64(v) => v,
+        .V128 { lo, .. } => lo,
+        .RefNull(_) => NULL_REF,
+        .RefFunc(f) => r.funcs[f].to_u64() + 1,
+        .GlobalGet(g) => s.st.globals[r.globals[g]],
+    }
+}
+
+// Rewrites module-local indices to store addresses and branch targets to absolute op indices.
+priv fn relocate(op: Op, r: Reloc) -> Op {
+    let b = r.base
+    match op {
+        .Jump(t) => .Jump(b + t),
+        .Br(x) => .Br(Br { target: b + x.target, ..x }),
+        .BrIf { cond, target } => .BrIf { cond, target: b + target },
+        .BrIfNot { cond, target } => .BrIfNot { cond, target: b + target },
+        .Call { func, base } => .Call { func: r.funcs[func], base },
+        .CallIndirect { ty, table, idx, base } => .CallIndirect { ty: r.types[ty], table: r.tables[table], idx, base },
+        .GlobalGet { d, g } => .GlobalGet { d, g: r.globals[g] },
+        .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },
+        .RefFunc { d, f } => .RefFunc { d, f: r.funcs[f] },
+        .TableGet { d, table, idx } => .TableGet { d, table: r.tables[table], idx },
+        .TableSet { table, idx, v } => .TableSet { table: r.tables[table], idx, v },
+        .TableSize { d, table } => .TableSize { d, table: r.tables[table] },
+        .TableGrow { d, table } => .TableGrow { d, table: r.tables[table] },
+        .TableFill { table, base } => .TableFill { table: r.tables[table], base },
+        .TableCopy { dst, src, base } => .TableCopy { dst: r.tables[dst], src: r.tables[src], base },
+        .TableInit { table, elem, base } => .TableInit { table: r.tables[table], elem: r.elems[elem], base },
+        .ElemDrop(e) => .ElemDrop(r.elems[e]),
+        .MemoryInit { data, base } => .MemoryInit { data: r.datas[data], base },
+        .DataDrop(d) => .DataDrop(r.datas[d]),
+        other => other,
+    }
+}
+
+// ── Bulk operations shared by instantiation and code ────────────────────
+
+priv fn table_init(mut st: State, table: u32, elem: u32, dst: u64, src: u64, n: u64) fails { Trap } {
+    let len = st.tables[table].items.len()
+    let have = st.elems[elem].len()
+    if src > have || n > have - src || dst > len || n > len - dst {
+        fail trap(TRAP_TABLE)
+    }
+    for k in 0..n {
+        st.tables[table].items[dst + k] = st.elems[elem][src + k]
+    }
+}
+
+priv fn memory_init(mut st: State, mem: u32, data: u32, dst: u64, src: u64, n: u64) fails { Trap } {
+    let have = st.datas[data].len()
+    if src > have || n > have - src || !st.mems[mem].fits(dst, n) {
+        fail trap(TRAP_MEMORY)
+    }
+    let bytes = st.datas[data].clone()
+    st.mems[mem].copy_in(dst, bytes.view_of()[src..src + n])
+}
+
+priv fn memory_copy(mut st: State, mem: u32, dst: u64, src: u64, n: u64) fails { Trap } {
+    if !st.mems[mem].fits(dst, n) || !st.mems[mem].fits(src, n) {
+        fail trap(TRAP_MEMORY)
+    }
+    st.mems[mem].bytes.copy_within(dst, src, n)
+}
+
+priv fn memory_fill(mut st: State, mem: u32, dst: u64, v: u8, n: u64) fails { Trap } {
+    if !st.mems[mem].fits(dst, n) {
+        fail trap(TRAP_MEMORY)
+    }
+    for k in 0..n {
+        st.mems[mem].bytes[dst + k] = v
+    }
+}

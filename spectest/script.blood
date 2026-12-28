@@ -1,0 +1,223 @@
+namespace spectest
+
+// Runs one wast2json script against a fresh store.
+//
+//   module ─▶ load + instantiate (imports resolved through `registry`)
+//   register ─▶ registry[as] = instance
+//   assert_* ─▶ act, then compare with the expectation
+
+const SPECTEST_MODULE: str = "spectest"
+const SPECTEST_WASM: str = "spectest.wasm"
+
+/// Why a command was skipped instead of checked.
+const SKIP_V128: str = "v128"
+
+priv struct Script {
+    store: wasm.Store
+    /// Registered instances by module name.
+    registry: Map<str, u32>
+    /// Instances by `$name`.
+    names: Map<str, u32>
+    last: Option<u32>
+    dir: str
+}
+
+/// A command's failure, reported with its line.
+@derive(Show)
+priv struct Mismatch {
+    why: str
+}
+
+/// A command this runner can't check yet.
+@derive(Show)
+priv struct Unsupported {
+    what: str
+}
+
+priv fn mismatch(why: str) -> Mismatch {
+    Mismatch { why: why.clone() }
+}
+
+// What a module command got.
+priv enum Loaded {
+    Ok(u32)
+    Malformed(str)
+    Invalid(str)
+    Unlinkable(str)
+    Trapped(str)
+}
+
+priv fn open_script(dir: str) -> Script needs { std.sys.Fs, wasm.Host } fails { std.sys.IoError, Mismatch } {
+    let s = Script {
+        store: wasm.Store.new(),
+        registry: Map.new(),
+        names: Map.new(),
+        last: .None,
+        dir: dir.clone(),
+    }
+
+    // The spectest host module lives one directory up.
+    let path = std.path.join(std.path.parent(dir) ?? ".", SPECTEST_WASM)
+    let loaded = s.load(path)?
+    let .Ok(inst) = loaded else {
+        fail mismatch("cannot load $path")
+    }
+    s.registry.insert(SPECTEST_MODULE.clone(), inst)
+    s
+}
+
+priv fn Script.load(mut s: Script, path: str) -> Loaded needs { std.sys.Fs, wasm.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let c = try { wasm.load(bytes)? } catch {
+        wasm.DecodeError { why, .. } => return .Malformed(why),
+        wasm.ValidateError { why, .. } => return .Invalid(why),
+    }
+
+    let imports: Vec<wasm.Extern> = []
+    for imp in c.module.imports {
+        let .Some(inst) = s.registry.lookup(imp.module.clone()) else {
+            return .Unlinkable("unknown import ${imp.module}")
+        }
+        let .Some(x) = s.store.export(inst, imp.name) else {
+            return .Unlinkable("unknown import ${imp.module}.${imp.name}")
+        }
+        imports.push(x)
+    }
+
+    try { .Ok(s.store.instantiate(move c, imports)?) } catch {
+        wasm.LinkError { why } => .Unlinkable(why),
+        wasm.Trap { why } => .Trapped(why),
+    }
+}
+
+priv fn Script.instance(s: Script, name: Option<str>) -> u32 fails { Mismatch } {
+    if name is .Some(n) {
+        return s.names.lookup(n) ?? fail mismatch("unknown module $n")
+    }
+    s.last ?? fail mismatch("no module")
+}
+
+/// Runs one command.
+priv fn run_command(mut s: Script, c: std.json.Cursor) needs { std.sys.Fs, wasm.Host } fails { std.sys.IoError, std.json.Bad, Mismatch, Unsupported } {
+    let kind = c.str_or("type", "")?
+    let file = c.str_or("filename", "")?
+    let path = std.path.join(s.dir, file)
+    let module_type = c.str_or("module_type", "binary")?
+
+    if kind == "module" {
+        let loaded = s.load(path)?
+        let .Ok(inst) = loaded else {
+            fail mismatch("module did not load: ${describe(loaded)}")
+        }
+        s.last = .Some(inst)
+        if c.opt_str("name")? is .Some(n) {
+            s.names.insert(n, inst)
+        }
+        return
+    }
+
+    if kind == "register" {
+        let inst = s.instance(c.opt_str("name")?)?
+        s.registry.insert(c.str_or("as", "")?, inst)
+        return
+    }
+
+    if kind == "assert_malformed" || kind == "assert_invalid" {
+        if module_type != "binary" {
+            fail Unsupported { what: "text module" }
+        }
+        let loaded = s.load(path)?
+        if loaded is .Malformed(_) | .Invalid(_) {
+            return
+        }
+        fail mismatch("loaded: ${describe(loaded)}")
+    }
+
+    if kind == "assert_unlinkable" {
+        let loaded = s.load(path)?
+        if loaded is .Unlinkable(_) {
+            return
+        }
+        fail mismatch("linked: ${describe(loaded)}")
+    }
+
+    if kind == "assert_uninstantiable" {
+        let loaded = s.load(path)?
+        if loaded is .Trapped(_) {
+            return
+        }
+        fail mismatch("instantiated: ${describe(loaded)}")
+    }
+
+    let action = c.field("action")?
+    if kind == "action" {
+        let _ = try { s.act(action)? } catch {
+            wasm.Trap { why } => fail mismatch("trapped: $why"),
+            e => fail e,
+        }
+        return
+    }
+
+    if kind == "assert_return" {
+        let got = try { s.act(action)? } catch {
+            wasm.Trap { why } => fail mismatch("trapped: $why"),
+            e => fail e,
+        }
+        check_results(c.field("expected")?, got)?
+        return
+    }
+
+    if kind == "assert_trap" || kind == "assert_exhaustion" {
+        let want = c.str_or("text", "")?
+        let why = try { let _ = s.act(action)?; "" } catch {
+            wasm.Trap { why } => why,
+            e => fail e,
+        }
+        if why.is_empty() {
+            fail mismatch("returned, want trap: $want")
+        }
+        if !why.starts_with(want) && !want.starts_with(why) {
+            fail mismatch("trapped: $why, want: $want")
+        }
+        return
+    }
+
+    fail Unsupported { what: kind }
+}
+
+priv fn describe(l: Loaded) -> str {
+    match l {
+        .Ok(_) => "ok",
+        .Malformed(why) => "malformed: $why",
+        .Invalid(why) => "invalid: $why",
+        .Unlinkable(why) => "unlinkable: $why",
+        .Trapped(why) => "trapped: $why",
+    }
+}
+
+/// Runs an `invoke` or `get`; returns raw slot values.
+priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.Host } fails { std.json.Bad, Mismatch, Unsupported, wasm.Trap } {
+    let inst = s.instance(a.opt_str("module")?)?
+    let field = a.str_or("field", "")?
+    let kind = a.str_or("type", "")?
+    let .Some(x) = s.store.export(inst, field) else {
+        fail mismatch("no export $field")
+    }
+
+    if kind == "get" {
+        let .Global(g) = x else {
+            fail mismatch("$field is not a global")
+        }
+        return [s.store.global_get(g)]
+    }
+
+    let .Func(f) = x else {
+        fail mismatch("$field is not a function")
+    }
+    let args: Vec<u64> = []
+    let list = a.field("args")?
+    while list.next_elem()? is .Some(v) {
+        args.push(arg_value(v)?)
+    }
+    s.store.invoke(f, args)?
+}

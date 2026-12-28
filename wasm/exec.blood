@@ -1,0 +1,454 @@
+namespace wasm
+
+// The interpreter: one loop over `Store.code`, a `match` per op.
+//
+//   slots: [ caller frame ........ | callee frame ... ]
+//                              fp ─┘ (= caller fp + Call.base)
+//
+// Calls push a `Frame` and switch `pc`/`fp`; nothing recurses on the native stack.
+
+const MAX_FRAMES: u64 = 1 << 16
+const MAX_SLOTS: u64 = 1 << 22
+const I32_ALL_ONES: u64 = 0xffff_ffff
+
+/// Where a caller resumes.
+@derive(Copy)
+priv struct Frame {
+    pc: u64
+    fp: u64
+    mem: u32
+}
+
+/// Calls function `f` with `args` (one slot each); returns its results.
+pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host } fails { Trap } {
+    let fi = s.p.funcs[f]
+    reserve(mut s.slots, std.num.max(args.len(), fi.results.to_u64()))
+    for i in 0..args.len() {
+        s.slots[i] = args[i]
+    }
+
+    if fi.kind == .Host {
+        host_call(mut s.st, mut s.slots, fi, 0, NO_MEMORY)?
+    } else {
+        run(s.p, mut s.st, mut s.slots, f)?
+    }
+    s.slots.view_of()[0..fi.results.to_u64()].to_vec()
+}
+
+priv fn reserve(mut s: Vec<u64>, n: u64) {
+    if s.len() >= n {
+        return
+    }
+    s.reserve(n - s.len())
+    while s.len() < n {
+        s.push(0)
+    }
+}
+
+// Calls a host function whose arguments are at `fp`; its results land there too.
+priv fn host_call(mut st: State, mut slots: Vec<u64>, fi: FuncInst, fp: u64, mem: u32) needs { Host } fails { Trap } {
+    let args = slots.view_of()[fp..fp + fi.params.to_u64()].to_vec()
+    let out: Vec<u64> = []
+    if mem == NO_MEMORY {
+        let none = Memory.empty()
+        Host.call(fi.host, args, mut out, mut none)?
+    } else {
+        Host.call(fi.host, args, mut out, mut st.mems[mem])?
+    }
+    if out.len() != fi.results.to_u64() {
+        fail trap("host function returned ${out.len()} results, want ${fi.results}")
+    }
+    reserve(mut slots, fp + out.len())
+    for k in 0..out.len() {
+        slots[fp + k] = out[k]
+    }
+}
+
+// Sets up a Wasm frame at `fp`: room for it, and zeroed locals past the params.
+priv fn enter(mut slots: Vec<u64>, fi: FuncInst, fp: u64) fails { Trap } {
+    let end = fp + fi.frame.to_u64()
+    if end > MAX_SLOTS {
+        fail trap(TRAP_STACK)
+    }
+    reserve(mut slots, end)
+    for k in fi.params.to_u64()..fi.locals.to_u64() {
+        slots[fp + k] = 0
+    }
+}
+
+priv fn get(s: Vec<u64>, fp: u64, i: u32) -> u64 { s[fp + i.to_u64()] }
+
+priv fn put(mut s: Vec<u64>, fp: u64, i: u32, v: u64) { s[fp + i.to_u64()] = v }
+
+priv fn copy_slots(mut s: Vec<u64>, fp: u64, from: u32, to: u32, n: u32) {
+    for k in 0..n.to_u64() {
+        s[fp + to.to_u64() + k] = s[fp + from.to_u64() + k]
+    }
+}
+
+// Effective address: an i32 base plus a static offset, never wrapping.
+priv fn ea(s: Vec<u64>, fp: u64, a: u32, off: u32) -> u64 {
+    get(s, fp, a).to_u32().to_u64() + off.to_u64()
+}
+
+priv fn mem_load(st: State, mem: u32, at: u64, n: u64) -> u64 fails { Trap } {
+    if !st.mems[mem].fits(at, n) {
+        fail trap(TRAP_MEMORY)
+    }
+    st.mems[mem].read(at, n)
+}
+
+priv fn mem_store(mut st: State, mem: u32, at: u64, n: u64, v: u64) fails { Trap } {
+    if !st.mems[mem].fits(at, n) {
+        fail trap(TRAP_MEMORY)
+    }
+    st.mems[mem].write(at, n, v)
+}
+
+priv fn g32(s: Vec<u64>, fp: u64, i: u32) -> u64 { get(s, fp, i).to_u32().to_u64() }
+
+/// Runs Wasm function `f` with its frame at slot 0 until it returns.
+priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32) needs { Host } fails { Trap } {
+    let frames: Vec<Frame> = []
+    let fi = p.funcs[f]
+    enter(mut s, fi, 0)?
+    let pc = fi.entry
+    let fp: u64 = 0
+    let mem = fi.mem
+
+    while true {
+        let op = p.code[pc]
+        pc += 1
+        match op {
+            // Control.
+            .Unreachable => fail trap(TRAP_UNREACHABLE),
+            .Jump(t) => pc = t.to_u64(),
+            .Br(b) => {
+                copy_slots(mut s, fp, b.from, b.to, b.n)
+                pc = b.target.to_u64()
+            }
+            .BrIf { cond, target } => {
+                if g32(s, fp, cond) != 0 {
+                    pc = target.to_u64()
+                }
+            }
+            .BrIfNot { cond, target } => {
+                if g32(s, fp, cond) == 0 {
+                    pc = target.to_u64()
+                }
+            }
+            .BrTable { idx, count } => {
+                pc += std.num.min(g32(s, fp, idx), count.to_u64())
+            }
+            .Return { from, n } => {
+                copy_slots(mut s, fp, from, 0, n)
+                if frames.is_empty() {
+                    return
+                }
+                let fr = frames[frames.len() - 1]
+                frames.truncate(frames.len() - 1)
+                pc = fr.pc
+                fp = fr.fp
+                mem = fr.mem
+            }
+            .Call { func, base } => {
+                let callee = p.funcs[func]
+                let at = fp + base.to_u64()
+                if callee.kind == .Host {
+                    host_call(mut st, mut s, callee, at, mem)?
+                } else {
+                    if frames.len() >= MAX_FRAMES {
+                        fail trap(TRAP_STACK)
+                    }
+                    enter(mut s, callee, at)?
+                    frames.push(Frame { pc, fp, mem })
+                    pc = callee.entry
+                    fp = at
+                    mem = callee.mem
+                }
+            }
+            .CallIndirect { ty, table, idx, base } => {
+                let i = g32(s, fp, idx)
+                if i >= st.tables[table].len() {
+                    fail trap(TRAP_UNDEFINED)
+                }
+                let r = st.tables[table].items[i]
+                if r == NULL_REF {
+                    fail trap(TRAP_UNINITIALIZED)
+                }
+                let callee = p.funcs[r - 1]
+                if callee.ty != ty {
+                    fail trap(TRAP_SIGNATURE)
+                }
+                let at = fp + base.to_u64()
+                if callee.kind == .Host {
+                    host_call(mut st, mut s, callee, at, mem)?
+                } else {
+                    if frames.len() >= MAX_FRAMES {
+                        fail trap(TRAP_STACK)
+                    }
+                    enter(mut s, callee, at)?
+                    frames.push(Frame { pc, fp, mem })
+                    pc = callee.entry
+                    fp = at
+                    mem = callee.mem
+                }
+            }
+
+            // Slots.
+            .Const { d, v } => put(mut s, fp, d, v),
+            .Copy(x) => put(mut s, fp, x.d, get(s, fp, x.a)),
+            .Select { d, a, b, c } => {
+                let v = if g32(s, fp, c) != 0 { get(s, fp, a) } else { get(s, fp, b) }
+                put(mut s, fp, d, v)
+            }
+            .GlobalGet { d, g } => put(mut s, fp, d, st.globals[g]),
+            .GlobalSet { g, s: src } => st.globals[g] = get(s, fp, src),
+
+            // References.
+            .RefIsNull(x) => put(mut s, fp, x.d, if get(s, fp, x.a) == NULL_REF { 1 } else { 0 }),
+            .RefFunc { d, f: fn_addr } => put(mut s, fp, d, fn_addr.to_u64() + 1),
+
+            // Tables.
+            .TableGet { d, table, idx } => put(mut s, fp, d, st.tables[table].get(g32(s, fp, idx))?),
+            .TableSet { table, idx, v } => st.tables[table].set(g32(s, fp, idx), get(s, fp, v))?,
+            .TableSize { d, table } => put(mut s, fp, d, st.tables[table].len()),
+            .TableGrow { d, table } => {
+                let init = get(s, fp, d)
+                let delta = g32(s, fp, d + 1)
+                let r = st.tables[table].grow(delta, init) ?? I32_ALL_ONES
+                put(mut s, fp, d, r)
+            }
+            .TableFill { table, base } => {
+                let i = g32(s, fp, base)
+                let v = get(s, fp, base + 1)
+                let n = g32(s, fp, base + 2)
+                let len = st.tables[table].len()
+                if i > len || n > len - i {
+                    fail trap(TRAP_TABLE)
+                }
+                for k in 0..n {
+                    st.tables[table].items[i + k] = v
+                }
+            }
+            .TableCopy { dst, src, base } => {
+                let d = g32(s, fp, base)
+                let from = g32(s, fp, base + 1)
+                let n = g32(s, fp, base + 2)
+                table_copy(mut st, dst, src, d, from, n)?
+            }
+            .TableInit { table, elem, base } => {
+                table_init(mut st, table, elem, g32(s, fp, base), g32(s, fp, base + 1), g32(s, fp, base + 2))?
+            }
+            .ElemDrop(e) => st.elems[e] = [],
+
+            // Memory.
+            .MemorySize(d) => put(mut s, fp, d, st.mems[mem].pages()),
+            .MemoryGrow(d) => {
+                let r = st.mems[mem].grow(g32(s, fp, d)) ?? I32_ALL_ONES
+                put(mut s, fp, d, r)
+            }
+            .MemoryInit { data, base } => {
+                memory_init(mut st, mem, data, g32(s, fp, base), g32(s, fp, base + 1), g32(s, fp, base + 2))?
+            }
+            .DataDrop(dd) => st.datas[dd] = [],
+            .MemoryCopy(base) => {
+                let d = g32(s, fp, base)
+                let from = g32(s, fp, base + 1)
+                let n = g32(s, fp, base + 2)
+                memory_copy(mut st, mem, d, from, n)?
+            }
+            .MemoryFill(base) => {
+                let d = g32(s, fp, base)
+                let v = get(s, fp, base + 1).to_u8()
+                let n = g32(s, fp, base + 2)
+                memory_fill(mut st, mem, d, v, n)?
+            }
+
+            .I32Load(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 4)?),
+            .I64Load(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 8)?),
+            .F32Load(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 4)?),
+            .F64Load(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 8)?),
+            .I32Load8S(x) => put(mut s, fp, x.d, i32_extend8_s(mem_load(st, mem, ea(s, fp, x.a, x.off), 1)?)),
+            .I32Load8U(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 1)?),
+            .I32Load16S(x) => put(mut s, fp, x.d, i32_extend16_s(mem_load(st, mem, ea(s, fp, x.a, x.off), 2)?)),
+            .I32Load16U(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 2)?),
+            .I64Load8S(x) => put(mut s, fp, x.d, i64_extend8_s(mem_load(st, mem, ea(s, fp, x.a, x.off), 1)?)),
+            .I64Load8U(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 1)?),
+            .I64Load16S(x) => put(mut s, fp, x.d, i64_extend16_s(mem_load(st, mem, ea(s, fp, x.a, x.off), 2)?)),
+            .I64Load16U(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 2)?),
+            .I64Load32S(x) => put(mut s, fp, x.d, i64_extend32_s(mem_load(st, mem, ea(s, fp, x.a, x.off), 4)?)),
+            .I64Load32U(x) => put(mut s, fp, x.d, mem_load(st, mem, ea(s, fp, x.a, x.off), 4)?),
+            .I32Store(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 4, get(s, fp, x.v))?,
+            .I64Store(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 8, get(s, fp, x.v))?,
+            .F32Store(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 4, get(s, fp, x.v))?,
+            .F64Store(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 8, get(s, fp, x.v))?,
+            .I32Store8(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 1, get(s, fp, x.v))?,
+            .I32Store16(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 2, get(s, fp, x.v))?,
+            .I64Store8(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 1, get(s, fp, x.v))?,
+            .I64Store16(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 2, get(s, fp, x.v))?,
+            .I64Store32(x) => mem_store(mut st, mem, ea(s, fp, x.a, x.off), 4, get(s, fp, x.v))?,
+
+            // i32.
+            .I32Eqz(x) => put(mut s, fp, x.d, i32_eqz(get(s, fp, x.a))),
+            .I32Eq(x) => put(mut s, fp, x.d, i32_eq(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Ne(x) => put(mut s, fp, x.d, i32_ne(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32LtS(x) => put(mut s, fp, x.d, i32_lt_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32LtU(x) => put(mut s, fp, x.d, i32_lt_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32GtS(x) => put(mut s, fp, x.d, i32_gt_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32GtU(x) => put(mut s, fp, x.d, i32_gt_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32LeS(x) => put(mut s, fp, x.d, i32_le_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32LeU(x) => put(mut s, fp, x.d, i32_le_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32GeS(x) => put(mut s, fp, x.d, i32_ge_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32GeU(x) => put(mut s, fp, x.d, i32_ge_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Clz(x) => put(mut s, fp, x.d, i32_clz(get(s, fp, x.a))),
+            .I32Ctz(x) => put(mut s, fp, x.d, i32_ctz(get(s, fp, x.a))),
+            .I32Popcnt(x) => put(mut s, fp, x.d, i32_popcnt(get(s, fp, x.a))),
+            .I32Add(x) => put(mut s, fp, x.d, i32_add(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Sub(x) => put(mut s, fp, x.d, i32_sub(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Mul(x) => put(mut s, fp, x.d, i32_mul(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32DivS(x) => put(mut s, fp, x.d, i32_div_s(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I32DivU(x) => put(mut s, fp, x.d, i32_div_u(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I32RemS(x) => put(mut s, fp, x.d, i32_rem_s(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I32RemU(x) => put(mut s, fp, x.d, i32_rem_u(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I32And(x) => put(mut s, fp, x.d, i32_and(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Or(x) => put(mut s, fp, x.d, i32_or(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Xor(x) => put(mut s, fp, x.d, i32_xor(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Shl(x) => put(mut s, fp, x.d, i32_shl(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32ShrS(x) => put(mut s, fp, x.d, i32_shr_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32ShrU(x) => put(mut s, fp, x.d, i32_shr_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Rotl(x) => put(mut s, fp, x.d, i32_rotl(get(s, fp, x.a), get(s, fp, x.b))),
+            .I32Rotr(x) => put(mut s, fp, x.d, i32_rotr(get(s, fp, x.a), get(s, fp, x.b))),
+
+            // i64.
+            .I64Eqz(x) => put(mut s, fp, x.d, i64_eqz(get(s, fp, x.a))),
+            .I64Eq(x) => put(mut s, fp, x.d, i64_eq(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Ne(x) => put(mut s, fp, x.d, i64_ne(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64LtS(x) => put(mut s, fp, x.d, i64_lt_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64LtU(x) => put(mut s, fp, x.d, i64_lt_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64GtS(x) => put(mut s, fp, x.d, i64_gt_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64GtU(x) => put(mut s, fp, x.d, i64_gt_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64LeS(x) => put(mut s, fp, x.d, i64_le_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64LeU(x) => put(mut s, fp, x.d, i64_le_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64GeS(x) => put(mut s, fp, x.d, i64_ge_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64GeU(x) => put(mut s, fp, x.d, i64_ge_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Clz(x) => put(mut s, fp, x.d, i64_clz(get(s, fp, x.a))),
+            .I64Ctz(x) => put(mut s, fp, x.d, i64_ctz(get(s, fp, x.a))),
+            .I64Popcnt(x) => put(mut s, fp, x.d, i64_popcnt(get(s, fp, x.a))),
+            .I64Add(x) => put(mut s, fp, x.d, i64_add(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Sub(x) => put(mut s, fp, x.d, i64_sub(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Mul(x) => put(mut s, fp, x.d, i64_mul(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64DivS(x) => put(mut s, fp, x.d, i64_div_s(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I64DivU(x) => put(mut s, fp, x.d, i64_div_u(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I64RemS(x) => put(mut s, fp, x.d, i64_rem_s(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I64RemU(x) => put(mut s, fp, x.d, i64_rem_u(get(s, fp, x.a), get(s, fp, x.b))?),
+            .I64And(x) => put(mut s, fp, x.d, i64_and(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Or(x) => put(mut s, fp, x.d, i64_or(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Xor(x) => put(mut s, fp, x.d, i64_xor(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Shl(x) => put(mut s, fp, x.d, i64_shl(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64ShrS(x) => put(mut s, fp, x.d, i64_shr_s(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64ShrU(x) => put(mut s, fp, x.d, i64_shr_u(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Rotl(x) => put(mut s, fp, x.d, i64_rotl(get(s, fp, x.a), get(s, fp, x.b))),
+            .I64Rotr(x) => put(mut s, fp, x.d, i64_rotr(get(s, fp, x.a), get(s, fp, x.b))),
+
+            // f32.
+            .F32Eq(x) => put(mut s, fp, x.d, f32_eq(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Ne(x) => put(mut s, fp, x.d, f32_ne(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Lt(x) => put(mut s, fp, x.d, f32_lt(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Gt(x) => put(mut s, fp, x.d, f32_gt(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Le(x) => put(mut s, fp, x.d, f32_le(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Ge(x) => put(mut s, fp, x.d, f32_ge(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Abs(x) => put(mut s, fp, x.d, f32_abs(get(s, fp, x.a))),
+            .F32Neg(x) => put(mut s, fp, x.d, f32_neg(get(s, fp, x.a))),
+            .F32Ceil(x) => put(mut s, fp, x.d, f32_ceil(get(s, fp, x.a))),
+            .F32Floor(x) => put(mut s, fp, x.d, f32_floor(get(s, fp, x.a))),
+            .F32Trunc(x) => put(mut s, fp, x.d, f32_trunc(get(s, fp, x.a))),
+            .F32Nearest(x) => put(mut s, fp, x.d, f32_nearest(get(s, fp, x.a))),
+            .F32Sqrt(x) => put(mut s, fp, x.d, f32_sqrt(get(s, fp, x.a))),
+            .F32Add(x) => put(mut s, fp, x.d, f32_add(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Sub(x) => put(mut s, fp, x.d, f32_sub(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Mul(x) => put(mut s, fp, x.d, f32_mul(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Div(x) => put(mut s, fp, x.d, f32_div(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Min(x) => put(mut s, fp, x.d, f32_min(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Max(x) => put(mut s, fp, x.d, f32_max(get(s, fp, x.a), get(s, fp, x.b))),
+            .F32Copysign(x) => put(mut s, fp, x.d, f32_copysign(get(s, fp, x.a), get(s, fp, x.b))),
+
+            // f64.
+            .F64Eq(x) => put(mut s, fp, x.d, f64_eq(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Ne(x) => put(mut s, fp, x.d, f64_ne(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Lt(x) => put(mut s, fp, x.d, f64_lt(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Gt(x) => put(mut s, fp, x.d, f64_gt(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Le(x) => put(mut s, fp, x.d, f64_le(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Ge(x) => put(mut s, fp, x.d, f64_ge(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Abs(x) => put(mut s, fp, x.d, f64_abs(get(s, fp, x.a))),
+            .F64Neg(x) => put(mut s, fp, x.d, f64_neg(get(s, fp, x.a))),
+            .F64Ceil(x) => put(mut s, fp, x.d, f64_ceil(get(s, fp, x.a))),
+            .F64Floor(x) => put(mut s, fp, x.d, f64_floor(get(s, fp, x.a))),
+            .F64Trunc(x) => put(mut s, fp, x.d, f64_trunc(get(s, fp, x.a))),
+            .F64Nearest(x) => put(mut s, fp, x.d, f64_nearest(get(s, fp, x.a))),
+            .F64Sqrt(x) => put(mut s, fp, x.d, f64_sqrt(get(s, fp, x.a))),
+            .F64Add(x) => put(mut s, fp, x.d, f64_add(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Sub(x) => put(mut s, fp, x.d, f64_sub(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Mul(x) => put(mut s, fp, x.d, f64_mul(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Div(x) => put(mut s, fp, x.d, f64_div(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Min(x) => put(mut s, fp, x.d, f64_min(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Max(x) => put(mut s, fp, x.d, f64_max(get(s, fp, x.a), get(s, fp, x.b))),
+            .F64Copysign(x) => put(mut s, fp, x.d, f64_copysign(get(s, fp, x.a), get(s, fp, x.b))),
+
+            // Conversions.
+            .I32WrapI64(x) => put(mut s, fp, x.d, i32_wrap_i64(get(s, fp, x.a))),
+            .I32TruncF32S(x) => put(mut s, fp, x.d, i32_trunc_f32_s(get(s, fp, x.a))?),
+            .I32TruncF32U(x) => put(mut s, fp, x.d, i32_trunc_f32_u(get(s, fp, x.a))?),
+            .I32TruncF64S(x) => put(mut s, fp, x.d, i32_trunc_f64_s(get(s, fp, x.a))?),
+            .I32TruncF64U(x) => put(mut s, fp, x.d, i32_trunc_f64_u(get(s, fp, x.a))?),
+            .I64ExtendI32S(x) => put(mut s, fp, x.d, i64_extend_i32_s(get(s, fp, x.a))),
+            .I64ExtendI32U(x) => put(mut s, fp, x.d, i64_extend_i32_u(get(s, fp, x.a))),
+            .I64TruncF32S(x) => put(mut s, fp, x.d, i64_trunc_f32_s(get(s, fp, x.a))?),
+            .I64TruncF32U(x) => put(mut s, fp, x.d, i64_trunc_f32_u(get(s, fp, x.a))?),
+            .I64TruncF64S(x) => put(mut s, fp, x.d, i64_trunc_f64_s(get(s, fp, x.a))?),
+            .I64TruncF64U(x) => put(mut s, fp, x.d, i64_trunc_f64_u(get(s, fp, x.a))?),
+            .F32ConvertI32S(x) => put(mut s, fp, x.d, f32_convert_i32_s(get(s, fp, x.a))),
+            .F32ConvertI32U(x) => put(mut s, fp, x.d, f32_convert_i32_u(get(s, fp, x.a))),
+            .F32ConvertI64S(x) => put(mut s, fp, x.d, f32_convert_i64_s(get(s, fp, x.a))),
+            .F32ConvertI64U(x) => put(mut s, fp, x.d, f32_convert_i64_u(get(s, fp, x.a))),
+            .F32DemoteF64(x) => put(mut s, fp, x.d, f32_demote_f64(get(s, fp, x.a))),
+            .F64ConvertI32S(x) => put(mut s, fp, x.d, f64_convert_i32_s(get(s, fp, x.a))),
+            .F64ConvertI32U(x) => put(mut s, fp, x.d, f64_convert_i32_u(get(s, fp, x.a))),
+            .F64ConvertI64S(x) => put(mut s, fp, x.d, f64_convert_i64_s(get(s, fp, x.a))),
+            .F64ConvertI64U(x) => put(mut s, fp, x.d, f64_convert_i64_u(get(s, fp, x.a))),
+            .F64PromoteF32(x) => put(mut s, fp, x.d, f64_promote_f32(get(s, fp, x.a))),
+            .I32Extend8S(x) => put(mut s, fp, x.d, i32_extend8_s(get(s, fp, x.a))),
+            .I32Extend16S(x) => put(mut s, fp, x.d, i32_extend16_s(get(s, fp, x.a))),
+            .I64Extend8S(x) => put(mut s, fp, x.d, i64_extend8_s(get(s, fp, x.a))),
+            .I64Extend16S(x) => put(mut s, fp, x.d, i64_extend16_s(get(s, fp, x.a))),
+            .I64Extend32S(x) => put(mut s, fp, x.d, i64_extend32_s(get(s, fp, x.a))),
+            .I32TruncSatF32S(x) => put(mut s, fp, x.d, i32_trunc_sat_f32_s(get(s, fp, x.a))),
+            .I32TruncSatF32U(x) => put(mut s, fp, x.d, i32_trunc_sat_f32_u(get(s, fp, x.a))),
+            .I32TruncSatF64S(x) => put(mut s, fp, x.d, i32_trunc_sat_f64_s(get(s, fp, x.a))),
+            .I32TruncSatF64U(x) => put(mut s, fp, x.d, i32_trunc_sat_f64_u(get(s, fp, x.a))),
+            .I64TruncSatF32S(x) => put(mut s, fp, x.d, i64_trunc_sat_f32_s(get(s, fp, x.a))),
+            .I64TruncSatF32U(x) => put(mut s, fp, x.d, i64_trunc_sat_f32_u(get(s, fp, x.a))),
+            .I64TruncSatF64S(x) => put(mut s, fp, x.d, i64_trunc_sat_f64_s(get(s, fp, x.a))),
+            .I64TruncSatF64U(x) => put(mut s, fp, x.d, i64_trunc_sat_f64_u(get(s, fp, x.a))),
+        }
+    }
+}
+
+// Copies between (possibly the same) tables, in the direction that keeps overlaps intact.
+priv fn table_copy(mut st: State, dst: u32, src: u32, d: u64, from: u64, n: u64) fails { Trap } {
+    let dl = st.tables[dst].len()
+    let sl = st.tables[src].len()
+    if d > dl || n > dl - d || from > sl || n > sl - from {
+        fail trap(TRAP_TABLE)
+    }
+    if d <= from {
+        for k in 0..n {
+            st.tables[dst].items[d + k] = st.tables[src].items[from + k]
+        }
+        return
+    }
+    for j in 0..n {
+        let k = n - 1 - j
+        st.tables[dst].items[d + k] = st.tables[src].items[from + k]
+    }
+}

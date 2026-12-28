@@ -8,7 +8,6 @@ namespace spectest
 
 const DEFAULT_DIR: str = "testdata/spectest/v2"
 const JSON_EXT: str = ".json"
-const WASM_EXT: str = ".wasm"
 
 @derive(Copy)
 priv struct Tally {
@@ -27,14 +26,7 @@ priv fn Tally.add(mut t: Tally, o: Tally) {
     t.skip += o.skip
 }
 
-/// What a command expects of loading its module.
-@derive(Copy, Eq)
-priv enum Expect {
-    Loads
-    Rejected
-}
-
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } {
     let args = std.os.args()
     if args.is_empty() {
         args.push(DEFAULT_DIR.clone())
@@ -64,7 +56,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 }
 
 // A script, or every script in a directory, sorted by name.
-priv fn run_path(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_path(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.Host } fails { std.sys.IoError, std.json.Bad } {
     if path.ends_with(JSON_EXT) {
         return run_script(path)?
     }
@@ -84,58 +76,44 @@ priv fn run_path(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails {
     total
 }
 
-priv fn run_script(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_script(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.Host } fails { std.sys.IoError, std.json.Bad } {
     let dir = std.path.parent(path) ?? "."
     let src = std.sys.Fs.read(path)?
     let cmds = std.json.Cursor.new(src).field("commands")?
-
     let t = Tally.zero()
-    while cmds.next_elem()? is .Some(c) {
-        let kind = c.str_or("type", "")?
-        let line = c.u64_or("line", 0)?
-        let expect = expectation(kind, c.str_or("module_type", "binary")?)
-        let file = c.str_or("filename", "")?
-        let .Some(e) = expect else {
-            t.skip += 1
-            continue
-        }
-        if !file.ends_with(WASM_EXT) {
-            t.skip += 1
-            continue
-        }
 
-        let got = load(std.path.join(dir, file))?
-        if got == e {
-            t.pass += 1
-            continue
+    let script = try { open_script(dir)? } catch {
+        Mismatch { why } => {
+            say("FAIL $path: $why")
+            t.fail += 1
+            return t
         }
-        t.fail += 1
-        let want = c.str_or("text", "")?
-        say("FAIL $path:$line $kind $file $want")
+        e => fail e,
+    }
+
+    while cmds.next_elem()? is .Some(c) {
+        let line = c.u64_or("line", 0)?
+        let kind = c.str_or("type", "")?
+        try { run_command(mut script, c)? } catch {
+            Unsupported { .. } => {
+                t.skip += 1
+                continue
+            }
+            Mismatch { why } => {
+                t.fail += 1
+                say("FAIL $path:$line $kind: $why")
+                continue
+            }
+            std.json.Bad { .. } => {
+                t.fail += 1
+                say("FAIL $path:$line $kind: bad json")
+                continue
+            }
+            e => fail e,
+        }
+        t.pass += 1
     }
 
     say("$path: pass ${t.pass} fail ${t.fail} skip ${t.skip}")
     t
-}
-
-// Which commands this milestone checks: loading only.
-priv fn expectation(kind: str, module_type: str) -> Option<Expect> {
-    if kind == "module" {
-        return .Some(.Loads)
-    }
-    if module_type != "binary" {
-        return .None
-    }
-    if kind == "assert_malformed" || kind == "assert_invalid" {
-        return .Some(.Rejected)
-    }
-    .None
-}
-
-priv fn load(path: str) -> Expect needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    try { let _ = wasm.load(bytes)?; Expect.Loads } catch {
-        wasm.DecodeError { .. } => .Rejected,
-        wasm.ValidateError { .. } => .Rejected,
-    }
 }

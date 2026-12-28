@@ -1,0 +1,111 @@
+namespace spectest
+
+// wast2json values: `{"type": "i32", "value": "4294967295"}`. Numbers are the
+// unsigned decimal of the bits; refs are "null" or a host value; expected
+// floats may be "nan:canonical" or "nan:arithmetic".
+
+const NULL: str = "null"
+const NAN_CANONICAL: str = "nan:canonical"
+const NAN_ARITHMETIC: str = "nan:arithmetic"
+
+const F32_MAG: u64 = 0x7fff_ffff
+const F32_CANONICAL: u64 = 0x7fc0_0000
+const F32_EXP: u64 = 0x7f80_0000
+const F32_QUIET: u64 = 0x0040_0000
+const F64_MAG: u64 = 0x7fff_ffff_ffff_ffff
+const F64_CANONICAL: u64 = 0x7ff8_0000_0000_0000
+const F64_EXP: u64 = 0x7ff0_0000_0000_0000
+const F64_QUIET: u64 = 0x0008_0000_0000_0000
+const LOW32: u64 = 0xffff_ffff
+
+priv fn parse_bits(text: str) -> u64 fails { Mismatch } {
+    std.num.parse_u64(text) catch {
+        _ => fail mismatch("bad number $text"),
+    }
+}
+
+// A reference: null is 0, host value n is n + 1.
+priv fn ref_bits(text: str) -> u64 fails { Mismatch } {
+    if text == NULL {
+        return 0
+    }
+    parse_bits(text)? + 1
+}
+
+priv fn arg_value(v: std.json.Cursor) -> u64 fails { std.json.Bad, Mismatch, Unsupported } {
+    let ty = v.str_or("type", "")?
+    if ty == "v128" {
+        fail Unsupported { what: SKIP_V128 }
+    }
+    let text = v.str_or("value", "")?
+    if ty == "externref" || ty == "funcref" {
+        return ref_bits(text)?
+    }
+    parse_bits(text)?
+}
+
+priv fn check_results(expected: std.json.Cursor, got: Vec<u64>) fails { std.json.Bad, Mismatch, Unsupported } {
+    let it = expected
+    let i: u64 = 0
+    while it.next_elem()? is .Some(e) {
+        if i >= got.len() {
+            fail mismatch("got ${got.len()} results")
+        }
+        check_value(e, got[i])?
+        i += 1
+    }
+    if i != got.len() {
+        fail mismatch("got ${got.len()} results, want $i")
+    }
+}
+
+priv fn check_value(e: std.json.Cursor, got: u64) fails { std.json.Bad, Mismatch, Unsupported } {
+    let ty = e.str_or("type", "")?
+    if ty == "v128" {
+        fail Unsupported { what: SKIP_V128 }
+    }
+    let text = e.opt_str("value")?
+    if ty == "funcref" && text.is_none() {
+        if got == 0 {
+            fail mismatch("got null, want a function")
+        }
+        return
+    }
+
+    let want = text ?? ""
+    let ok = if ty == "f32" {
+        f32_matches(want, got)?
+    } else if ty == "f64" {
+        f64_matches(want, got)?
+    } else if ty == "i32" {
+        got & LOW32 == parse_bits(want)?
+    } else if ty == "externref" || ty == "funcref" {
+        got == ref_bits(want)?
+    } else {
+        got == parse_bits(want)?
+    }
+    if !ok {
+        fail mismatch("got $got, want $ty $want")
+    }
+}
+
+priv fn f32_matches(want: str, got: u64) -> bool fails { Mismatch } {
+    let bits = got & LOW32
+    if want == NAN_CANONICAL {
+        return bits & F32_MAG == F32_CANONICAL
+    }
+    if want == NAN_ARITHMETIC {
+        return bits & F32_EXP == F32_EXP && bits & F32_QUIET != 0
+    }
+    bits == parse_bits(want)?
+}
+
+priv fn f64_matches(want: str, got: u64) -> bool fails { Mismatch } {
+    if want == NAN_CANONICAL {
+        return got & F64_MAG == F64_CANONICAL
+    }
+    if want == NAN_ARITHMETIC {
+        return got & F64_EXP == F64_EXP && got & F64_QUIET != 0
+    }
+    got == parse_bits(want)?
+}

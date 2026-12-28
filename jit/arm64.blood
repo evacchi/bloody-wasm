@@ -931,6 +931,8 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         // Slots.
         .Const { d, v } => a.set_const(d, v),
         .Copy(x) => a.copy_op(x.a, x.d),
+        .MemoryCopy(base) => a.mem_copy(base),
+        .MemoryFill(base) => a.mem_fill(base),
         .Select { d, a: x, b, c } => {
             // A v128 select is two Selects sharing `c`: read it, don't pop it.
             a.read(.W, T2, c)
@@ -2430,4 +2432,214 @@ priv fn Asm.store_slot(mut a: Asm, from: u32, to: u32) {
     }
     a.mem_load(.X, LINK, from)
     a.mem_store(LINK, to)
+}
+
+// ── Bulk memory ─────────────────────────────────────────────────────────
+//
+// memory.copy and memory.fill inline: both ranges checked first, so a
+// trap writes nothing; then 16 bytes a step, then single bytes.
+//
+//   x9 dst ─▶   ldp q0, q1, [x10], #32 ; stp q0, q1, [x9], #32
+//   x10 src ─▶  (backward, from the end, when dst is above src)
+//   x11 n
+
+/// Bytes per ldp/stp of two q registers. Unrolled, reusing v0/v1 costs
+/// nothing: the core renames them.
+const PAIR_BYTES: u32 = 32
+
+// Load/store pair and single, post- (#imm after) or pre-indexed (#imm, !).
+const LDP_OFF: u32 = 0xad40_0000
+const STP_OFF: u32 = 0xad00_0000
+const LDRB_POST: u32 = 0x3840_0400
+const STRB_POST: u32 = 0x3800_0400
+const LDRB_PRE: u32 = 0x3840_0c00
+const STRB_PRE: u32 = 0x3800_0c00
+
+/// ldp/stp q`t`, q`t2`, [x`n`], #off (pre or post), off a multiple of 16.
+priv fn Asm.pair(mut a: Asm, op: u32, t: u32, t2: u32, n: u32, off: i64) {
+    let imm7 = ((off / 16).to_u64() & 0x7f).to_u32()
+    a.put(op | (imm7 << 15) | (t2 << 10) | (n << 5) | t)
+}
+
+/// ldr/str or ldrb/strb, [x`n`], #off (pre or post).
+priv fn Asm.byte_at(mut a: Asm, op: u32, t: u32, n: u32, off: i64) {
+    let imm9 = (off.to_u64() & 0x1ff).to_u32()
+    a.put(op | (imm9 << 12) | (n << 5) | t)
+}
+
+// A b.cond placeholder patched by `here_to`.
+priv fn Asm.bcond_ahead(mut a: Asm, cond: u32) -> u64 {
+    a.put(0x5400_0000 | cond)
+    a.here() - 1
+}
+
+// Points the conditional branch at `at` to here.
+priv fn Asm.here_to(mut a: Asm, at: u64) { let _ = a.patch(at, .Imm19, a.here()) }
+
+priv fn Asm.branch_to(mut a: Asm, to: u64) {
+    a.put(0x1400_0000)
+    let _ = a.patch(a.here() - 1, .Imm26, to)
+}
+
+// x`p` = memory base + slot's address; traps unless n bytes from it fit.
+priv fn Asm.bulk_range(mut a: Asm, p: u32, ra: u32) {
+    a.add_uxtw(p, MEM, ra, 0)
+    a.add(.X, ADDR, p, T2)
+    a.cmp(.X, ADDR, MEM_END)
+    a.b_cond(HI, .Trap(wasm.JIT_MEMORY))
+}
+
+priv fn Asm.mem_copy(mut a: Asm, base: u32) {
+    a.free_vregs()
+    let rd = a.src(base, T0)
+    let rs = a.src(base + 1, T1)
+    let rn = a.src(base + 2, T2)
+    a.mov(.W, T2, rn)
+    a.bulk_range(T0, rd)
+    a.bulk_range(T1, rs)
+
+    // Overlapping with dst above src: copy from the end down.
+    a.cmp(.X, T0, T1)
+    let backward = a.bcond_ahead(HI)
+    a.copy_loop(.Forward)
+    let done = a.here()
+    a.put(0x1400_0000)
+    a.here_to(backward)
+    a.add(.X, T0, T0, T2)
+    a.add(.X, T1, T1, T2)
+    a.copy_loop(.Backward)
+    let _ = a.patch(done, .Imm26, a.here())
+}
+
+@derive(Copy, Eq)
+priv enum Direction {
+    Forward
+    Backward
+}
+
+// Stages of 128, 32, 8 and 1 bytes, each while that many remain:
+//   top: cmp x11, #size; b.lo next; <move size bytes>; sub x11, x11, #size; b top
+priv fn Asm.copy_loop(mut a: Asm, dir: Direction) {
+    for size in BULK_SIZES {
+        let top = a.here()
+        a.cmp_imm(.X, T2, size)
+        let next = a.bcond_ahead(LO)
+        a.move_chunk(size, dir)
+        a.sub_imm(.X, T2, T2, size)
+        a.branch_to(top)
+        a.here_to(next)
+    }
+}
+
+/// q registers a 128-byte chunk uses: v0..v7. v2..v7 are the bottom of
+/// the float cache, never homes.
+const CHUNK_VREGS: u64 = 8
+
+// Writes back and drops what the float cache holds in v2..v7.
+priv fn Asm.free_vregs(mut a: Asm) {
+    for i in GP_N..GP_N + CHUNK_VREGS - 2 {
+        if a.home[i] || a.held[i] == NO_SLOT {
+            continue
+        }
+        if a.dirty[i] {
+            a.write_back(i)
+        }
+        a.held[i] = NO_SLOT
+        a.dirty[i] = false
+    }
+}
+
+/// Chunk sizes, largest first; 128 is 4 q pairs.
+const BULK_SIZES: [u32; 4] = [128, 32, 8, 1]
+const WORD_BYTES: u32 = 8
+
+// Loads and stores single x registers, and bytes.
+const LDR_POST: u32 = 0xf840_0400
+const STR_POST: u32 = 0xf800_0400
+const LDR_PRE: u32 = 0xf840_0c00
+const STR_PRE: u32 = 0xf800_0c00
+
+// Moves `size` bytes from x10 to x9, advancing both, or before both
+// moving them back.
+priv fn Asm.move_chunk(mut a: Asm, size: u32, dir: Direction) {
+    let fwd = dir == .Forward
+
+    // All loads, then all stores, at fixed offsets; then one move of each
+    // pointer. Loading the whole chunk first keeps an overlapping copy
+    // from loading bytes it has just stored, which stalls.
+    if size >= PAIR_BYTES {
+        let step = PAIR_BYTES.to_i64()
+        let pairs = (size / PAIR_BYTES).to_i64()
+        for k in 0..pairs {
+            let off = if fwd { k * step } else { 0 - (k + 1) * step }
+            let q = (k * 2).to_u32()
+            a.pair(LDP_OFF, q, q + 1, T1, off)
+        }
+        for k in 0..pairs {
+            let off = if fwd { k * step } else { 0 - (k + 1) * step }
+            let q = (k * 2).to_u32()
+            a.pair(STP_OFF, q, q + 1, T0, off)
+        }
+        if fwd {
+            a.add_imm(.X, T0, T0, size)
+            a.add_imm(.X, T1, T1, size)
+        } else {
+            a.sub_imm(.X, T0, T0, size)
+            a.sub_imm(.X, T1, T1, size)
+        }
+        return
+    }
+    let w = size.to_i64()
+    let (ld, st) = match (size == WORD_BYTES, fwd) {
+        (true, true) => (LDR_POST, STR_POST),
+        (true, false) => (LDR_PRE, STR_PRE),
+        (false, true) => (LDRB_POST, STRB_POST),
+        (false, false) => (LDRB_PRE, STRB_PRE),
+    }
+    let off = if fwd { w } else { 0 - w }
+    a.byte_at(ld, ADDR, T1, off)
+    a.byte_at(st, ADDR, T0, off)
+}
+
+/// dup v`d`.16b, w`n`
+priv fn Asm.dup_byte(mut a: Asm, d: u32, n: u32) { a.put(0x4e01_0c00 | (n << 5) | d) }
+
+priv fn Asm.mem_fill(mut a: Asm, base: u32) {
+    let rd = a.src(base, T0)
+    let rv = a.src(base + 1, T1)
+    let rn = a.src(base + 2, T2)
+    a.mov(.W, T2, rn)
+    a.and_byte(LINK, rv)
+    a.bulk_range(T0, rd)
+
+    // v0 = v1 = the byte, in all 16 lanes; x17 = the byte.
+    a.dup_byte(V0, LINK)
+    a.dup_byte(V1, LINK)
+
+    a.fmov_from(.X, ADDR, V0)
+
+    // As copy_loop, stores only: v0/v1 by pairs, x16 by words, w17 by bytes.
+    for size in BULK_SIZES {
+        let top = a.here()
+        a.cmp_imm(.X, T2, size)
+        let next = a.bcond_ahead(LO)
+        if size >= PAIR_BYTES {
+            for k in 0..(size / PAIR_BYTES).to_i64() {
+                a.pair(STP_OFF, V0, V1, T0, k * PAIR_BYTES.to_i64())
+            }
+            a.add_imm(.X, T0, T0, size)
+        } else if size == WORD_BYTES {
+            a.byte_at(STR_POST, ADDR, T0, size.to_i64())
+        } else {
+            a.byte_at(STRB_POST, LINK, T0, 1)
+        }
+        a.sub_imm(.X, T2, T2, size)
+        a.branch_to(top)
+        a.here_to(next)
+    }
+}
+
+// rd = rn & 0xff
+priv fn Asm.and_byte(mut a: Asm, rd: u32, rn: u32) {
+    a.logic_imm(AND_IMM, .X, rd, rn, logical_imm(.X, 0xff) ?? 0)
 }

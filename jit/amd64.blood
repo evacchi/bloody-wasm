@@ -625,6 +625,8 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         // Slots.
         .Const { d, v } => a.set_const(d, v),
         .Copy(x) => a.copy_op(x.a, x.d),
+        .MemoryCopy(base) => a.mem_copy(base),
+        .MemoryFill(base) => a.mem_fill(base),
         .Select { d, a: x, b, c } => {
             // A v128 select is two Selects sharing `c`: read it, don't pop it.
             a.read(.W, XT2, c)
@@ -2122,4 +2124,120 @@ priv fn X64.store_slot(mut a: X64, from: u32, to: u32) {
     }
     a.load(.X, XLINK, XFRAME, slot_at(from))
     a.store(.X, XFRAME, slot_at(to), XLINK)
+}
+
+// ── Bulk memory ─────────────────────────────────────────────────────────
+//
+// Both ranges are checked first, so a trap writes nothing. Then 16 bytes
+// a step through xmm0, then single bytes; overlapping with the
+// destination above the source, from the end down. rep movsb would need
+// rsi and rdi, cache registers, and runs slowly backward and under
+// Rosetta.
+
+/// movdqu xmm, m / m, xmm (after F3).
+const MOVDQU_LOAD: u32 = 0x0f6f
+const MOVDQU_STORE: u32 = 0x0f7f
+const XMM_BYTES: u32 = 16
+/// punpcklqdq xmm, xmm (after 66): the low quadword into both halves.
+const PUNPCKLQDQ: u32 = 0x0f6c
+/// The fill byte in every byte of a quadword.
+const BYTE_SPREAD: u64 = 0x0101_0101_0101_0101
+
+// r = memory offset; traps unless rcx bytes from it fit.
+priv fn X64.bulk_range(mut a: X64, r: u32, ra: u32) {
+    a.mov(.W, r, ra)
+    a.lea_sum(XTMP, r, RCX)
+    a.cmp_mem(XTMP, XCTX, ctx_at(CTX_MEM_LEN))
+    a.jcc(CC_A, .Trap(wasm.JIT_MEMORY))
+}
+
+/// lea dst, [base + index]
+priv fn X64.lea_sum(mut a: X64, dst: u32, base: u32, index: u32) {
+    a.rx(NO_PRE, .X, 0x8d, dst, base, index, 0, .IfNeeded)
+}
+
+// rax: destination, rdx: source, rcx: length, r11: byte scratch.
+priv fn X64.mem_copy(mut a: X64, base: u32) {
+    let rd = a.src(base, XT0)
+    let rs = a.src(base + 1, XT2)
+    let rn = a.src(base + 2, XT1)
+    a.mov(.W, RCX, rn)
+    a.bulk_range(RAX, rd)
+    a.bulk_range(RDX, rs)
+    a.lea_sum(RAX, XMEM, RAX)
+    a.lea_sum(RDX, XMEM, RDX)
+
+    a.alu(ALU_CMP, .X, RAX, RDX)
+    let backward = a.jcc_ahead(CC_A)
+    a.copy_loop(XMM_BYTES, .Forward)
+    a.copy_loop(1, .Forward)
+    let done = a.jmp_ahead()
+
+    // From the end down: rax, rdx one past the last byte.
+    a.bind(backward)
+    a.lea_sum(RAX, RAX, RCX)
+    a.lea_sum(RDX, RDX, RCX)
+    a.copy_loop(XMM_BYTES, .Backward)
+    a.copy_loop(1, .Backward)
+    a.bind(done)
+}
+
+//   top: cmp rcx, size; jb end; [backward: sub rdx, rax by size]
+//        <move size bytes>; [forward: add]; sub rcx, size; jmp top
+priv fn X64.copy_loop(mut a: X64, size: u32, dir: Direction) {
+    let top = a.here()
+    a.alu_imm(EXT_CMP, .X, RCX, size)
+    let end = a.jcc_ahead(CC_B)
+    let ext = if dir == .Forward { EXT_ADD } else { EXT_SUB }
+    if dir == .Backward {
+        a.alu_imm(EXT_SUB, .X, RDX, size)
+        a.alu_imm(EXT_SUB, .X, RAX, size)
+    }
+    if size == XMM_BYTES {
+        a.rm(PF3, .W, MOVDQU_LOAD, XV0, RDX, 0, .IfNeeded)
+        a.rm(PF3, .W, MOVDQU_STORE, XV0, RAX, 0, .IfNeeded)
+    } else {
+        a.rm(NO_PRE, .W, 0x0fb6, XTMP, RDX, 0, .IfNeeded)
+        a.rm(NO_PRE, .W, 0x88, XTMP, RAX, 0, .IfNeeded)
+    }
+    if dir == .Forward {
+        a.alu_imm(ext, .X, RDX, size)
+        a.alu_imm(ext, .X, RAX, size)
+    }
+    a.alu_imm(EXT_SUB, .X, RCX, size)
+    let back = a.jmp_ahead()
+    a.patch(back, top)
+    a.bind(end)
+}
+
+// rax: destination, rcx: length, rdx: the byte, spread; xmm0: 16 of it.
+priv fn X64.mem_fill(mut a: X64, base: u32) {
+    let rd = a.src(base, XT0)
+    let rv = a.src(base + 1, XT2)
+    let rn = a.src(base + 2, XT1)
+    a.mov(.W, RCX, rn)
+    a.rr(NO_PRE, .W, 0x0fb6, RDX, rv, .Always)
+    a.bulk_range(RAX, rd)
+    a.lea_sum(RAX, XMEM, RAX)
+
+    a.mov_imm(XTMP, BYTE_SPREAD)
+    a.imul(.X, RDX, XTMP)
+    a.to_xmm(.X, XV0, RDX)
+    a.sse(P66, PUNPCKLQDQ, XV0, XV0)
+
+    for size in [XMM_BYTES, 1] {
+        let top = a.here()
+        a.alu_imm(EXT_CMP, .X, RCX, size)
+        let end = a.jcc_ahead(CC_B)
+        if size == XMM_BYTES {
+            a.rm(PF3, .W, MOVDQU_STORE, XV0, RAX, 0, .IfNeeded)
+        } else {
+            a.rm(NO_PRE, .W, 0x88, RDX, RAX, 0, .Always)
+        }
+        a.alu_imm(EXT_ADD, .X, RAX, size)
+        a.alu_imm(EXT_SUB, .X, RCX, size)
+        let back = a.jmp_ahead()
+        a.patch(back, top)
+        a.bind(end)
+    }
 }

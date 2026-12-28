@@ -27,6 +27,7 @@ const EQ: u32 = 0
 const NE: u32 = 1
 const HS: u32 = 2
 const LO: u32 = 3
+const MI: u32 = 4
 const VS: u32 = 6
 const HI: u32 = 8
 const LS: u32 = 9
@@ -254,6 +255,88 @@ priv fn Asm.popcnt(mut a: Asm, rd: u32, rn: u32) {
     a.put(0x0e20_5800)
     a.put(0x0e31_b800)
     a.put(0x1e26_0000 | rd)
+}
+
+// ── Floating point ──────────────────────────────────────────────────────
+//
+// Float ops reuse `Sf` for precision: `.W` is f32, `.X` is f64. v0 and v1
+// are scratch.
+
+priv fn ftype(sf: Sf) -> u32 {
+    match sf {
+        .W => 0,
+        .X => 1 << 22,
+    }
+}
+
+// Two-operand: fadd, fsub, fmul, fdiv, fmax, fmin.
+const FADD: u32 = 0x1e20_2800
+const FSUB: u32 = 0x1e20_3800
+const FMUL: u32 = 0x1e20_0800
+const FDIV: u32 = 0x1e20_1800
+const FMAX: u32 = 0x1e20_4800
+const FMIN: u32 = 0x1e20_5800
+
+// One-operand: fabs, fneg, fsqrt, frintn, frintp, frintm, frintz.
+const FABS: u32 = 0x1e20_c000
+const FNEG: u32 = 0x1e21_4000
+const FSQRT: u32 = 0x1e21_c000
+const FRINTN: u32 = 0x1e24_4000
+const FRINTP: u32 = 0x1e24_c000
+const FRINTM: u32 = 0x1e25_4000
+const FRINTZ: u32 = 0x1e25_c000
+
+// Integer to float, float to integer (rounding toward zero, saturating).
+const SCVTF: u32 = 0x1e22_0000
+const UCVTF: u32 = 0x1e23_0000
+const FCVTZS: u32 = 0x1e38_0000
+const FCVTZU: u32 = 0x1e39_0000
+
+/// fop vd, vn, vm
+priv fn Asm.f3(mut a: Asm, base: u32, sf: Sf, rd: u32, rn: u32, rm: u32) {
+    a.put(base | ftype(sf) | (rm << 16) | (rn << 5) | rd)
+}
+
+/// fop vd, vn
+priv fn Asm.f2(mut a: Asm, base: u32, sf: Sf, rd: u32, rn: u32) {
+    a.put(base | ftype(sf) | (rn << 5) | rd)
+}
+
+/// fcmp vn, vm
+priv fn Asm.fcmp(mut a: Asm, sf: Sf, rn: u32, rm: u32) {
+    a.put(0x1e20_2000 | ftype(sf) | (rm << 16) | (rn << 5))
+}
+
+/// fmov from a general register: vd = rn
+priv fn Asm.fmov_to(mut a: Asm, sf: Sf, rd: u32, rn: u32) {
+    let base: u32 = match sf {
+        .W => 0x1e27_0000,
+        .X => 0x9e67_0000,
+    }
+    a.put(base | (rn << 5) | rd)
+}
+
+/// fmov to a general register: rd = vn
+priv fn Asm.fmov_from(mut a: Asm, sf: Sf, rd: u32, rn: u32) {
+    let base: u32 = match sf {
+        .W => 0x1e26_0000,
+        .X => 0x9e66_0000,
+    }
+    a.put(base | (rn << 5) | rd)
+}
+
+/// Between integer width `isf` and float precision `fsf`: scvtf, ucvtf, fcvtzs, fcvtzu.
+priv fn Asm.fcvt_int(mut a: Asm, base: u32, isf: Sf, fsf: Sf, rd: u32, rn: u32) {
+    a.put(base | sf_bit(isf) | ftype(fsf) | (rn << 5) | rd)
+}
+
+/// fcvt: f32 to f64 (`to` = .X) or f64 to f32 (`to` = .W).
+priv fn Asm.fcvt(mut a: Asm, to: Sf, rd: u32, rn: u32) {
+    let base: u32 = match to {
+        .X => 0x1e22_c000,
+        .W => 0x1e62_4000,
+    }
+    a.put(base | (rn << 5) | rd)
 }
 
 // ── Loads and stores ────────────────────────────────────────────────────
@@ -657,6 +740,86 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .I64Extend16S(x) => a.extend(x, .X, 16),
         .I64Extend32S(x) => a.extend(x, .X, 32),
 
+        // f32.
+        .F32Eq(x) => a.fcmp_op(.W, x, EQ),
+        .F32Ne(x) => a.fcmp_op(.W, x, NE),
+        .F32Lt(x) => a.fcmp_op(.W, x, MI),
+        .F32Gt(x) => a.fcmp_op(.W, x, GT),
+        .F32Le(x) => a.fcmp_op(.W, x, LS),
+        .F32Ge(x) => a.fcmp_op(.W, x, GE),
+        .F32Abs(x) => a.fun(FABS, .W, x),
+        .F32Neg(x) => a.fun(FNEG, .W, x),
+        .F32Ceil(x) => a.fun(FRINTP, .W, x),
+        .F32Floor(x) => a.fun(FRINTM, .W, x),
+        .F32Trunc(x) => a.fun(FRINTZ, .W, x),
+        .F32Nearest(x) => a.fun(FRINTN, .W, x),
+        .F32Sqrt(x) => a.fun(FSQRT, .W, x),
+        .F32Add(x) => a.fbin(FADD, .W, x),
+        .F32Sub(x) => a.fbin(FSUB, .W, x),
+        .F32Mul(x) => a.fbin(FMUL, .W, x),
+        .F32Div(x) => a.fbin(FDIV, .W, x),
+        .F32Min(x) => a.fbin(FMIN, .W, x),
+        .F32Max(x) => a.fbin(FMAX, .W, x),
+        .F32Copysign(x) => a.copysign(.W, x),
+
+        // f64.
+        .F64Eq(x) => a.fcmp_op(.X, x, EQ),
+        .F64Ne(x) => a.fcmp_op(.X, x, NE),
+        .F64Lt(x) => a.fcmp_op(.X, x, MI),
+        .F64Gt(x) => a.fcmp_op(.X, x, GT),
+        .F64Le(x) => a.fcmp_op(.X, x, LS),
+        .F64Ge(x) => a.fcmp_op(.X, x, GE),
+        .F64Abs(x) => a.fun(FABS, .X, x),
+        .F64Neg(x) => a.fun(FNEG, .X, x),
+        .F64Ceil(x) => a.fun(FRINTP, .X, x),
+        .F64Floor(x) => a.fun(FRINTM, .X, x),
+        .F64Trunc(x) => a.fun(FRINTZ, .X, x),
+        .F64Nearest(x) => a.fun(FRINTN, .X, x),
+        .F64Sqrt(x) => a.fun(FSQRT, .X, x),
+        .F64Add(x) => a.fbin(FADD, .X, x),
+        .F64Sub(x) => a.fbin(FSUB, .X, x),
+        .F64Mul(x) => a.fbin(FMUL, .X, x),
+        .F64Div(x) => a.fbin(FDIV, .X, x),
+        .F64Min(x) => a.fbin(FMIN, .X, x),
+        .F64Max(x) => a.fbin(FMAX, .X, x),
+        .F64Copysign(x) => a.copysign(.X, x),
+
+        // Float conversions.
+        .F32DemoteF64(x) => {
+            a.fload(.X, 0, x.a)
+            a.fcvt(.W, 0, 0)
+            a.fstore(.W, 0, x.d)
+        }
+        .F64PromoteF32(x) => {
+            a.fload(.W, 0, x.a)
+            a.fcvt(.X, 0, 0)
+            a.fstore(.X, 0, x.d)
+        }
+        .F32ConvertI32S(x) => a.from_int(SCVTF, .W, .W, x),
+        .F32ConvertI32U(x) => a.from_int(UCVTF, .W, .W, x),
+        .F32ConvertI64S(x) => a.from_int(SCVTF, .X, .W, x),
+        .F32ConvertI64U(x) => a.from_int(UCVTF, .X, .W, x),
+        .F64ConvertI32S(x) => a.from_int(SCVTF, .W, .X, x),
+        .F64ConvertI32U(x) => a.from_int(UCVTF, .W, .X, x),
+        .F64ConvertI64S(x) => a.from_int(SCVTF, .X, .X, x),
+        .F64ConvertI64U(x) => a.from_int(UCVTF, .X, .X, x),
+        .I32TruncSatF32S(x) => a.to_int(FCVTZS, .W, .W, x),
+        .I32TruncSatF32U(x) => a.to_int(FCVTZU, .W, .W, x),
+        .I32TruncSatF64S(x) => a.to_int(FCVTZS, .W, .X, x),
+        .I32TruncSatF64U(x) => a.to_int(FCVTZU, .W, .X, x),
+        .I64TruncSatF32S(x) => a.to_int(FCVTZS, .X, .W, x),
+        .I64TruncSatF32U(x) => a.to_int(FCVTZU, .X, .W, x),
+        .I64TruncSatF64S(x) => a.to_int(FCVTZS, .X, .X, x),
+        .I64TruncSatF64U(x) => a.to_int(FCVTZU, .X, .X, x),
+        .I32TruncF32S(x) => a.trunc(FCVTZS, .W, .W, x, F32_I32_S),
+        .I32TruncF32U(x) => a.trunc(FCVTZU, .W, .W, x, F32_I32_U),
+        .I32TruncF64S(x) => a.trunc(FCVTZS, .W, .X, x, F64_I32_S),
+        .I32TruncF64U(x) => a.trunc(FCVTZU, .W, .X, x, F64_I32_U),
+        .I64TruncF32S(x) => a.trunc(FCVTZS, .X, .W, x, F32_I64_S),
+        .I64TruncF32U(x) => a.trunc(FCVTZU, .X, .W, x, F32_I64_U),
+        .I64TruncF64S(x) => a.trunc(FCVTZS, .X, .X, x, F64_I64_S),
+        .I64TruncF64U(x) => a.trunc(FCVTZU, .X, .X, x, F64_I64_U),
+
         _ => a.step(pc),
     }
     1
@@ -919,5 +1082,105 @@ priv fn Asm.extend(mut a: Asm, x: wasm.Un, sf: Sf, bits: u32) {
     if bits != 0 {
         a.sext(sf, T0, T0, bits)
     }
+    a.store(T0, x.d)
+}
+
+// ── Floats ──────────────────────────────────────────────────────────────
+
+/// Loads a float slot into v`v`. f32 bits sit in the slot's low half.
+priv fn Asm.fload(mut a: Asm, sf: Sf, v: u32, slot: u32) {
+    a.load(sf, T0, slot)
+    a.fmov_to(sf, v, T0)
+}
+
+/// Stores v`v`; an f32 leaves the slot's high half zero.
+priv fn Asm.fstore(mut a: Asm, sf: Sf, v: u32, slot: u32) {
+    a.fmov_from(sf, T0, v)
+    a.store(T0, slot)
+}
+
+priv fn Asm.fbin(mut a: Asm, base: u32, sf: Sf, x: wasm.Bin) {
+    a.fload(sf, 0, x.a)
+    a.fload(sf, 1, x.b)
+    a.f3(base, sf, 0, 0, 1)
+    a.fstore(sf, 0, x.d)
+}
+
+priv fn Asm.fun(mut a: Asm, base: u32, sf: Sf, x: wasm.Un) {
+    a.fload(sf, 0, x.a)
+    a.f2(base, sf, 0, 0)
+    a.fstore(sf, 0, x.d)
+}
+
+// Unordered compares are false, except `ne`: hence mi for lt and ls for le.
+priv fn Asm.fcmp_op(mut a: Asm, sf: Sf, x: wasm.Bin, cond: u32) {
+    a.fload(sf, 0, x.a)
+    a.fload(sf, 1, x.b)
+    a.fcmp(sf, 0, 1)
+    a.cset(T0, cond)
+    a.store(T0, x.d)
+}
+
+// Bitwise, so NaN payloads pass through: (a & !sign) | (b & sign).
+priv fn Asm.copysign(mut a: Asm, sf: Sf, x: wasm.Bin) {
+    let sign: u64 = match sf {
+        .W => 1 << 31,
+        .X => 1 << 63,
+    }
+    a.load(sf, T0, x.a)
+    a.load(sf, T1, x.b)
+    a.mov_imm(T2, sign)
+    a.and(sf, T1, T1, T2)
+    a.mov_imm(T2, sign - 1)
+    a.and(sf, T0, T0, T2)
+    a.orr(sf, T0, T0, T1)
+    a.store(T0, x.d)
+}
+
+priv fn Asm.from_int(mut a: Asm, base: u32, isf: Sf, fsf: Sf, x: wasm.Un) {
+    a.load(isf, T0, x.a)
+    a.fcvt_int(base, isf, fsf, 0, T0)
+    a.fstore(fsf, 0, x.d)
+}
+
+// fcvtz* saturates and maps NaN to 0, as the `_sat` ops want.
+priv fn Asm.to_int(mut a: Asm, base: u32, isf: Sf, fsf: Sf, x: wasm.Un) {
+    a.fload(fsf, 0, x.a)
+    a.fcvt_int(base, isf, fsf, T0, 0)
+    a.store(T0, x.d)
+}
+
+/// The range a trapping truncation accepts: `lo` (exclusive or not) to `hi` (exclusive), as float bits.
+@derive(Copy)
+priv struct Range {
+    lo: u64
+    lo_fails: u32
+    hi: u64
+}
+
+// Below the lower bound fails on mi (lo itself is valid) or ls (lo is not).
+const F32_I32_S: Range = Range { lo: 0xcf00_0000, lo_fails: MI, hi: 0x4f00_0000 }
+const F32_I32_U: Range = Range { lo: 0xbf80_0000, lo_fails: LS, hi: 0x4f80_0000 }
+const F64_I32_S: Range = Range { lo: 0xc1e0_0000_0020_0000, lo_fails: LS, hi: 0x41e0_0000_0000_0000 }
+const F64_I32_U: Range = Range { lo: 0xbff0_0000_0000_0000, lo_fails: LS, hi: 0x41f0_0000_0000_0000 }
+const F32_I64_S: Range = Range { lo: 0xdf00_0000, lo_fails: MI, hi: 0x5f00_0000 }
+const F32_I64_U: Range = Range { lo: 0xbf80_0000, lo_fails: LS, hi: 0x5f80_0000 }
+const F64_I64_S: Range = Range { lo: 0xc3e0_0000_0000_0000, lo_fails: MI, hi: 0x43e0_0000_0000_0000 }
+const F64_I64_U: Range = Range { lo: 0xbff0_0000_0000_0000, lo_fails: LS, hi: 0x43f0_0000_0000_0000 }
+
+// NaN traps as an invalid conversion, out of range as an overflow.
+priv fn Asm.trunc(mut a: Asm, base: u32, isf: Sf, fsf: Sf, x: wasm.Un, r: Range) {
+    a.fload(fsf, 0, x.a)
+    a.fcmp(fsf, 0, 0)
+    a.b_cond(VS, .Trap(wasm.JIT_CONVERSION))
+    a.mov_imm(T0, r.lo)
+    a.fmov_to(fsf, 1, T0)
+    a.fcmp(fsf, 0, 1)
+    a.b_cond(r.lo_fails, .Trap(wasm.JIT_OVERFLOW))
+    a.mov_imm(T0, r.hi)
+    a.fmov_to(fsf, 1, T0)
+    a.fcmp(fsf, 0, 1)
+    a.b_cond(GE, .Trap(wasm.JIT_OVERFLOW))
+    a.fcvt_int(base, isf, fsf, T0, 0)
     a.store(T0, x.d)
 }

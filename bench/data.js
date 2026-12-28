@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798493027769,
+  "lastUpdate": 1798493147036,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -1198,6 +1198,126 @@ window.BENCHMARK_DATA = {
           {
             "name": "shootout-xchacha20",
             "value": 2.464,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.5, 2.5, 2.5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "298e63115b10fd052f8f2f014db8f35ac3eb98ba",
+          "message": "Revert \"Skip storing values dead after a flush\"\n\nThis reverts commit 2af7af0. Liveness cost about 0.8 s of compile time\non the 2182 Go binary (3.3 -> 4.1 s) for 5% on fib2 and gimli only.\nKept in history for when the solver is cheaper.",
+          "timestamp": "2026-12-28T22:20:51+01:00",
+          "tree_id": "0127c15bcc27146064aa81dda456124feae4b9da",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/298e63115b10fd052f8f2f014db8f35ac3eb98ba"
+        },
+        "date": 1798493145863,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 207.176,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 206.3, 207.2, 207.7"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 525.689,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 525.4, 525.7, 526.5"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 9850.512,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 9830.0, 9850.5, 9860.5"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1679.272,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1678.4, 1679.3, 1679.4"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 2.784,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.8, 2.8, 2.8"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1426.592,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1424.8, 1426.6, 1427.2"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 10.954,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 10.9, 11.0, 11.1"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 304.835,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 304.5, 304.8, 311.1"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 23.446,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 23.4, 23.4, 23.6"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 933.034,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 932.4, 933.0, 935.5"
+          },
+          {
+            "name": "shootout-random",
+            "value": 184.916,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 184.8, 184.9, 184.9"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 5209.376,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5196.8, 5209.4, 5210.7"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 464.719,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 462.9, 464.7, 467.9"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 58.075,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 58.0, 58.1, 58.1"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.634,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.7"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 2.462,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 2.5, 2.5, 2.5"
           }

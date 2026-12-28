@@ -2128,16 +2128,22 @@ priv fn X64.store_slot(mut a: X64, from: u32, to: u32) {
 
 // ── Bulk memory ─────────────────────────────────────────────────────────
 //
-// Both ranges are checked first, so a trap writes nothing. Then 16 bytes
-// a step through xmm0, then single bytes; overlapping with the
-// destination above the source, from the end down. rep movsb would need
-// rsi and rdi, cache registers, and runs slowly backward and under
-// Rosetta.
+// Both ranges are checked first, so a trap writes nothing. Then in
+// stages: 48 bytes through xmm0, xmm1, xmm15, all loaded before any is
+// stored, then 16, 8 and 1. Overlapping with the destination above the
+// source, from the end down. rep movsb would need rsi and rdi, cache
+// registers, and runs slowly backward and under Rosetta.
 
 /// movdqu xmm, m / m, xmm (after F3).
 const MOVDQU_LOAD: u32 = 0x0f6f
 const MOVDQU_STORE: u32 = 0x0f7f
 const XMM_BYTES: u32 = 16
+/// Stage sizes, largest first; 48 is the three float scratch registers.
+const STAGES: [u32; 4] = [48, 16, 8, 1]
+const CHUNK_XMMS: [u32; 3] = [XV0, XV1, XV2]
+/// mov r64, m / m, r64.
+const MOV_LOAD: u32 = 0x8b
+const MOV_STORE: u32 = 0x89
 /// punpcklqdq xmm, xmm (after 66): the low quadword into both halves.
 const PUNPCKLQDQ: u32 = 0x0f6c
 /// The fill byte in every byte of a quadword.
@@ -2169,16 +2175,18 @@ priv fn X64.mem_copy(mut a: X64, base: u32) {
 
     a.alu(ALU_CMP, .X, RAX, RDX)
     let backward = a.jcc_ahead(CC_A)
-    a.copy_loop(XMM_BYTES, .Forward)
-    a.copy_loop(1, .Forward)
+    for size in STAGES {
+        a.copy_loop(size, .Forward)
+    }
     let done = a.jmp_ahead()
 
     // From the end down: rax, rdx one past the last byte.
     a.bind(backward)
     a.lea_sum(RAX, RAX, RCX)
     a.lea_sum(RDX, RDX, RCX)
-    a.copy_loop(XMM_BYTES, .Backward)
-    a.copy_loop(1, .Backward)
+    for size in STAGES {
+        a.copy_loop(size, .Backward)
+    }
     a.bind(done)
 }
 
@@ -2193,13 +2201,7 @@ priv fn X64.copy_loop(mut a: X64, size: u32, dir: Direction) {
         a.alu_imm(EXT_SUB, .X, RDX, size)
         a.alu_imm(EXT_SUB, .X, RAX, size)
     }
-    if size == XMM_BYTES {
-        a.rm(PF3, .W, MOVDQU_LOAD, XV0, RDX, 0, .IfNeeded)
-        a.rm(PF3, .W, MOVDQU_STORE, XV0, RAX, 0, .IfNeeded)
-    } else {
-        a.rm(NO_PRE, .W, 0x0fb6, XTMP, RDX, 0, .IfNeeded)
-        a.rm(NO_PRE, .W, 0x88, XTMP, RAX, 0, .IfNeeded)
-    }
+    a.move_chunk(size)
     if dir == .Forward {
         a.alu_imm(ext, .X, RDX, size)
         a.alu_imm(ext, .X, RAX, size)
@@ -2208,6 +2210,29 @@ priv fn X64.copy_loop(mut a: X64, size: u32, dir: Direction) {
     let back = a.jmp_ahead()
     a.patch(back, top)
     a.bind(end)
+}
+
+// Moves `size` bytes from [rdx] to [rax]: all loads, then all stores.
+priv fn X64.move_chunk(mut a: X64, size: u32) {
+    if size >= XMM_BYTES {
+        let n = (size / XMM_BYTES).to_u64()
+        for k in 0..n {
+            let off = (k * XMM_BYTES.to_u64()).to_i64()
+            a.rm(PF3, .W, MOVDQU_LOAD, CHUNK_XMMS[k], RDX, off, .IfNeeded)
+        }
+        for k in 0..n {
+            let off = (k * XMM_BYTES.to_u64()).to_i64()
+            a.rm(PF3, .W, MOVDQU_STORE, CHUNK_XMMS[k], RAX, off, .IfNeeded)
+        }
+        return
+    }
+    if size == WORD_BYTES {
+        a.rm(NO_PRE, .X, MOV_LOAD, XTMP, RDX, 0, .IfNeeded)
+        a.rm(NO_PRE, .X, MOV_STORE, XTMP, RAX, 0, .IfNeeded)
+        return
+    }
+    a.rm(NO_PRE, .W, 0x0fb6, XTMP, RDX, 0, .IfNeeded)
+    a.rm(NO_PRE, .W, 0x88, XTMP, RAX, 0, .IfNeeded)
 }
 
 // rax: destination, rcx: length, rdx: the byte, spread; xmm0: 16 of it.
@@ -2225,12 +2250,17 @@ priv fn X64.mem_fill(mut a: X64, base: u32) {
     a.to_xmm(.X, XV0, RDX)
     a.sse(P66, PUNPCKLQDQ, XV0, XV0)
 
-    for size in [XMM_BYTES, 1] {
+    for size in STAGES {
         let top = a.here()
         a.alu_imm(EXT_CMP, .X, RCX, size)
         let end = a.jcc_ahead(CC_B)
-        if size == XMM_BYTES {
-            a.rm(PF3, .W, MOVDQU_STORE, XV0, RAX, 0, .IfNeeded)
+        if size >= XMM_BYTES {
+            for k in 0..(size / XMM_BYTES).to_u64() {
+                let off = (k * XMM_BYTES.to_u64()).to_i64()
+                a.rm(PF3, .W, MOVDQU_STORE, XV0, RAX, off, .IfNeeded)
+            }
+        } else if size == WORD_BYTES {
+            a.rm(NO_PRE, .X, MOV_STORE, RDX, RAX, 0, .IfNeeded)
         } else {
             a.rm(NO_PRE, .W, 0x88, RDX, RAX, 0, .Always)
         }

@@ -21,7 +21,7 @@ const NO_FLAGS: i32 = 0
 /// The directory itself, as a leaf.
 const SELF: str = "."
 
-// A refused symlink (ELOOP) reads as `Denied`.
+// ELOOP: a symlink where none is followed.
 priv fn from_errno(e: std.os.Errno, path: str) -> vfs.Error {
     let c = e.code
     let kind: vfs.ErrKind = if c == std.os.ENOENT {
@@ -34,7 +34,9 @@ priv fn from_errno(e: std.os.Errno, path: str) -> vfs.Error {
         .IsDir
     } else if c == std.os.ENOTEMPTY {
         .NotEmpty
-    } else if c == std.os.EACCES || c == std.os.EPERM || c == std.os.EROFS || c == std.os.ELOOP {
+    } else if c == std.os.ELOOP {
+        .Loop
+    } else if c == std.os.EACCES || c == std.os.EPERM || c == std.os.EROFS {
         .Denied
     } else if c == std.os.EINVAL {
         .Invalid
@@ -49,7 +51,8 @@ priv fn from_errno(e: std.os.Errno, path: str) -> vfs.Error {
 priv fn kind_of(k: std.sys.FileKind) -> vfs.Kind {
     match k {
         .Dir => .Dir,
-        .File | .Symlink => .File,
+        .File => .File,
+        .Symlink => .Symlink,
         .Other => .Device,
     }
 }
@@ -60,8 +63,11 @@ priv fn kind_of_mode(mode: u16) -> vfs.Kind {
     if t == S_IFDIR {
         return .Dir
     }
-    if t == S_IFREG || t == S_IFLNK {
+    if t == S_IFREG {
         return .File
+    }
+    if t == S_IFLNK {
+        return .Symlink
     }
     .Device
 }
@@ -115,16 +121,34 @@ priv fn lstat(root: str, rel: str) -> std.sys.CStat needs { std.os.Libc } fails 
 
 priv fn stat(root: str, rel: str) -> vfs.Stat needs { std.os.Libc } fails { vfs.Error } {
     let st = lstat(root, rel)?
-    let mtime = std.sys.stat_mtime(st)
-    let ns = mtime.sec * 1_000_000_000 + mtime.nsec
+    let ns = ns_of(std.sys.stat_mtime(st))
     vfs.Stat {
         kind: kind_of_mode(std.sys.stat_mode(st)),
         size: std.num.max(std.sys.stat_size(st), 0).to_u64(),
         ino: std.sys.stat_ino(st),
         dev: 0,
         nlink: std.sys.stat_nlink(st),
-        mtime_ns: std.num.max(ns, 0).to_u64(),
+        atime_ns: ns_of(std.sys.stat_atime(st)),
+        mtime_ns: ns,
     }
+}
+
+const NS_PER_SEC: i64 = 1_000_000_000
+
+priv fn ns_of(t: std.os.Timespec) -> u64 {
+    std.num.max(t.sec * NS_PER_SEC + t.nsec, 0).to_u64()
+}
+
+// An absent time is left alone: UTIME_OMIT.
+priv fn spec_of(t: Option<u64>) -> std.os.Timespec {
+    match t {
+        .Some(v) => std.os.Timespec { sec: (v / NS_PER_SEC.to_u64()).to_i64(), nsec: (v % NS_PER_SEC.to_u64()).to_i64() },
+        .None => std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
+    }
+}
+
+priv fn file_times(t: vfs.Times) -> std.os.FileTimes {
+    std.os.FileTimes { access: spec_of(t.atime), modified: spec_of(t.mtime) }
 }
 
 // Host open flags for `o`; never follows a symlink.
@@ -282,4 +306,68 @@ priv fn rename(root: str, from: str, to: str) needs { std.os.Libc } fails { vfs.
             }
         }
     }
+}
+
+// Links are created and read in their directory, never followed.
+
+priv fn symlink(root: str, target: str, rel: str) needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    let r = try std.os.symlinkat(target, dir, leaf)
+    std.os.DirFd.close_quiet(move dir)
+    if r is .Err(e) {
+        fail from_errno(e, rel)
+    }
+}
+
+/// Longest link target read; longer ones fail `Invalid`.
+const LINK_MAX: u64 = 4096
+
+priv fn readlink(root: str, rel: str) -> str needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    let buf: Vec<u8> = []
+    buf.resize_u8(LINK_MAX, 0)
+    let r = try std.os.readlinkat(dir, leaf, mut buf)
+    std.os.DirFd.close_quiet(move dir)
+    let n = match r {
+        .Ok(n) => n,
+        .Err(e) => fail from_errno(e, rel),
+    }
+    if n >= LINK_MAX {
+        fail vfs.err(.Invalid, rel)
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => fail vfs.err(.Invalid, rel),
+    }
+}
+
+priv fn link(root: str, from: str, to: str) needs { std.os.Libc } fails { vfs.Error } {
+    let (fdir, fleaf) = walk(root, from)?
+    let dest = try walk(root, to)
+    match dest {
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move fdir)
+            fail e
+        }
+        .Ok((tdir, tleaf)) => {
+            let r = try std.os.DirFd.link_at_bytes(fdir, bytes_of(fleaf).view_of(), tdir, bytes_of(tleaf).view_of(), NO_FLAGS)
+            std.os.DirFd.close_quiet(move fdir)
+            std.os.DirFd.close_quiet(move tdir)
+            if r is .Err(e) {
+                fail from_errno(e, to)
+            }
+        }
+    }
+}
+
+priv fn set_times(root: str, rel: str, t: vfs.Times) needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    let r = try std.os.utimensat(dir, leaf, file_times(t), std.os.AT_SYMLINK_NOFOLLOW)
+    std.os.DirFd.close_quiet(move dir)
+    if r is .Err(e) {
+        fail from_errno(e, rel)
+    }
+}
+
+priv fn fd_set_times(raw: i32, t: vfs.Times) needs { std.os.Libc } fails { vfs.Error } {
+    std.os.futimens(raw, file_times(t)) catch { e => fail from_errno(e, "") }
 }

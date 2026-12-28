@@ -5,7 +5,7 @@ Package {
     caps: [.Fs, .Stdio, .Env, .Clock, .Random]
     deps: [
         Dep { name: "wasm", caps: [] }
-        Dep { name: "vfs", caps: [.Stdio] }
+        Dep { name: "vfs", caps: [.Stdio, .Clock] }
         Dep { name: "wasip1", caps: [.Stdio, .Clock, .Random] }
         Dep { name: "jit", allow_ffi: true }
     ]

@@ -152,7 +152,7 @@ priv fn cons_stat(rel: str) -> Stat fails { Error } {
     } else {
         fail err(.NotFound, rel)
     }
-    Stat { kind, size: 0, ino: 1, dev: CONS_DEV, nlink: 1, mtime_ns: 0 }
+    Stat { kind, size: 0, ino: 1, dev: CONS_DEV, nlink: 1, atime_ns: 0, mtime_ns: 0 }
 }
 
 pub fn Namespace.stat(ns: Namespace, path: str) -> Stat needs { HostIo } fails { Error } {
@@ -199,16 +199,16 @@ pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { Hos
     out
 }
 
-pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { HostIo } fails { Error } {
+pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { HostIo, std.sys.Clock } fails { Error } {
     let (b, rel) = ns.resolve(clean(path))
     match b {
-        .Mem(i) => ns.mems[i].mkdir(rel)?,
+        .Mem(i) => ns.mems[i].mkdir(rel, now())?,
         .Host(i) => ns.hosts[i].mkdir(rel)?,
         .Cons => fail err(.Denied, path),
     }
 }
 
-pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { HostIo } fails { Error } {
+pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { HostIo, std.sys.Clock } fails { Error } {
     let p = clean(path)
     for m in ns.mounts {
         if m.at == p {
@@ -217,23 +217,192 @@ pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { 
     }
     let (b, rel) = ns.resolve(p)
     match b {
-        .Mem(i) => ns.mems[i].remove(rel, what)?,
+        .Mem(i) => ns.mems[i].remove(rel, what, now())?,
         .Host(i) => ns.hosts[i].remove(rel, what)?,
         .Cons => fail err(.Denied, path),
     }
 }
 
 /// Renames within one bound filesystem.
-pub fn Namespace.rename(mut ns: Namespace, from: str, to: str) needs { HostIo } fails { Error } {
+pub fn Namespace.rename(mut ns: Namespace, from: str, to: str) needs { HostIo, std.sys.Clock } fails { Error } {
     let (fb, frel) = ns.resolve(clean(from))
     let (tb, trel) = ns.resolve(clean(to))
     if fb != tb {
         fail err(.CrossDevice, to)
     }
     match fb {
-        .Mem(i) => ns.mems[i].rename(frel, trel)?,
+        .Mem(i) => ns.mems[i].rename(frel, trel, now())?,
         .Host(i) => ns.hosts[i].rename(frel, trel)?,
         .Cons => fail err(.Denied, from),
+    }
+}
+
+// Now, for stamping ramfs changes.
+priv fn now() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+}
+
+// ── Links ───────────────────────────────────────────────────────────────
+//
+// Backends never follow symlinks; `lookup` does, in the guest's namespace,
+// one component at a time. A link to "/etc/passwd" names the guest's file,
+// whichever filesystem holds the link.
+//
+//   lookup("/d/x/../f"), d -> /a/b    /d ─link─▶ /a/b, x, .. ─▶ /a/b, f
+//                                     = "/a/b/f"
+
+/// Symlinks followed in one lookup before failing `Loop`, as Linux's MAXSYMLINKS.
+const MAX_LINKS: u64 = 40
+
+/// `path` with its symlinks resolved, clean. `..` steps out of the directory
+/// reached so far, which must exist. A missing last component is allowed,
+/// so that callers can create it.
+pub fn Namespace.lookup(ns: Namespace, path: str, last: LastLink) -> str needs { HostIo } fails { Error } {
+    // Components left to walk, next one last.
+    let todo = reversed(components_raw(path))
+    let done: Vec<str> = []
+    let links: u64 = 0
+    while !todo.is_empty() {
+        let c = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        if c == "." {
+            continue
+        }
+        let at = join_all(done)
+        if c == ".." {
+            if ns.stat(at)?.kind != .Dir {
+                fail err(.NotDir, path)
+            }
+            if !done.is_empty() {
+                done.truncate(done.len() - 1)
+            }
+            continue
+        }
+
+        let next = if at == "/" { "/$c" } else { "$at/$c" }
+        let st = try ns.stat(next)
+        let kind: Kind = match st {
+            .Ok(s) => s.kind,
+            .Err(Error { kind: .NotFound, .. }) if todo.is_empty() => .File,
+            .Err(e) => fail e,
+        }
+        if kind == .Symlink && (!todo.is_empty() || last == .Follow) {
+            links += 1
+            if links > MAX_LINKS {
+                fail err(.Loop, path)
+            }
+            let target = ns.readlink(next)?
+            if target.starts_with("/") {
+                done.clear()
+            }
+            for t in reversed(components_raw(target)) {
+                todo.push(t.clone())
+            }
+            continue
+        }
+        if !todo.is_empty() && kind != .Dir {
+            fail err(if kind == .Symlink { ErrKind.Loop } else { ErrKind.NotDir }, path)
+        }
+        done.push(c)
+    }
+    join_all(done)
+}
+
+// The non-empty components of `p`, keeping `.` and `..`.
+priv fn components_raw(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in p.split("/") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn reversed(cs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = cs.len()
+    while i > 0 {
+        i -= 1
+        out.push(cs[i].clone())
+    }
+    out
+}
+
+priv fn join_all(cs: Vec<str>) -> str {
+    if cs.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for c in cs {
+        out.push("/")
+        out.push(c)
+    }
+    out
+}
+
+/// Creates a symlink at `path` holding `target`, which is not checked.
+pub fn Namespace.symlink(mut ns: Namespace, target: str, path: str) needs { HostIo, std.sys.Clock } fails { Error } {
+    let (b, rel) = ns.resolve(clean(path))
+    match b {
+        .Mem(i) => ns.mems[i].symlink(target, rel, now())?,
+        .Host(i) => ns.hosts[i].symlink(target, rel)?,
+        .Cons => fail err(.Denied, path),
+    }
+}
+
+/// The target of the symlink at `path`.
+pub fn Namespace.readlink(ns: Namespace, path: str) -> str needs { HostIo } fails { Error } {
+    let (b, rel) = ns.resolve(clean(path))
+    match b {
+        .Mem(i) => ns.mems[i].readlink(rel)?,
+        .Host(i) => ns.hosts[i].readlink(rel)?,
+        .Cons => fail err(.Invalid, path),
+    }
+}
+
+/// Makes `to` another name for `from`, within one bound filesystem.
+pub fn Namespace.link(mut ns: Namespace, from: str, to: str) needs { HostIo, std.sys.Clock } fails { Error } {
+    let (fb, frel) = ns.resolve(clean(from))
+    let (tb, trel) = ns.resolve(clean(to))
+    if fb != tb {
+        fail err(.CrossDevice, to)
+    }
+    match fb {
+        .Mem(i) => ns.mems[i].link(frel, trel, now())?,
+        .Host(i) => ns.hosts[i].link(frel, trel)?,
+        .Cons => fail err(.Denied, from),
+    }
+}
+
+pub fn Namespace.set_times(mut ns: Namespace, path: str, t: Times) needs { HostIo } fails { Error } {
+    let (b, rel) = ns.resolve(clean(path))
+    match b {
+        .Mem(i) => {
+            let n = ns.mems[i].lookup(rel)?
+            ns.mems[i].set_times(n, t)
+        }
+        .Host(i) => ns.hosts[i].set_times(rel, t)?,
+        .Cons => fail err(.NotSupported, path),
+    }
+}
+
+/// Sets times through a handle; it may outlive its path.
+pub fn Namespace.fset_times(mut ns: Namespace, h: u32, t: Times) needs { HostIo } fails { Error } {
+    let x = ns.handle(h)?
+    let node = x.node
+    let raw = x.raw
+    let rel = x.rel.clone()
+    match x.backend {
+        .Mem(i) => ns.mems[i].set_times(node, t),
+        .Host(i) => {
+            if raw == NO_RAW {
+                ns.hosts[i].set_times(rel, t)?
+            } else {
+                HostIo.fset_times(raw, t)?
+            }
+        }
+        .Cons => fail err(.NotSupported, rel),
     }
 }
 
@@ -259,7 +428,7 @@ priv fn Namespace.add_handle(mut ns: Namespace, move h: Handle) -> u32 {
 }
 
 /// Opens `path`; returns a handle.
-pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs { HostIo } fails { Error } {
+pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs { HostIo, std.sys.Clock } fails { Error } {
     let p = clean(path)
     let (b, rel) = ns.resolve(p)
     let h = Handle {
@@ -279,7 +448,7 @@ pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs
 
     match b {
         .Mem(i) => {
-            h.node = ns.mems[i].open(rel, o)?
+            h.node = ns.mems[i].open(rel, o, now())?
             h.kind = ns.mems[i].stat_node(h.node).kind
         }
         .Host(i) => {
@@ -341,7 +510,7 @@ pub fn Namespace.read(mut ns: Namespace, h: u32, n: u64) -> Vec<u8> needs { Host
 }
 
 /// Writes at the handle's offset (or the end, when appending), advancing it.
-pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio } fails { Error } {
+pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio, std.sys.Clock } fails { Error } {
     let x = ns.handle(h)?
     let at = if x.append { ns.fstat(h)?.size } else { x.offset }
     let n = ns.pwrite(h, at, bytes)?
@@ -373,7 +542,7 @@ pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> ne
 }
 
 /// Writes at `at`; devices ignore `at`.
-pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio } fails { Error } {
+pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio, std.sys.Clock } fails { Error } {
     let x = ns.handle(h)?
     if !x.writable {
         fail err(.Denied, x.path)
@@ -386,7 +555,7 @@ pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 
     let dev = x.dev
     match x.backend {
         .Mem(i) => {
-            ns.mems[i].write_at(node, at, bytes)
+            ns.mems[i].write_at(node, at, bytes, now())
             bytes.len()
         }
         .Host(_) => HostIo.write_at(raw, at, bytes)?,
@@ -425,13 +594,13 @@ pub fn Namespace.seek(mut ns: Namespace, h: u32, delta: i64, whence: Whence) -> 
     target.to_u64()
 }
 
-pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { HostIo } fails { Error } {
+pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { HostIo, std.sys.Clock } fails { Error } {
     let x = ns.handle(h)?
     if !x.writable {
         fail err(.Denied, x.path)
     }
     match x.backend {
-        .Mem(i) => ns.mems[i].truncate(x.node, len),
+        .Mem(i) => ns.mems[i].truncate(x.node, len, now()),
         .Host(_) => HostIo.truncate(x.raw, len)?,
         .Cons => fail err(.NotSupported, x.path),
     }

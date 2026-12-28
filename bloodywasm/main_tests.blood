@@ -5,7 +5,7 @@ test "cat reads a ramfs file" {
     let c = wasm.load(bytes)?
     let store = wasm.Store.new()
     let imports = link(mut store, c)?
-    let cfg = provide { vfs.HostIo.None, std.sys.Stdio.Null } {
+    let cfg = provide { std.sys.Clock.Fixed, vfs.HostIo.None, std.sys.Stdio.Null } {
         let ns = vfs.Namespace.new()
         ns.bind(.Cons, DEV)?
         let h = ns.open("/f", vfs.OpenOptions { write: true, create: true })?

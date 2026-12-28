@@ -231,6 +231,7 @@ pub const EINVAL: u32 = 28
 pub const EILSEQ: u32 = 25
 pub const EIO: u32 = 29
 pub const EISDIR: u32 = 31
+pub const ELOOP: u32 = 32
 pub const ENOENT: u32 = 44
 pub const ENOSYS: u32 = 52
 pub const ENOTDIR: u32 = 54
@@ -251,6 +252,16 @@ pub const FILETYPE_UNKNOWN: u8 = 0
 pub const FILETYPE_CHARACTER_DEVICE: u8 = 2
 pub const FILETYPE_DIRECTORY: u8 = 3
 pub const FILETYPE_REGULAR_FILE: u8 = 4
+pub const FILETYPE_SYMBOLIC_LINK: u8 = 7
+
+// lookupflags
+pub const LOOKUP_SYMLINK_FOLLOW: u32 = 1
+
+// fstflags: set a time to the given value, or to now.
+pub const FST_ATIM: u32 = 1
+pub const FST_ATIM_NOW: u32 = 2
+pub const FST_MTIM: u32 = 4
+pub const FST_MTIM_NOW: u32 = 8
 
 /// Every right: this host doesn't restrict by rights.
 pub const RIGHTS_ALL: u64 = 0x1fff_ffff

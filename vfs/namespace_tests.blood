@@ -2,13 +2,13 @@ namespace vfs
 
 const RW_CREATE: OpenOptions = OpenOptions { write: true, create: true }
 
-priv fn put(mut ns: Namespace, path: str, data: [u8]) needs { HostIo, std.sys.Stdio } fails { Error } {
+priv fn put(mut ns: Namespace, path: str, data: [u8]) needs { std.sys.Clock, HostIo, std.sys.Stdio } fails { Error } {
     let h = ns.open(path, RW_CREATE)?
     let _ = ns.write(h, data)?
     ns.close(h)?
 }
 
-priv fn get(mut ns: Namespace, path: str) -> Vec<u8> needs { HostIo, std.sys.Stdio } fails { Error } {
+priv fn get(mut ns: Namespace, path: str) -> Vec<u8> needs { std.sys.Clock, HostIo, std.sys.Stdio } fails { Error } {
     let h = ns.open(path, OpenOptions {})?
     let data = ns.read(h, 1 << 20)?
     ns.close(h)?
@@ -25,7 +25,7 @@ priv fn names(es: Vec<DirEntry>) -> Vec<str> {
 }
 
 test "ramfs write, read, seek" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         ns.mkdir("/tmp")?
         put(mut ns, "/tmp/a", b"hello")?
@@ -41,7 +41,7 @@ test "ramfs write, read, seek" {
 }
 
 test "ramfs errors" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         let missing = try ns.open("/nope", OpenOptions {})
         assert missing is .Err(Error { kind: .NotFound, .. })
@@ -60,7 +60,7 @@ test "ramfs errors" {
 }
 
 test "handle survives unlink" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/f", b"keep")?
         let h = ns.open("/f", OpenOptions {})?
@@ -72,7 +72,7 @@ test "handle survives unlink" {
 }
 
 test "handles reuse lowest slot" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/f", b"")?
         let a = ns.open("/f", OpenOptions {})?
@@ -86,7 +86,7 @@ test "handles reuse lowest slot" {
 }
 
 test "bind replaces and shows mount points" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/x", b"root")?
         ns.bind(.RamFs, "/mnt")?
@@ -106,7 +106,7 @@ test "bind replaces and shows mount points" {
 }
 
 test "bind a path aliases a directory" {
-    provide { HostIo.None, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         ns.mkdir("/src")?
         put(mut ns, "/src/f", b"shared")?
@@ -118,7 +118,7 @@ test "bind a path aliases a directory" {
 }
 
 test "cons maps to stdio" {
-    provide { HostIo.None, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("in")
         let ns = Namespace.new()
         ns.bind(.Cons, "/dev")?
@@ -140,5 +140,96 @@ test "host bind needs a host layer" {
         let ns = Namespace.new()
         let r = try ns.bind(.Host("/"), "/data")
         assert r is .Err(Error { kind: .NotSupported, .. })
+    }
+}
+
+// The kind of error `lookup` fails with, or `.None`.
+priv fn lookup_err(ns: Namespace, p: str, last: LastLink) -> Option<ErrKind> needs { HostIo } {
+    try { let _ = ns.lookup(p, last)?; Option<ErrKind>.None } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+test "symlinks resolve in the namespace" {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        ns.mkdir("/a")?
+        ns.mkdir("/a/b")?
+        put(mut ns, "/a/b/f", b"x")?
+        ns.symlink("b", "/a/rel")?
+        ns.symlink("/a/b/f", "/abs")?
+        ns.symlink("/a/b", "/dir")?
+
+        assert ns.readlink("/a/rel")? == "b"
+        assert ns.stat("/abs")?.kind == .Symlink
+        assert ns.lookup("/a/rel/f", .Follow)? == "/a/b/f"
+        assert ns.lookup("/abs", .Follow)? == "/a/b/f"
+        assert ns.lookup("/abs", .Keep)? == "/abs"
+
+        // `..` steps out of the link's target, not the link's directory.
+        assert ns.lookup("/dir/..", .Follow)? == "/a"
+
+        // A dangling link resolves to its target, for creating it.
+        ns.symlink("/new", "/dangling")?
+        assert ns.lookup("/dangling", .Follow)? == "/new"
+        assert lookup_err(ns, "/dangling/x", .Follow) == .Some(.NotFound)
+
+        ns.symlink("/loop", "/loop")?
+        assert lookup_err(ns, "/loop", .Follow) == .Some(.Loop)
+        assert lookup_err(ns, "/a/b/f/..", .Follow) == .Some(.NotDir)
+
+        // A link itself can't be opened: the caller resolves it first.
+        let opened = try ns.open("/abs", OpenOptions {})
+        assert opened is .Err(Error { kind: .Loop, .. })
+    }
+}
+
+test "hard links share a node" {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        put(mut ns, "/f", b"one")?
+        ns.link("/f", "/g")?
+        assert ns.stat("/f")?.nlink == 2
+        assert ns.stat("/f")?.ino == ns.stat("/g")?.ino
+        ns.remove("/f", .File)?
+        assert get(mut ns, "/g")? == b"one".to_vec()
+        assert ns.stat("/g")?.nlink == 1
+
+        let again = try ns.link("/g", "/g")
+        assert again is .Err(Error { kind: .Exists, .. })
+    }
+}
+
+test "timestamps set by path and handle" {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        put(mut ns, "/f", b"")?
+        ns.set_times("/f", Times { atime: .Some(5), mtime: .Some(7) })?
+        let st = ns.stat("/f")?
+        assert st.atime_ns == 5 && st.mtime_ns == 7
+
+        let h = ns.open("/f", OpenOptions {})?
+        ns.fset_times(h, Times { atime: .None, mtime: .Some(9) })?
+        let st2 = ns.fstat(h)?
+        assert st2.atime_ns == 5 && st2.mtime_ns == 9
+    }
+}
+
+// Programs wait for a new file's mtime to tick; a ramfs time stuck at 0 never does.
+test "ramfs stamps changes with the clock" {
+    provide { HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+        let ns = Namespace.new()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        put(mut ns, "/f", b"a")?
+        let t1 = ns.stat("/f")?.mtime_ns
+        assert t1 >= 1_000
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        put(mut ns, "/f", b"b")?
+        assert ns.stat("/f")?.mtime_ns > t1
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        ns.mkdir("/d")?
+        assert ns.stat("/d")?.mtime_ns > t1
     }
 }

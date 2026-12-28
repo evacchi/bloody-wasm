@@ -2,13 +2,13 @@ namespace hostfs
 
 const RW_CREATE: vfs.OpenOptions = vfs.OpenOptions { write: true, create: true }
 
-priv fn put(mut ns: vfs.Namespace, path: str, data: [u8]) needs { vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
+priv fn put(mut ns: vfs.Namespace, path: str, data: [u8]) needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
     let h = ns.open(path, RW_CREATE)?
     let _ = ns.write(h, data)?
     ns.close(h)?
 }
 
-priv fn get(mut ns: vfs.Namespace, path: str) -> Vec<u8> needs { vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
+priv fn get(mut ns: vfs.Namespace, path: str) -> Vec<u8> needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
     let h = ns.open(path, vfs.OpenOptions {})?
     let data = ns.read(h, 1 << 20)?
     ns.close(h)?
@@ -25,7 +25,7 @@ priv fn names(es: Vec<vfs.DirEntry>) -> Vec<str> {
 }
 
 test "hostfs is confined to its root" {
-    provide { hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
         let base = ".blood/vfs-hostfs-test"
         let _ = try std.sys.Fs.remove_tree(base)
         std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
@@ -58,7 +58,7 @@ test "hostfs refuses symlinks out of its root" {
         std.os.symlink("../..", std.path.join(base, "sub/d/up"))?
     }
 
-    provide { hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
         let ns = vfs.Namespace.new()
         ns.bind(.Host(std.path.join(base, "sub")), "/data")?
 
@@ -69,6 +69,41 @@ test "hostfs refuses symlinks out of its root" {
         assert mid is .Err(_)
         let st = try ns.stat("/data/link")
         assert !(st is .Ok(vfs.Stat { size: 7, .. }))
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+test "hostfs links and times" {
+    let base = ".blood/vfs-links-test"
+    provide { std.sys.Clock.Fixed, hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(base)?
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(base.clone()), "/data")?
+        put(mut ns, "/data/f", b"hi")?
+
+        ns.symlink("f", "/data/l")?
+        assert ns.readlink("/data/l")? == "f"
+        assert ns.stat("/data/l")?.kind == .Symlink
+        assert get(mut ns, ns.lookup("/data/l", .Follow)?)? == b"hi".to_vec()
+
+        // A link out of the mount names the guest's path, not the host's.
+        ns.symlink("/passwd", "/data/out")?
+        assert ns.lookup("/data/out", .Follow)? == "/passwd"
+        let escaped = try ns.stat(ns.lookup("/data/out", .Follow)?)
+        assert escaped is .Err(vfs.Error { kind: .NotFound, .. })
+
+        ns.link("/data/f", "/data/g")?
+        assert ns.stat("/data/g")?.nlink == 2
+
+        ns.set_times("/data/f", vfs.Times { atime: .Some(1_000_000_000), mtime: .Some(2_000_000_000) })?
+        assert ns.stat("/data/f")?.mtime_ns == 2_000_000_000
+        let h = ns.open("/data/f", vfs.OpenOptions {})?
+        ns.fset_times(h, vfs.Times { atime: .None, mtime: .Some(3_000_000_000) })?
+        let st = ns.fstat(h)?
+        assert st.mtime_ns == 3_000_000_000 && st.atime_ns == 1_000_000_000
+        ns.close(h)?
 
         let _ = try std.sys.Fs.remove_tree(base)
     }

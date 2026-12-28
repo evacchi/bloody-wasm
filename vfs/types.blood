@@ -16,6 +16,8 @@ pub enum Kind {
     Dir
     /// A character device such as `#cons/stdout`.
     Device
+    /// A symbolic link: its contents name another path.
+    Symlink
 }
 
 @derive(Copy, Eq, Show)
@@ -27,6 +29,7 @@ pub struct Stat {
     /// Identifies the filesystem.
     pub dev: u64
     pub nlink: u64
+    pub atime_ns: u64
     pub mtime_ns: u64
 }
 
@@ -49,6 +52,8 @@ pub enum ErrKind {
     BadHandle
     /// Across filesystems, e.g. a rename between two binds.
     CrossDevice
+    /// Too many symlinks, or a symlink where it can't be followed.
+    Loop
     NotSupported
     Io
 }
@@ -82,6 +87,21 @@ pub enum Whence {
     Set
     Current
     End
+}
+
+/// Whether `lookup` follows a symlink in the last component.
+@derive(Copy, Eq)
+pub enum LastLink {
+    Follow
+    /// Name the link itself, as `readlink`, `unlink` and `lstat` do.
+    Keep
+}
+
+/// New timestamps, in ns since the epoch; `.None` keeps the old one.
+@derive(Copy, Eq)
+pub struct Times {
+    pub atime: Option<u64>
+    pub mtime: Option<u64>
 }
 
 /// What `remove` accepts.

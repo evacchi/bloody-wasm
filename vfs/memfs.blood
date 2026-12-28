@@ -2,6 +2,9 @@ namespace vfs
 
 // `#ramfs`: an in-memory tree. Nodes live in an arena and are never reused,
 // so a handle keeps working after its file is unlinked, as on POSIX.
+// Paths never follow symlinks here: the namespace resolves them. A symlink
+// node keeps its target in `data`. Changes are stamped with `now`, in ns
+// since the epoch: the caller reads the clock.
 
 const ROOT: u32 = 0
 
@@ -11,6 +14,8 @@ priv struct MemNode {
     children: Map<str, u32>
     data: Vec<u8>
     nlink: u64
+    atime: u64
+    mtime: u64
 }
 
 pub struct MemFs {
@@ -19,13 +24,18 @@ pub struct MemFs {
 }
 
 pub fn MemFs.new(dev: u64) -> MemFs {
-    let root = MemNode { kind: .Dir, children: Map.new(), data: [], nlink: 1 }
+    let root = MemNode { kind: .Dir, children: Map.new(), data: [], nlink: 1, atime: 0, mtime: 0 }
     MemFs { nodes: [root], dev }
 }
 
-priv fn new_node(mut m: MemFs, kind: Kind) -> u32 {
-    m.nodes.push(MemNode { kind, children: Map.new(), data: [], nlink: 1 })
+priv fn new_node(mut m: MemFs, kind: Kind, now: u64) -> u32 {
+    m.nodes.push(MemNode { kind, children: Map.new(), data: [], nlink: 1, atime: now, mtime: now })
     (m.nodes.len() - 1).to_u32()
+}
+
+// A node's contents changed.
+priv fn touch(mut m: MemFs, n: u32, now: u64) {
+    m.nodes[n].mtime = now
 }
 
 /// The node at a relative path.
@@ -61,12 +71,13 @@ pub fn MemFs.stat_node(m: MemFs, n: u32) -> Stat {
         ino: n.to_u64() + 1,
         dev: m.dev,
         nlink: node.nlink,
-        mtime_ns: 0,
+        atime_ns: node.atime,
+        mtime_ns: node.mtime,
     }
 }
 
 /// Opens or creates a node for `open`; returns its id.
-pub fn MemFs.open(mut m: MemFs, rel: str, o: OpenOptions) -> u32 fails { Error } {
+pub fn MemFs.open(mut m: MemFs, rel: str, o: OpenOptions, now: u64) -> u32 fails { Error } {
     let found = try { Option<u32>.Some(m.lookup(rel)?) } catch {
         Error { kind: .NotFound, .. } => Option<u32>.None,
         e => fail e,
@@ -84,13 +95,17 @@ pub fn MemFs.open(mut m: MemFs, rel: str, o: OpenOptions) -> u32 fails { Error }
                 fail err(.NotFound, rel)
             }
             let (p, leaf) = parent_of(m, rel)?
-            let n = new_node(mut m, .File)
+            let n = new_node(mut m, .File, now)
             m.nodes[p].children.insert(leaf, n)
+            touch(mut m, p, now)
             n
         }
     }
 
     let kind = m.nodes[n].kind
+    if kind == .Symlink {
+        fail err(.Loop, rel)
+    }
     if o.directory && kind != .Dir {
         fail err(.NotDir, rel)
     }
@@ -99,6 +114,7 @@ pub fn MemFs.open(mut m: MemFs, rel: str, o: OpenOptions) -> u32 fails { Error }
     }
     if o.truncate {
         m.nodes[n].data.clear()
+        touch(mut m, n, now)
     }
     n
 }
@@ -114,7 +130,8 @@ pub fn MemFs.read_at(m: MemFs, node: u32, at: u64, n: u64) -> Vec<u8> {
 }
 
 /// Writes `bytes` at `at`, zero-filling any gap.
-pub fn MemFs.write_at(mut m: MemFs, node: u32, at: u64, bytes: [u8]) {
+pub fn MemFs.write_at(mut m: MemFs, node: u32, at: u64, bytes: [u8], now: u64) {
+    touch(mut m, node, now)
     let end = at + bytes.len()
     if end > m.nodes[node].data.len() {
         m.nodes[node].data.resize_u8(end, 0)
@@ -122,7 +139,8 @@ pub fn MemFs.write_at(mut m: MemFs, node: u32, at: u64, bytes: [u8]) {
     m.nodes[node].data.copy_from_slice(at, bytes, 0, bytes.len())
 }
 
-pub fn MemFs.truncate(mut m: MemFs, node: u32, len: u64) {
+pub fn MemFs.truncate(mut m: MemFs, node: u32, len: u64, now: u64) {
+    touch(mut m, node, now)
     m.nodes[node].data.resize_u8(len, 0)
 }
 
@@ -143,16 +161,17 @@ pub fn MemFs.read_dir(m: MemFs, rel: str) -> Vec<DirEntry> fails { Error } {
     out
 }
 
-pub fn MemFs.mkdir(mut m: MemFs, rel: str) fails { Error } {
+pub fn MemFs.mkdir(mut m: MemFs, rel: str, now: u64) fails { Error } {
     let (p, leaf) = parent_of(m, rel)?
     if m.nodes[p].children.contains(leaf) {
         fail err(.Exists, rel)
     }
-    let n = new_node(mut m, .Dir)
+    let n = new_node(mut m, .Dir, now)
     m.nodes[p].children.insert(leaf, n)
+    touch(mut m, p, now)
 }
 
-pub fn MemFs.remove(mut m: MemFs, rel: str, what: RemoveKind) fails { Error } {
+pub fn MemFs.remove(mut m: MemFs, rel: str, what: RemoveKind, now: u64) fails { Error } {
     let (p, leaf) = parent_of(m, rel)?
     let n = m.nodes[p].children.lookup(leaf) ?? fail err(.NotFound, rel)
     let kind = m.nodes[n].kind
@@ -166,11 +185,59 @@ pub fn MemFs.remove(mut m: MemFs, rel: str, what: RemoveKind) fails { Error } {
         fail err(.NotEmpty, rel)
     }
     let _ = m.nodes[p].children.remove(leaf)
-    m.nodes[n].nlink = 0
+    m.nodes[n].nlink -= 1
+    touch(mut m, p, now)
+}
+
+/// Creates a symlink at `rel` holding `target`, which is not checked.
+pub fn MemFs.symlink(mut m: MemFs, target: str, rel: str, now: u64) fails { Error } {
+    let (p, leaf) = parent_of(m, rel)?
+    if m.nodes[p].children.contains(leaf) {
+        fail err(.Exists, rel)
+    }
+    let n = new_node(mut m, .Symlink, now)
+    m.nodes[n].data = std.text.into_bytes(target.clone()).view_of().to_vec()
+    m.nodes[p].children.insert(leaf, n)
+    touch(mut m, p, now)
+}
+
+/// The target of the symlink at `rel`.
+pub fn MemFs.readlink(m: MemFs, rel: str) -> str fails { Error } {
+    let n = m.lookup(rel)?
+    if m.nodes[n].kind != .Symlink {
+        fail err(.Invalid, rel)
+    }
+    std.text.from_utf8_slice(m.nodes[n].data.view_of()) catch {
+        std.Malformed { .. } => fail err(.Invalid, rel),
+    }
+}
+
+/// Makes `to` another name for the node at `from`. Directories can't be linked.
+pub fn MemFs.link(mut m: MemFs, from: str, to: str, now: u64) fails { Error } {
+    let n = m.lookup(from)?
+    if m.nodes[n].kind == .Dir {
+        fail err(.Denied, from)
+    }
+    let (p, leaf) = parent_of(m, to)?
+    if m.nodes[p].children.contains(leaf) {
+        fail err(.Exists, to)
+    }
+    m.nodes[p].children.insert(leaf, n)
+    m.nodes[n].nlink += 1
+    touch(mut m, p, now)
+}
+
+pub fn MemFs.set_times(mut m: MemFs, n: u32, t: Times) {
+    if t.atime is .Some(v) {
+        m.nodes[n].atime = v
+    }
+    if t.mtime is .Some(v) {
+        m.nodes[n].mtime = v
+    }
 }
 
 /// Moves `from` to `to`, replacing a file (or empty directory) there.
-pub fn MemFs.rename(mut m: MemFs, from: str, to: str) fails { Error } {
+pub fn MemFs.rename(mut m: MemFs, from: str, to: str, now: u64) fails { Error } {
     let (fp, fleaf) = parent_of(m, from)?
     let n = m.nodes[fp].children.lookup(fleaf) ?? fail err(.NotFound, from)
     let (tp, tleaf) = parent_of(m, to)?
@@ -184,4 +251,6 @@ pub fn MemFs.rename(mut m: MemFs, from: str, to: str) fails { Error } {
     }
     let _ = m.nodes[fp].children.remove(fleaf)
     m.nodes[tp].children.insert(tleaf, n)
+    touch(mut m, fp, now)
+    touch(mut m, tp, now)
 }

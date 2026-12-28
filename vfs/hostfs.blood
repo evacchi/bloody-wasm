@@ -15,6 +15,12 @@ pub service HostIo default HostIo.None {
     fn mkdir(root: str, rel: str) fails { Error }
     fn remove(root: str, rel: str, what: RemoveKind) fails { Error }
     fn rename(root: str, from: str, to: str) fails { Error }
+    fn symlink(root: str, target: str, rel: str) fails { Error }
+    fn readlink(root: str, rel: str) -> str fails { Error }
+    fn link(root: str, from: str, to: str) fails { Error }
+    fn set_times(root: str, rel: str, t: Times) fails { Error }
+    /// Sets times on an open file.
+    fn fset_times(raw: i32, t: Times) fails { Error }
     fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { Error }
     fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { Error }
     fn size(raw: i32) -> u64 fails { Error }
@@ -30,6 +36,11 @@ pub layer HostIo.None: HostIo {
     fn mkdir(root: str, rel: str) fails { Error } { fail err(.NotSupported, root) }
     fn remove(root: str, rel: str, what: RemoveKind) fails { Error } { fail err(.NotSupported, root) }
     fn rename(root: str, from: str, to: str) fails { Error } { fail err(.NotSupported, root) }
+    fn symlink(root: str, target: str, rel: str) fails { Error } { fail err(.NotSupported, root) }
+    fn readlink(root: str, rel: str) -> str fails { Error } { fail err(.NotSupported, root) }
+    fn link(root: str, from: str, to: str) fails { Error } { fail err(.NotSupported, root) }
+    fn set_times(root: str, rel: str, t: Times) fails { Error } { fail err(.NotSupported, root) }
+    fn fset_times(raw: i32, t: Times) fails { Error } { fail err(.BadHandle, "") }
     fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { Error } { fail err(.BadHandle, "") }
     fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { Error } { fail err(.BadHandle, "") }
     fn size(raw: i32) -> u64 fails { Error } { fail err(.BadHandle, "") }
@@ -70,6 +81,22 @@ pub fn HostFs.remove(h: HostFs, rel: str, what: RemoveKind) needs { HostIo } fai
 
 pub fn HostFs.rename(h: HostFs, from: str, to: str) needs { HostIo } fails { Error } {
     HostIo.rename(h.root, from, to)?
+}
+
+pub fn HostFs.symlink(h: HostFs, target: str, rel: str) needs { HostIo } fails { Error } {
+    HostIo.symlink(h.root, target, rel)?
+}
+
+pub fn HostFs.readlink(h: HostFs, rel: str) -> str needs { HostIo } fails { Error } {
+    HostIo.readlink(h.root, rel)?
+}
+
+pub fn HostFs.link(h: HostFs, from: str, to: str) needs { HostIo } fails { Error } {
+    HostIo.link(h.root, from, to)?
+}
+
+pub fn HostFs.set_times(h: HostFs, rel: str, t: Times) needs { HostIo } fails { Error } {
+    HostIo.set_times(h.root, rel, t)?
 }
 
 /// Maps a host failure to a VFS one.

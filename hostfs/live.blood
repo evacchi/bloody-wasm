@@ -8,6 +8,11 @@ pub layer hostfs.Live: vfs.HostIo needs { std.os.Libc, std.sys.Fs } {
     fn mkdir(root: str, rel: str) fails { vfs.Error } { mkdir(root, rel)? }
     fn remove(root: str, rel: str, what: vfs.RemoveKind) fails { vfs.Error } { remove(root, rel, what)? }
     fn rename(root: str, from: str, to: str) fails { vfs.Error } { rename(root, from, to)? }
+    fn symlink(root: str, target: str, rel: str) fails { vfs.Error } { symlink(root, target, rel)? }
+    fn readlink(root: str, rel: str) -> str fails { vfs.Error } { readlink(root, rel)? }
+    fn link(root: str, from: str, to: str) fails { vfs.Error } { link(root, from, to)? }
+    fn set_times(root: str, rel: str, t: vfs.Times) fails { vfs.Error } { set_times(root, rel, t)? }
+    fn fset_times(raw: i32, t: vfs.Times) fails { vfs.Error } { fd_set_times(raw, t)? }
     fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { vfs.Error } { fd_read_at(raw, at, n)? }
     fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { vfs.Error } { fd_write_at(raw, at, bytes)? }
     fn size(raw: i32) -> u64 fails { vfs.Error } { fd_size(raw)? }

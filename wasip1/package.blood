@@ -4,6 +4,6 @@ Package {
     caps: [.Stdio, .Clock, .Random]
     deps: [
         Dep { name: "wasm", caps: [] }
-        Dep { name: "vfs", caps: [.Stdio] }
+        Dep { name: "vfs", caps: [.Stdio, .Clock] }
     ]
 }

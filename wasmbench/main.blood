@@ -136,7 +136,7 @@ priv fn name_of(path: str) -> str {
 }
 
 // Guest output goes to a ramfs file, keeping stdout for the report.
-priv fn guest_config() -> wasip1.Config needs { vfs.HostIo } fails { vfs.Error } {
+priv fn guest_config() -> wasip1.Config needs { std.sys.Clock, vfs.HostIo } fails { vfs.Error } {
     let ns = vfs.Namespace.new()
     ns.bind(.Cons, "/dev")?
     let h = ns.open(GUEST_OUT, vfs.OpenOptions { write: true, create: true })?

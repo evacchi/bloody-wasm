@@ -100,6 +100,11 @@ priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 
         .PathRemoveDirectory => path_remove(mut st, mem, a, .Dir)?,
         .PathUnlinkFile => path_remove(mut st, mem, a, .File)?,
         .PathRename => path_rename(mut st, mem, a)?,
+        .PathSymlink => path_symlink(mut st, mem, a)?,
+        .PathReadlink => path_readlink(st, mut mem, a)?,
+        .PathLink => path_link(mut st, mem, a)?,
+        .FdFilestatSetTimes => fd_set_times(mut st, a)?,
+        .PathFilestatSetTimes => path_set_times(mut st, mem, a)?,
         _ => ENOSYS,
     }
 }

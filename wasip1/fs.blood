@@ -27,7 +27,7 @@ priv struct State {
 }
 
 // Opens stdio and preopens, in fd order.
-priv fn open_state(move cfg: Config) -> State needs { vfs.HostIo } fails { vfs.Error } {
+priv fn open_state(move cfg: Config) -> State needs { std.sys.Clock, vfs.HostIo } fails { vfs.Error } {
     let ns = cfg.ns
     let fds: Vec<Option<Fd>> = []
     let read = vfs.OpenOptions {}
@@ -42,7 +42,7 @@ priv fn open_state(move cfg: Config) -> State needs { vfs.HostIo } fails { vfs.E
     State { args: cfg.args, env: cfg.env, ns, fds }
 }
 
-priv fn new_state(move cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> needs { vfs.HostIo } fails { vfs.Error } {
+priv fn new_state(move cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Clock, vfs.HostIo } fails { vfs.Error } {
     std.sync.Shared.new_mutex(open_state(move cfg)?)
 }
 
@@ -58,6 +58,7 @@ pub fn errno_of(e: vfs.Error) -> u32 {
         .Invalid => EINVAL,
         .BadHandle => EBADF,
         .CrossDevice => EXDEV,
+        .Loop => ELOOP,
         .NotSupported => ENOTSUP,
         .Io => EIO,
     }
@@ -68,6 +69,7 @@ priv fn filetype(k: vfs.Kind) -> u8 {
         .File => FILETYPE_REGULAR_FILE,
         .Dir => FILETYPE_DIRECTORY,
         .Device => FILETYPE_CHARACTER_DEVICE,
+        .Symlink => FILETYPE_SYMBOLIC_LINK,
     }
 }
 
@@ -93,36 +95,38 @@ priv fn add_fd(mut st: State, h: u32) -> u32 {
     (st.fds.len() - 1).to_u32()
 }
 
-// The guest path at `ptr`, resolved against directory fd `dir`.
-priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32) -> str needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+// The guest path at `ptr`, resolved against directory fd `dir`, symlinks
+// and all; `last` says whether a link in the last component is followed.
+priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32, last: vfs.LastLink) -> str needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let base = st.ns.handle_path(handle_of(st, dir)?)?
-    let raw = load_bytes(mem, ptr, len)?
-    let rel = std.text.from_utf8_slice(raw.view_of()) catch {
-        std.Malformed { .. } => fail Errno { code: EILSEQ },
-    }
-    walk(st.ns, base, rel)?
+    walk(st.ns, base, text_at(mem, ptr, len)?, last)?
 }
 
-// `rel` resolved against `base`, as POSIX does: a `..` steps out of a
-// directory that must exist. vfs paths are lexical; without this check,
-// `mkdir a/../b` succeeds with no `a`.
-priv fn walk(ns: vfs.Namespace, base: str, rel: str) -> str needs { vfs.HostIo } fails { Errno, vfs.Error } {
-    let at = vfs.join(base, "")
+// The UTF-8 string at `ptr`.
+priv fn text_at(mem: wasm.Memory, ptr: u32, len: u32) -> str fails { Fault, Errno } {
+    let raw = load_bytes(mem, ptr, len)?
+    std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => fail Errno { code: EILSEQ },
+    }
+}
+
+priv fn last_of(lookupflags: u64) -> vfs.LastLink {
+    if lookupflags.to_u32() & LOOKUP_SYMLINK_FOLLOW != 0 { .Follow } else { .Keep }
+}
+
+// `rel` resolved against `base`, as POSIX does: links are followed and a
+// `..` steps out of a directory that must exist. vfs paths alone are
+// lexical; there, `mkdir a/../b` would succeed with no `a`.
+priv fn walk(ns: vfs.Namespace, base: str, rel: str, last: vfs.LastLink) -> str needs { vfs.HostIo } fails { vfs.Error } {
     if rel.starts_with("/") {
-        at = "/"
+        return ns.lookup(rel, last)?
     }
-    for part in rel.split("/") {
-        if part == ".." && ns.stat(at)?.kind != .Dir {
-            fail Errno { code: ENOTDIR }
-        }
-        at = vfs.join(at, part)
-    }
-    at
+    ns.lookup("$base/$rel", last)?
 }
 
 // ── Reads and writes ────────────────────────────────────────────────────
 
-priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.write(h, data.view_of())?
@@ -130,7 +134,7 @@ priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32
     SUCCESS
 }
 
-priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.pwrite(h, at, data.view_of())?
@@ -210,7 +214,7 @@ priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) fails { Fault
     store8(mut mem, at + 16, filetype(s.kind))?
     store64(mut mem, at + 24, s.nlink)?
     store64(mut mem, at + 32, s.size)?
-    store64(mut mem, at + 40, s.mtime_ns)?
+    store64(mut mem, at + 40, s.atime_ns)?
     store64(mut mem, at + 48, s.mtime_ns)?
     store64(mut mem, at + 56, s.mtime_ns)?
 }
@@ -221,7 +225,7 @@ priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 ne
     SUCCESS
 }
 
-priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { vfs.HostIo } fails { Errno, vfs.Error } {
+priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     st.ns.truncate(h, size)?
     SUCCESS
@@ -284,8 +288,8 @@ priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32,
 
 // ── Paths ───────────────────────────────────────────────────────────────
 
-priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
+priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     let oflags = a[4].to_u32()
     let rights = a[5]
     let fdflags = a[7].to_u32()
@@ -306,26 +310,84 @@ priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { 
 }
 
 priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     store_filestat(mut mem, a[4].to_u32(), st.ns.stat(path)?)?
     SUCCESS
 }
 
-priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
+priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     st.ns.mkdir(path)?
     SUCCESS
 }
 
-priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
+priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     st.ns.remove(path, what)?
     SUCCESS
 }
 
-priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let from = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
-    let to = path_at(st, mem, a[3].to_u32(), a[4].to_u32(), a[5].to_u32())?
+priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let from = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
+    let to = path_at(st, mem, a[3].to_u32(), a[4].to_u32(), a[5].to_u32(), .Keep)?
     st.ns.rename(from, to)?
     SUCCESS
+}
+
+// ── Links and times ─────────────────────────────────────────────────────
+
+// The target is stored as given; it is resolved when the link is followed.
+priv fn path_symlink(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let target = text_at(mem, a[0].to_u32(), a[1].to_u32())?
+    let path = path_at(st, mem, a[2].to_u32(), a[3].to_u32(), a[4].to_u32(), .Keep)?
+    st.ns.symlink(target, path)?
+    SUCCESS
+}
+
+// Cuts the target short to fit the buffer, as readlink(2) does.
+priv fn path_readlink(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
+    let target = st.ns.readlink(path)?
+    let n = std.num.min(target.len(), a[4])
+    store_bytes(mut mem, a[3].to_u32(), target[0..n])?
+    store32(mut mem, a[5].to_u32(), n.to_u32())?
+    SUCCESS
+}
+
+priv fn path_link(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let from = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
+    let to = path_at(st, mem, a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), .Keep)?
+    st.ns.link(from, to)?
+    SUCCESS
+}
+
+priv fn fd_set_times(mut st: State, a: [u64]) -> u32 needs { vfs.HostIo, std.sys.Clock } fails { Errno, vfs.Error } {
+    let h = handle_of(st, a[0].to_u32())?
+    st.ns.fset_times(h, times_of(a[1], a[2], a[3].to_u32())?)?
+    SUCCESS
+}
+
+priv fn path_set_times(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo, std.sys.Clock } fails { Fault, Errno, vfs.Error } {
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
+    st.ns.set_times(path, times_of(a[4], a[5], a[6].to_u32())?)?
+    SUCCESS
+}
+
+// Each time is kept, set to its argument, or set to now; asking for both
+// a value and now is EINVAL.
+priv fn times_of(atim: u64, mtim: u64, flags: u32) -> vfs.Times needs { std.sys.Clock } fails { Errno } {
+    vfs.Times {
+        atime: time_of(atim, flags & FST_ATIM != 0, flags & FST_ATIM_NOW != 0)?,
+        mtime: time_of(mtim, flags & FST_MTIM != 0, flags & FST_MTIM_NOW != 0)?,
+    }
+}
+
+priv fn time_of(v: u64, set: bool, now: bool) -> Option<u64> needs { std.sys.Clock } fails { Errno } {
+    if set && now {
+        fail Errno { code: EINVAL }
+    }
+    if now {
+        return .Some(std.sys.Clock.wall().ns.to_u64())
+    }
+    if set { .Some(v) } else { .None }
 }

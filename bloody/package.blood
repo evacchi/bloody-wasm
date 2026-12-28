@@ -1,0 +1,10 @@
+Package {
+    name: "bloody"
+    version: "0.1.0"
+    entry: "bloody.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Random]
+    deps: [
+        Dep { name: "wasm", caps: [] }
+        Dep { name: "wasip1", caps: [.Fs, .Stdio, .Clock, .Random] }
+    ]
+}

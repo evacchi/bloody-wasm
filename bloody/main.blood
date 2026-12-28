@@ -1,0 +1,84 @@
+namespace bloody
+
+// Runs a WASI preview1 program.
+//
+//   bloody [--env KEY=value]... FILE.wasm [ARGS...]
+//
+// The guest's argv[0] is FILE.wasm. Exits with the guest's `proc_exit` status.
+
+const ENV_FLAG: str = "--env"
+const EXIT_USAGE: u8 = 2
+const EXIT_FAILURE: u8 = 1
+const START: str = "_start"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let argv = std.os.args()
+    let env: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < argv.len() && argv[i] == ENV_FLAG {
+        env.push(argv[i + 1].clone())
+        i += 2
+    }
+    if i >= argv.len() {
+        std.sys.Stdio.eprintln("usage: bloody [--env KEY=value]... FILE.wasm [ARGS...]")
+        return EXIT_USAGE
+    }
+
+    let args: Vec<str> = []
+    for k in i..argv.len() {
+        args.push(argv[k].clone())
+    }
+    let path = args[0].clone()
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloody: cannot read $path")
+            return EXIT_FAILURE
+        }
+    }
+    let cfg = wasip1.Config { args, env }
+    run(bytes, move cfg)
+}
+
+priv fn fail_with(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody: $msg")
+    EXIT_FAILURE
+}
+
+// Loads, links against WASI, instantiates and runs `_start`.
+priv fn run(bytes: Vec<u8>, move cfg: wasip1.Config) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let c = try { wasm.load(bytes)? } catch {
+        wasm.DecodeError { why, at } => return fail_with("malformed module at $at: $why"),
+        wasm.ValidateError { why, at } => return fail_with("invalid module at $at: $why"),
+    }
+
+    let store = wasm.Store.new()
+    let wasi = wasip1.define(mut store)
+    let imports: Vec<wasm.Extern> = []
+    for imp in c.module.imports {
+        let found: Option<wasm.Extern> = if imp.module == wasip1.MODULE { wasi.lookup(imp.name.clone()) } else { .None }
+        let .Some(x) = found else {
+            return fail_with("unknown import ${imp.module}.${imp.name}")
+        }
+        imports.push(x)
+    }
+
+    provide { wasip1.Wasi(move cfg) } {
+        try {
+            let inst = store.instantiate(move c, imports)?
+            if store.export(inst, START) is .Some(.Func(f)) {
+                let _ = store.invoke(f, [])?
+            }
+            0
+        } catch {
+            wasm.LinkError { why } => fail_with("link: $why"),
+            wasm.Trap { why } => {
+                let t = wasm.Trap { why: why.clone() }
+                if wasip1.exit_status(t) is .Some(code) {
+                    code.to_u8()
+                } else {
+                    fail_with("trap: $why")
+                }
+            }
+        }
+    }
+}

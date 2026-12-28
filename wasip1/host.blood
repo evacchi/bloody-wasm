@@ -1,0 +1,190 @@
+namespace wasip1
+
+// WASI preview1 on top of `wasm.Host`. The core knows nothing of WASI:
+//
+//   guest ──call──▶ wasm interpreter ──Host.call(id, ..)──▶ wasip1.Wasi ──▶ std.sys.*
+//
+// `define` registers the imports in a store; providing `wasip1.Wasi` serves them.
+
+const STDIN: u32 = 0
+const STDOUT: u32 = 1
+const STDERR: u32 = 2
+const EXIT_PREFIX: str = "wasi exit "
+
+/// What a program sees of its host.
+pub struct Config {
+    pub args: Vec<str>
+    /// `KEY=value` entries.
+    pub env: Vec<str>
+}
+
+/// Registers every WASI function in `s`; returns them by import name.
+pub fn define(mut s: wasm.Store) -> Map<str, wasm.Extern> {
+    let out: Map<str, wasm.Extern> = Map.new()
+    for i in 0..FUNCS.len() {
+        let f = FUNCS[i]
+        out.insert(f.name(), s.add_host_func(f.ty(), i))
+    }
+    out
+}
+
+/// The exit status `proc_exit` asked for, if this trap is one.
+pub fn exit_status(t: wasm.Trap) -> Option<u32> {
+    if !t.why.starts_with(EXIT_PREFIX) {
+        return .None
+    }
+    let digits = t.why[EXIT_PREFIX.len()..]
+    let n = std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(n.to_u32())
+}
+
+/// Serves WASI imports registered by `define`.
+pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
+        if id >= FUNCS.len() {
+            fail wasm.trap("unknown WASI function $id")
+        }
+        let f = FUNCS[id]
+        if f == .ProcExit {
+            fail wasm.trap("$EXIT_PREFIX${arg32(args, 0)}")
+        }
+        let errno = try { dispatch(cfg, f, args, mut mem)? } catch {
+            Fault { .. } => EFAULT,
+        }
+        results.push(errno.to_u64())
+    }
+}
+
+priv fn arg32(args: [u64], i: u64) -> u32 { args[i].to_u32() }
+
+priv fn dispatch(cfg: Config, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault } {
+    match f {
+        .ArgsSizesGet => sizes(cfg.args, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .ArgsGet => strings(cfg.args, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .EnvironSizesGet => sizes(cfg.env, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .EnvironGet => strings(cfg.env, mut mem, arg32(a, 0), arg32(a, 1))?,
+        .ClockResGet => clock_res(mut mem, arg32(a, 0), arg32(a, 1))?,
+        .ClockTimeGet => clock_time(mut mem, arg32(a, 0), arg32(a, 2))?,
+        .RandomGet => random(mut mem, arg32(a, 0), arg32(a, 1))?,
+        .SchedYield => SUCCESS,
+        .FdWrite => fd_write(mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
+        .FdRead => fd_read(mut mem, arg32(a, 0), arg32(a, 1), arg32(a, 2), arg32(a, 3))?,
+        .FdFdstatGet => fdstat(mut mem, arg32(a, 0), arg32(a, 1))?,
+        .FdClose => if is_stdio(arg32(a, 0)) { SUCCESS } else { EBADF },
+        .FdSeek | .FdTell => if is_stdio(arg32(a, 0)) { ESPIPE } else { EBADF },
+        .FdPrestatGet | .FdPrestatDirName => EBADF,
+        _ => ENOSYS,
+    }
+}
+
+priv fn is_stdio(fd: u32) -> bool { fd <= STDERR }
+
+// ── args / environ ──────────────────────────────────────────────────────
+
+// Count and total NUL-terminated size of `xs`.
+priv fn sizes(xs: Vec<str>, mut mem: wasm.Memory, count_at: u32, size_at: u32) -> u32 fails { Fault } {
+    let total: u64 = 0
+    for x in xs {
+        total += x.len() + 1
+    }
+    store32(mut mem, count_at, xs.len().to_u32())?
+    store32(mut mem, size_at, total.to_u32())?
+    SUCCESS
+}
+
+// Writes `xs` NUL-terminated into `buf`, and a pointer to each into `ptrs`.
+priv fn strings(xs: Vec<str>, mut mem: wasm.Memory, ptrs: u32, buf: u32) -> u32 fails { Fault } {
+    let at = buf
+    for i in 0..xs.len() {
+        store32(mut mem, ptrs + 4 * i.to_u32(), at)?
+        store_bytes(mut mem, at, xs[i])?
+        at += xs[i].len().to_u32()
+        store8(mut mem, at, 0)?
+        at += 1
+    }
+    SUCCESS
+}
+
+// ── clocks and randomness ───────────────────────────────────────────────
+
+const CLOCK_RESOLUTION_NS: u64 = 1000
+
+priv fn clock_res(mut mem: wasm.Memory, id: u32, at: u32) -> u32 fails { Fault } {
+    if id > CLOCK_THREAD_CPUTIME {
+        return EINVAL
+    }
+    store64(mut mem, at, CLOCK_RESOLUTION_NS)?
+    SUCCESS
+}
+
+// CPU-time clocks read the monotonic clock: close enough for a single-threaded guest.
+priv fn clock_time(mut mem: wasm.Memory, id: u32, at: u32) -> u32 needs { std.sys.Clock } fails { Fault } {
+    let ns: u64 = if id == CLOCK_REALTIME {
+        std.sys.Clock.wall().ns.to_u64()
+    } else if id <= CLOCK_THREAD_CPUTIME {
+        std.sys.Clock.now()
+    } else {
+        return EINVAL
+    }
+    store64(mut mem, at, ns)?
+    SUCCESS
+}
+
+priv fn random(mut mem: wasm.Memory, buf: u32, len: u32) -> u32 needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(len.to_u64()) catch {
+        std.os.Errno { .. } => return EIO,
+    }
+    store_bytes(mut mem, buf, bytes)?
+    SUCCESS
+}
+
+// ── fds ─────────────────────────────────────────────────────────────────
+
+priv fn fd_write(mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, written_at: u32) -> u32 needs { std.sys.Stdio } fails { Fault } {
+    if fd != STDOUT && fd != STDERR {
+        return EBADF
+    }
+    let data = gather(mem, iovs, n)?
+    let ok = try {
+        if fd == STDOUT {
+            std.sys.Stdio.write_out(data)?
+        } else {
+            std.sys.Stdio.write_err_bytes(data)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        return EIO
+    }
+    store32(mut mem, written_at, data.len().to_u32())?
+    SUCCESS
+}
+
+priv fn fd_read(mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, read_at: u32) -> u32 needs { std.sys.Stdio } fails { Fault } {
+    if fd != STDIN {
+        return EBADF
+    }
+    let want = iov_len(mem, iovs, n)?
+    let data = std.bytes.Bytes.new()
+    let got = std.sys.Stdio.read_in_max(mut data, want) catch {
+        std.sys.IoError { .. } => return EIO,
+    }
+    let done = scatter(mut mem, iovs, n, data.view_of()[0..got])?
+    store32(mut mem, read_at, done.to_u32())?
+    SUCCESS
+}
+
+priv fn fdstat(mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault } {
+    if !is_stdio(fd) {
+        return EBADF
+    }
+    store8(mut mem, at, FILETYPE_CHARACTER_DEVICE)?
+    store16(mut mem, at + 2, 0)?
+    store64(mut mem, at + 8, RIGHTS_ALL)?
+    store64(mut mem, at + 16, RIGHTS_ALL)?
+    SUCCESS
+}

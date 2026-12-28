@@ -1,0 +1,89 @@
+namespace wasip1
+
+// Guest memory access: little-endian, bounds-checked. An out-of-bounds
+// pointer from the guest is `EFAULT`, not a trap.
+
+/// A guest pointer outside its memory.
+@derive(Copy, Show)
+pub struct Fault {}
+
+priv fn check(mem: wasm.Memory, at: u32, n: u64) fails { Fault } {
+    if !mem.fits(at.to_u64(), n) {
+        fail Fault {}
+    }
+}
+
+pub fn load32(mem: wasm.Memory, at: u32) -> u32 fails { Fault } {
+    check(mem, at, 4)?
+    mem.read(at.to_u64(), 4).to_u32()
+}
+
+pub fn store8(mut mem: wasm.Memory, at: u32, v: u8) fails { Fault } {
+    check(mem, at, 1)?
+    mem.write(at.to_u64(), 1, v.to_u64())
+}
+
+pub fn store16(mut mem: wasm.Memory, at: u32, v: u16) fails { Fault } {
+    check(mem, at, 2)?
+    mem.write(at.to_u64(), 2, v.to_u64())
+}
+
+pub fn store32(mut mem: wasm.Memory, at: u32, v: u32) fails { Fault } {
+    check(mem, at, 4)?
+    mem.write(at.to_u64(), 4, v.to_u64())
+}
+
+pub fn store64(mut mem: wasm.Memory, at: u32, v: u64) fails { Fault } {
+    check(mem, at, 8)?
+    mem.write(at.to_u64(), 8, v)
+}
+
+/// A copy of guest bytes `[at, at + n)`.
+pub fn load_bytes(mem: wasm.Memory, at: u32, n: u32) -> Vec<u8> fails { Fault } {
+    check(mem, at, n.to_u64())?
+    mem.view(at.to_u64(), n.to_u64()).to_vec()
+}
+
+pub fn store_bytes(mut mem: wasm.Memory, at: u32, src: [u8]) fails { Fault } {
+    check(mem, at, src.len())?
+    mem.copy_in(at.to_u64(), src)
+}
+
+/// Gathers the bytes an iovec array points at: `{ buf: u32, len: u32 }` × `n`.
+pub fn gather(mem: wasm.Memory, iovs: u32, n: u32) -> std.bytes.Bytes fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let at = iovs + i * IOVEC_SIZE
+        let buf = load32(mem, at)?
+        let len = load32(mem, at + 4)?
+        check(mem, buf, len.to_u64())?
+        out.push_bytes(mem.view(buf.to_u64(), len.to_u64()))
+    }
+    out
+}
+
+/// The total length of an iovec array.
+pub fn iov_len(mem: wasm.Memory, iovs: u32, n: u32) -> u64 fails { Fault } {
+    let total: u64 = 0
+    for i in 0..n {
+        total += load32(mem, iovs + i * IOVEC_SIZE + 4)?.to_u64()
+    }
+    total
+}
+
+/// Scatters `src` across an iovec array; returns the bytes written.
+pub fn scatter(mut mem: wasm.Memory, iovs: u32, n: u32, src: [u8]) -> u64 fails { Fault } {
+    let done: u64 = 0
+    for i in 0..n {
+        if done >= src.len() {
+            break
+        }
+        let at = iovs + i * IOVEC_SIZE
+        let buf = load32(mem, at)?
+        let len = load32(mem, at + 4)?.to_u64()
+        let k = std.num.min(len, src.len() - done)
+        store_bytes(mut mem, buf, src[done..done + k])?
+        done += k
+    }
+    done
+}

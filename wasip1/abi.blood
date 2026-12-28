@@ -1,0 +1,260 @@
+namespace wasip1
+
+// The `wasi_snapshot_preview1` ABI: function table, errno values, layouts.
+
+/// The import module name.
+pub const MODULE: str = "wasi_snapshot_preview1"
+
+/// Every WASI preview1 function. Its index is its host function id.
+@derive(Copy, Eq, Show)
+pub enum Func {
+    ArgsGet
+    ArgsSizesGet
+    EnvironGet
+    EnvironSizesGet
+    ClockResGet
+    ClockTimeGet
+    FdAdvise
+    FdAllocate
+    FdClose
+    FdDatasync
+    FdFdstatGet
+    FdFdstatSetFlags
+    FdFdstatSetRights
+    FdFilestatGet
+    FdFilestatSetSize
+    FdFilestatSetTimes
+    FdPread
+    FdPrestatGet
+    FdPrestatDirName
+    FdPwrite
+    FdRead
+    FdReaddir
+    FdRenumber
+    FdSeek
+    FdSync
+    FdTell
+    FdWrite
+    PathCreateDirectory
+    PathFilestatGet
+    PathFilestatSetTimes
+    PathLink
+    PathOpen
+    PathReadlink
+    PathRemoveDirectory
+    PathRename
+    PathSymlink
+    PathUnlinkFile
+    PollOneoff
+    ProcExit
+    ProcRaise
+    SchedYield
+    RandomGet
+    SockAccept
+    SockRecv
+    SockSend
+    SockShutdown
+}
+
+/// All functions, in id order.
+pub const FUNCS: [Func; 46] = [
+    Func.ArgsGet,
+    Func.ArgsSizesGet,
+    Func.EnvironGet,
+    Func.EnvironSizesGet,
+    Func.ClockResGet,
+    Func.ClockTimeGet,
+    Func.FdAdvise,
+    Func.FdAllocate,
+    Func.FdClose,
+    Func.FdDatasync,
+    Func.FdFdstatGet,
+    Func.FdFdstatSetFlags,
+    Func.FdFdstatSetRights,
+    Func.FdFilestatGet,
+    Func.FdFilestatSetSize,
+    Func.FdFilestatSetTimes,
+    Func.FdPread,
+    Func.FdPrestatGet,
+    Func.FdPrestatDirName,
+    Func.FdPwrite,
+    Func.FdRead,
+    Func.FdReaddir,
+    Func.FdRenumber,
+    Func.FdSeek,
+    Func.FdSync,
+    Func.FdTell,
+    Func.FdWrite,
+    Func.PathCreateDirectory,
+    Func.PathFilestatGet,
+    Func.PathFilestatSetTimes,
+    Func.PathLink,
+    Func.PathOpen,
+    Func.PathReadlink,
+    Func.PathRemoveDirectory,
+    Func.PathRename,
+    Func.PathSymlink,
+    Func.PathUnlinkFile,
+    Func.PollOneoff,
+    Func.ProcExit,
+    Func.ProcRaise,
+    Func.SchedYield,
+    Func.RandomGet,
+    Func.SockAccept,
+    Func.SockRecv,
+    Func.SockSend,
+    Func.SockShutdown,
+]
+
+/// The import name.
+pub fn Func.name(f: Func) -> str {
+    match f {
+        .ArgsGet => "args_get",
+        .ArgsSizesGet => "args_sizes_get",
+        .EnvironGet => "environ_get",
+        .EnvironSizesGet => "environ_sizes_get",
+        .ClockResGet => "clock_res_get",
+        .ClockTimeGet => "clock_time_get",
+        .FdAdvise => "fd_advise",
+        .FdAllocate => "fd_allocate",
+        .FdClose => "fd_close",
+        .FdDatasync => "fd_datasync",
+        .FdFdstatGet => "fd_fdstat_get",
+        .FdFdstatSetFlags => "fd_fdstat_set_flags",
+        .FdFdstatSetRights => "fd_fdstat_set_rights",
+        .FdFilestatGet => "fd_filestat_get",
+        .FdFilestatSetSize => "fd_filestat_set_size",
+        .FdFilestatSetTimes => "fd_filestat_set_times",
+        .FdPread => "fd_pread",
+        .FdPrestatGet => "fd_prestat_get",
+        .FdPrestatDirName => "fd_prestat_dir_name",
+        .FdPwrite => "fd_pwrite",
+        .FdRead => "fd_read",
+        .FdReaddir => "fd_readdir",
+        .FdRenumber => "fd_renumber",
+        .FdSeek => "fd_seek",
+        .FdSync => "fd_sync",
+        .FdTell => "fd_tell",
+        .FdWrite => "fd_write",
+        .PathCreateDirectory => "path_create_directory",
+        .PathFilestatGet => "path_filestat_get",
+        .PathFilestatSetTimes => "path_filestat_set_times",
+        .PathLink => "path_link",
+        .PathOpen => "path_open",
+        .PathReadlink => "path_readlink",
+        .PathRemoveDirectory => "path_remove_directory",
+        .PathRename => "path_rename",
+        .PathSymlink => "path_symlink",
+        .PathUnlinkFile => "path_unlink_file",
+        .PollOneoff => "poll_oneoff",
+        .ProcExit => "proc_exit",
+        .ProcRaise => "proc_raise",
+        .SchedYield => "sched_yield",
+        .RandomGet => "random_get",
+        .SockAccept => "sock_accept",
+        .SockRecv => "sock_recv",
+        .SockSend => "sock_send",
+        .SockShutdown => "sock_shutdown",
+    }
+}
+
+/// Parameter types: `i` is i32, `I` is i64. Every function but `proc_exit` returns an i32 errno.
+pub fn Func.params(f: Func) -> str {
+    match f {
+        .ArgsGet => "ii",
+        .ArgsSizesGet => "ii",
+        .EnvironGet => "ii",
+        .EnvironSizesGet => "ii",
+        .ClockResGet => "ii",
+        .ClockTimeGet => "iIi",
+        .FdAdvise => "iIIi",
+        .FdAllocate => "iII",
+        .FdClose => "i",
+        .FdDatasync => "i",
+        .FdFdstatGet => "ii",
+        .FdFdstatSetFlags => "ii",
+        .FdFdstatSetRights => "iII",
+        .FdFilestatGet => "ii",
+        .FdFilestatSetSize => "iI",
+        .FdFilestatSetTimes => "iIIi",
+        .FdPread => "iiiIi",
+        .FdPrestatGet => "ii",
+        .FdPrestatDirName => "iii",
+        .FdPwrite => "iiiIi",
+        .FdRead => "iiii",
+        .FdReaddir => "iiiIi",
+        .FdRenumber => "ii",
+        .FdSeek => "iIii",
+        .FdSync => "i",
+        .FdTell => "ii",
+        .FdWrite => "iiii",
+        .PathCreateDirectory => "iii",
+        .PathFilestatGet => "iiiii",
+        .PathFilestatSetTimes => "iiiiIIi",
+        .PathLink => "iiiiiii",
+        .PathOpen => "iiiiiIIii",
+        .PathReadlink => "iiiiii",
+        .PathRemoveDirectory => "iii",
+        .PathRename => "iiiiii",
+        .PathSymlink => "iiiii",
+        .PathUnlinkFile => "iii",
+        .PollOneoff => "iiii",
+        .ProcExit => "i",
+        .ProcRaise => "i",
+        .SchedYield => "",
+        .RandomGet => "ii",
+        .SockAccept => "iii",
+        .SockRecv => "iiiiii",
+        .SockSend => "iiiii",
+        .SockShutdown => "ii",
+    }
+}
+
+/// The Wasm type of `f`.
+pub fn Func.ty(f: Func) -> wasm.FuncType {
+    let params: Vec<wasm.ValType> = []
+    let p = f.params()
+    for i in 0..p.len() {
+        params.push(if p.byte(i) == 'I' { wasm.ValType.I64 } else { wasm.ValType.I32 })
+    }
+    let results: Vec<wasm.ValType> = if f == .ProcExit { [] } else { [wasm.ValType.I32] }
+    wasm.FuncType { params, results }
+}
+
+// errno values.
+pub const SUCCESS: u32 = 0
+pub const EACCES: u32 = 2
+pub const EBADF: u32 = 8
+pub const EEXIST: u32 = 20
+pub const EFAULT: u32 = 21
+pub const EINVAL: u32 = 28
+pub const EIO: u32 = 29
+pub const EISDIR: u32 = 31
+pub const ENOENT: u32 = 44
+pub const ENOSYS: u32 = 52
+pub const ENOTDIR: u32 = 54
+pub const ENOTEMPTY: u32 = 55
+pub const ESPIPE: u32 = 70
+pub const ENOTCAPABLE: u32 = 76
+
+// Clock ids.
+pub const CLOCK_REALTIME: u32 = 0
+pub const CLOCK_MONOTONIC: u32 = 1
+pub const CLOCK_PROCESS_CPUTIME: u32 = 2
+pub const CLOCK_THREAD_CPUTIME: u32 = 3
+
+// File types.
+pub const FILETYPE_UNKNOWN: u8 = 0
+pub const FILETYPE_CHARACTER_DEVICE: u8 = 2
+pub const FILETYPE_DIRECTORY: u8 = 3
+pub const FILETYPE_REGULAR_FILE: u8 = 4
+
+/// Every right: this host doesn't restrict by rights.
+pub const RIGHTS_ALL: u64 = 0x1fff_ffff
+
+// `ciovec`/`iovec`: { buf: u32, len: u32 }.
+pub const IOVEC_SIZE: u32 = 8
+// `fdstat`: { filetype: u8 @0, flags: u16 @2, rights_base: u64 @8, rights_inheriting: u64 @16 }.
+pub const FDSTAT_SIZE: u32 = 24
+// `prestat`: { tag: u8 @0 (0 = dir), name_len: u32 @4 }.
+pub const PRESTAT_DIR: u8 = 0

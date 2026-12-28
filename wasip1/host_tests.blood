@@ -1,0 +1,39 @@
+namespace wasip1
+
+// testdata/wasi/print_args.wasm: writes its argv buffer to stdout, NUL-terminated strings.
+const PRINT_ARGS: [u8; 219] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x12\x03\x60\x02\x7f\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x60\x00\x00\x02\x6d\x03\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x08\x61\x72\x67\x73\x5f\x67\x65\x74\x00\x00\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x0e\x61\x72\x67\x73\x5f\x73\x69\x7a\x65\x73\x5f\x67\x65\x74\x00\x00\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x08\x66\x64\x5f\x77\x72\x69\x74\x65\x00\x01\x03\x02\x01\x02\x05\x03\x01\x00\x01\x06\x0e\x02\x7f\x00\x41\x80\x08\x0b\x7f\x00\x41\x80\x80\x02\x0b\x07\x13\x02\x06\x6d\x65\x6d\x6f\x72\x79\x02\x00\x06\x5f\x73\x74\x61\x72\x74\x00\x03\x0a\x20\x01\x1e\x00\x23\x01\x41\x00\x10\x00\x1a\x23\x01\x23\x00\x41\x04\x6a\x10\x01\x1a\x41\x01\x23\x00\x41\x01\x23\x01\x10\x02\x1a\x0b"
+
+priv fn run_start(bytes: [u8], move cfg: Config) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
+    let c = wasm.load(bytes)?
+    let s = wasm.Store.new()
+    let wasi = define(mut s)
+    let imports: Vec<wasm.Extern> = []
+    for imp in c.module.imports {
+        let .Some(x) = wasi.lookup(imp.name.clone()) else {
+            fail wasm.LinkError { why: "unknown import ${imp.name}" }
+        }
+        imports.push(x)
+    }
+    provide { Wasi(move cfg) } {
+        let inst = s.instantiate(move c, imports)?
+        let .Some(.Func(f)) = s.export(inst, "_start") else {
+            fail wasm.trap("no _start")
+        }
+        let _ = s.invoke(f, [])?
+    }
+}
+
+test "print_args writes argv" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let cfg = Config { args: ["prog", "a", "bc"], env: [] }
+        run_start(PRINT_ARGS, move cfg)?
+        let want: Vec<u8> = b"prog\x00a\x00bc\x00"
+        assert std.sys.Stdio.Capture.stdout_bytes() == want
+    }
+}
+
+test "exit status round-trips" {
+    let t = wasm.trap("wasi exit 7")
+    assert exit_status(t) == .Some(7)
+    assert exit_status(wasm.trap("unreachable")) == .None
+}

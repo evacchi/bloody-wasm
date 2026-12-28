@@ -146,6 +146,11 @@ priv struct X64 {
     fuses: Vec<u64>
     weight: u64
     spills: u64
+    /// Slot uses, as on arm64: recorded by the dry run, asked by eviction.
+    reads: Reads
+    trace: Trace
+    pc: u64
+    block_end: u64
 }
 
 priv fn X64.new() -> X64 {
@@ -164,7 +169,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -495,10 +500,13 @@ priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { 
     entries
 }
 
+// As on arm64: a dry run, then the real run.
 priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> XLowered {
+    let dry = xdry_run(code, f, batch, native)
     let a = X64.new()
-    let homes = xpick_homes(code, f, batch, native)
-    a.set_homes(homes)
+    a.set_homes(xpick_homes(dry, code, f))
+    a.reads = dry.reads
+    reads_rewind(mut a.reads)
     xlower_in(code, f, batch, native, mut a)
 }
 
@@ -519,10 +527,13 @@ priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
     a.reload()
 
     let target = targets(code, f)
+    let ends = block_ends(target, f)
     let depth = loop_depth(code, f)
     let op_at: Vec<u64> = []
     let pc = f.entry
     while pc < f.end {
+        a.pc = pc
+        a.block_end = ends[pc - f.entry]
         if target[pc - f.entry] {
             a.flush()
             a.forget()
@@ -863,7 +874,7 @@ priv fn X64.load_slot(mut a: X64, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into general register `rt` without popping it.
 priv fn X64.read(mut a: X64, sf: Sf, rt: u32, slot: u32) {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Gp)
     if a.const_of(s) is .Some(v) {
         if v <= 0xffff_ffff {
@@ -927,7 +938,7 @@ priv fn X64.cached(a: X64, slot: u32) -> Option<u64> {
 priv fn X64.claim(mut a: X64, slot: u32, c: Class) -> u64 {
     let free = a.free_reg(c) ?? {
         let v = a.victim_reg(c)
-        if a.dirty[v] {
+        if a.dirty[v] && !a.dead(a.held[v].to_u64(), a.pc) {
             a.write_back(v)
         }
         v
@@ -970,20 +981,46 @@ priv fn X64.free_reg(a: X64, c: Class) -> Option<u64> {
     .None
 }
 
-// The least recently used register of class `c` that the current op
-// doesn't read and no home owns. An op pins at most 3, so one is found.
-priv fn X64.victim_reg(a: X64, c: Class) -> u64 {
+// As on arm64: the register read again furthest ahead, or dead; among
+// those, a clean one, then the least recently used.
+priv fn X64.victim_reg(mut a: X64, c: Class) -> u64 {
     let (lo, hi) = xrange(c)
     let v = NO_ENTRY
+    let v_next = 0u64
     for i in lo..hi {
         if a.busy[i] || a.home[i] {
             continue
         }
-        if v == NO_ENTRY || a.used[i] < a.used[v] {
+        let slot = a.held[i].to_u64()
+        let next = if a.dead(slot, a.pc) { DEAD } else { a.next_read(slot) }
+        if v == NO_ENTRY || next > v_next || (next == v_next && a.evicts_first(i, v)) {
             v = i
+            v_next = next
         }
     }
     v
+}
+
+priv fn X64.evicts_first(a: X64, i: u64, than: u64) -> bool {
+    if a.dirty[i] != a.dirty[than] {
+        return !a.dirty[i]
+    }
+    a.used[i] < a.used[than]
+}
+
+// The dry run records; only the real run asks.
+priv fn X64.dead(mut a: X64, slot: u64, from: u64) -> bool {
+    if a.trace == .Record {
+        return false
+    }
+    reads_dead(mut a.reads, slot, a.pc, from)
+}
+
+priv fn X64.next_read(mut a: X64, slot: u64) -> u64 {
+    if a.trace == .Record {
+        return a.block_end
+    }
+    reads_next(mut a.reads, slot, a.pc, a.block_end)
 }
 
 // Ends an op: what it pinned was just used.
@@ -1001,7 +1038,7 @@ priv fn X64.unpin(mut a: X64) {
 /// The general register holding a slot, pinned for this op, loaded if
 /// needed; a 32-bit constant, or a value in an xmm, goes to `scratch`.
 priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Gp)
     if a.const_of(s) is .Some(v) {
         if v <= 0xffff_ffff {
@@ -1029,7 +1066,7 @@ priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
 /// The xmm holding a slot's float, as `src` does; `scratch` takes a
 /// constant or a value in a general register.
 priv fn X64.fsrc(mut a: X64, slot: u32, scratch: u32) -> u32 {
-    let s = a.resolve(slot)
+    let s = a.resolve_read(slot)
     a.count(s, .Fp)
     if a.const_of(s) is .Some(v) {
         a.mov_imm(XLINK, v)
@@ -1058,7 +1095,7 @@ priv fn X64.dst(mut a: X64, slot: u32) -> u32 { a.dst_in(slot, .Gp, .X) }
 priv fn X64.fdst(mut a: X64, slot: u32, sf: Sf) -> u32 { a.dst_in(slot, .Fp, sf) }
 
 priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
-    a.count(slot, c)
+    a.count_write(slot, c)
     a.drop_bound(slot)
     a.drop_alias(slot)
     a.copy_aliases(slot)
@@ -1084,6 +1121,9 @@ priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
 /// Writes dirty registers and constants back; they stay cached. Leaves
 /// flags and every scratch register but r10 alone.
 priv fn X64.flush(mut a: X64) {
+    if a.trace == .Record {
+        reads_flushed(mut a.reads, a.pc)
+    }
     a.settle()
     a.store_aliases()
     for i in 0..a.held.len() {
@@ -1174,7 +1214,7 @@ priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
     }
     for k in 0..n {
         // An aliased slot reads its local.
-        let src = a.resolve(from + k)
+        let src = a.resolve_read(from + k)
         if a.const_of(src) is .Some(v) {
             a.set_const(to + k, v)
             continue
@@ -1323,18 +1363,23 @@ priv fn X64.step(mut a: X64, pc: u64) {
 const XG_HOMES: u64 = 2
 const XF_HOMES: u64 = 6
 
-priv fn xpick_homes(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Vec<Home> {
+priv fn xpick_homes(dry: X64, code: [wasm.Op], f: wasm.JitFunc) -> Vec<Home> {
     let none: Vec<Home> = []
     if !has_loop(loop_depth(code, f)) {
         return none
     }
+    best_homes(dry.uses, dry.fuses, dry.spills, XG_HOMES, XF_HOMES)
+}
+
+priv fn xdry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> X64 {
     let a = X64.new()
     for _ in 0..f.locals {
         a.uses.push(0)
         a.fuses.push(0)
     }
+    a.trace = .Record
     let _ = xlower_in(code, f, batch, native, mut a)
-    best_homes(a.uses, a.fuses, a.spills, XG_HOMES, XF_HOMES)
+    a
 }
 
 priv fn X64.set_homes(mut a: X64, homes: [Home]) {
@@ -1353,8 +1398,22 @@ priv fn X64.set_homes(mut a: X64, homes: [Home]) {
     }
 }
 
+// A write counts as a use for homes, and is recorded as a write.
+priv fn X64.count_write(mut a: X64, slot: u32, c: Class) {
+    if a.trace == .Record {
+        reads_note(mut a.reads, slot.to_u64(), a.pc, .Write)
+    }
+    let t = a.trace
+    a.trace = .Off
+    a.count(slot, c)
+    a.trace = t
+}
+
 priv fn X64.count(mut a: X64, slot: u32, c: Class) {
     let k = slot.to_u64()
+    if a.trace == .Record {
+        reads_note(mut a.reads, k, a.pc, .Read)
+    }
     if k >= a.uses.len() {
         return
     }
@@ -2055,6 +2114,9 @@ priv fn X64.drop_bound(mut a: X64, slot: u32) {
 // As on arm64: local.get into a stack slot is deferred.
 
 priv fn X64.copy_op(mut a: X64, from: u32, to: u32) {
+    if a.rename(from, to) {
+        return
+    }
     let local = a.resolve(from)
     if to < a.stack || local >= a.stack || to == local || a.const_of(local).is_some() {
         a.copy_slots(from, to, 1)
@@ -2065,6 +2127,14 @@ priv fn X64.copy_op(mut a: X64, from: u32, to: u32) {
     a.copy_aliases(to)
     a.uncache(to)
     a.aliases.push(Alias { temp: to, local })
+}
+
+// `resolve` for a read; the dry run records the slot itself too.
+priv fn X64.resolve_read(mut a: X64, slot: u32) -> u32 {
+    if a.trace == .Record {
+        reads_note(mut a.reads, slot.to_u64(), a.pc, .Read)
+    }
+    a.resolve(slot)
 }
 
 priv fn X64.resolve(a: X64, slot: u32) -> u32 {
@@ -2113,6 +2183,9 @@ priv fn X64.store_aliases(mut a: X64) {
 
 // The value of `from` into `to`'s frame slot; only movs: flags survive.
 priv fn X64.store_slot(mut a: X64, from: u32, to: u32) {
+    if a.trace == .Record {
+        reads_note(mut a.reads, from.to_u64(), a.pc, .Read)
+    }
     if a.cached(from) is .Some(i) {
         if xclass(i) == .Gp {
             a.store(.X, XFRAME, slot_at(to), xreg(i))
@@ -2124,6 +2197,43 @@ priv fn X64.store_slot(mut a: X64, from: u32, to: u32) {
     }
     a.load(.X, XLINK, XFRAME, slot_at(from))
     a.store(.X, XFRAME, slot_at(to), XLINK)
+}
+
+// As on arm64: local.set/tee of a stack slot in a register gives the
+// register to the local.
+priv fn X64.rename(mut a: X64, from: u32, to: u32) -> bool {
+    if to >= a.stack || from < a.stack || a.resolve(from) != from {
+        return false
+    }
+    if a.home_of(to).is_some() {
+        return false
+    }
+    let i = a.cached(from) ?? {
+        return false
+    }
+    if a.home[i] {
+        return false
+    }
+    a.count(from, xclass(i))
+    a.count_write(to, xclass(i))
+
+    // The local's old value goes: its stack copies first.
+    a.drop_bound(to)
+    a.copy_aliases(to)
+    a.drop_const(to)
+    if a.cached(to) is .Some(j) {
+        a.held[j] = NO_SLOT
+        a.dirty[j] = false
+    }
+
+    // A local.set's stack slot is dead: no alias.
+    a.drop_bound(from)
+    a.held[i] = to
+    a.dirty[i] = true
+    if !a.dead(from.to_u64(), a.pc + 1) {
+        a.aliases.push(Alias { temp: from, local: to })
+    }
+    true
 }
 
 // ── Bulk memory ─────────────────────────────────────────────────────────

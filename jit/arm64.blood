@@ -76,10 +76,22 @@ priv struct Fix {
 priv struct Asm {
     words: Vec<u32>
     fixes: Vec<Fix>
+    /// The slot each cache register holds, or `NO_SLOT`; see `Asm.load`.
+    held: Vec<u32>
+    /// Whether it differs from memory.
+    dirty: Vec<bool>
+    /// Next register to evict.
+    victim: u64
 }
 
 priv fn Asm.new() -> Asm {
-    Asm { words: [], fixes: [] }
+    let held: Vec<u32> = []
+    let dirty: Vec<bool> = []
+    for _ in CACHE_REGS {
+        held.push(NO_SLOT)
+        dirty.push(false)
+    }
+    Asm { words: [], fixes: [], held, dirty, victim: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -489,13 +501,19 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
     a.cmp(.X, T0, LIMIT)
     a.b_cond(HI, .Trap(wasm.JIT_STACK))
     for k in f.params..f.locals {
-        a.store(ZR, k)
+        a.mem_store(ZR, k)
     }
 
     // Ops. Data ops after a `VShuffle` get no code but keep their index.
+    // At a branch target, the cache starts empty: a branch flushes it first.
+    let target = targets(code, f)
     let op_at: Vec<u64> = []
     let pc = f.entry
     while pc < f.end {
+        if target[pc - f.entry] {
+            a.flush()
+            a.forget()
+        }
         let at = a.here()
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
@@ -579,22 +597,29 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
     match code[pc] {
         // Control.
         .Unreachable => a.b(.Trap(wasm.JIT_UNREACHABLE)),
-        .Jump(t) => a.b(.Op(t.to_u64())),
+        .Jump(t) => {
+            a.flush()
+            a.b(.Op(t.to_u64()))
+        }
         .Br(b) => {
             a.copy_slots(b.from, b.to, b.n)
+            a.flush()
             a.b(.Op(b.target.to_u64()))
         }
         .BrIf { cond, target } => {
             a.load(.W, T0, cond)
+            a.flush()
             a.cbnz(.W, T0, .Op(target.to_u64()))
         }
         .BrIfNot { cond, target } => {
             a.load(.W, T0, cond)
+            a.flush()
             a.cbz(.W, T0, .Op(target.to_u64()))
         }
         .BrTable { idx, count } => a.br_table(pc, idx, count),
         .Return { from, n } => {
             a.copy_slots(from, 0, n)
+            a.flush()
             a.add_imm(.X, DEPTH, DEPTH, 1)
             a.pop8(LINK, SHADOW)
             a.br(LINK)
@@ -833,8 +858,104 @@ priv fn Asm.slot_addr(mut a: Asm, rd: u32, slot: u32) {
     a.add_lsl(rd, FRAME, rd, SLOT_SHIFT)
 }
 
+// ── Register cache ──────────────────────────────────────────────────────
+//
+// Slots stay in registers within straight-line code: a result is kept in a
+// register (dirty) instead of stored, and a later read is a register move.
+//   I32Add d=4 ...; I32Mul a=4 ...   ─▶   add w9, ...; mov x1, x9
+//                                         mov w9, w1;  mul ...
+// Memory is brought up to date (flush) before branches, calls and exits;
+// the cache is emptied (forget) at branch targets and after calls and exits,
+// where the slots may have changed. Traps skip the flush: they end the frame.
+
+/// x0 carries exit codes; x9-x11, x16, x17 are scratch; x18 is the platform's.
+const CACHE_REGS: [u32; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
+const NO_SLOT: u32 = 0xffff_ffff
+
 /// Loads a slot; a `.W` load zero-extends its low half.
 priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
+    let i = a.cached(slot) ?? {
+        let j = a.claim(slot)
+        a.mem_load(.X, CACHE_REGS[j], slot)
+        j
+    }
+    a.mov(sf, rt, CACHE_REGS[i])
+}
+
+/// Stores `rt` to a slot, in its cache register.
+priv fn Asm.store(mut a: Asm, rt: u32, slot: u32) {
+    let i = a.cached(slot) ?? a.claim(slot)
+    a.mov(.X, CACHE_REGS[i], rt)
+    a.dirty[i] = true
+}
+
+priv fn Asm.cached(a: Asm, slot: u32) -> Option<u64> {
+    for i in 0..a.held.len() {
+        if a.held[i] == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// A register for `slot`: a free one, or the next victim, written back if dirty.
+priv fn Asm.claim(mut a: Asm, slot: u32) -> u64 {
+    let free = a.cached(NO_SLOT) ?? {
+        let v = a.victim
+        a.victim = (v + 1) % a.held.len()
+        if a.dirty[v] {
+            a.mem_store(CACHE_REGS[v], a.held[v])
+        }
+        v
+    }
+    a.held[free] = slot
+    a.dirty[free] = false
+    free
+}
+
+/// Writes dirty registers back; they stay cached.
+priv fn Asm.flush(mut a: Asm) {
+    for i in 0..a.held.len() {
+        if a.dirty[i] {
+            a.mem_store(CACHE_REGS[i], a.held[i])
+            a.dirty[i] = false
+        }
+    }
+}
+
+/// Empties the cache. Flush first, unless memory is already current.
+priv fn Asm.forget(mut a: Asm) {
+    for i in 0..a.held.len() {
+        a.held[i] = NO_SLOT
+        a.dirty[i] = false
+    }
+}
+
+/// Which ops of `f` a branch can reach, by `pc - f.entry`.
+priv fn targets(code: [wasm.Op], f: wasm.JitFunc) -> Vec<bool> {
+    let t: Vec<bool> = []
+    for _ in f.entry..f.end {
+        t.push(false)
+    }
+    for pc in f.entry..f.end {
+        match code[pc] {
+            .Jump(x) => t[x.to_u64() - f.entry] = true,
+            .Br(b) => t[b.target.to_u64() - f.entry] = true,
+            .BrIf { target, .. } => t[target.to_u64() - f.entry] = true,
+            .BrIfNot { target, .. } => t[target.to_u64() - f.entry] = true,
+            .BrTable { count, .. } => {
+                for k in 0..count.to_u64() + 1 {
+                    t[pc + 1 + k - f.entry] = true
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// Loads a slot from memory; a `.W` load zero-extends its low half.
+priv fn Asm.mem_load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
     if sf == .X && slot <= IMM12_MAX {
         a.ldr_x(rt, FRAME, slot)
         return
@@ -851,7 +972,7 @@ priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
     }
 }
 
-priv fn Asm.store(mut a: Asm, rt: u32, slot: u32) {
+priv fn Asm.mem_store(mut a: Asm, rt: u32, slot: u32) {
     if slot <= IMM12_MAX {
         a.str_x(rt, FRAME, slot)
         return
@@ -894,6 +1015,7 @@ priv fn Asm.global_addr(mut a: Asm, g: u32) {
 //   adr x10, table; add x10, x10, w9, uxtw #2; br x10; table: b L0; b L1; ...
 priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
     a.load(.W, T0, idx)
+    a.flush()
     a.mov_imm(T1, count.to_u64())
     a.cmp(.W, T0, T1)
     a.csel(.W, T0, T0, T1, LO)
@@ -908,6 +1030,8 @@ priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
 // Calls a function in this batch: pushes the return address on the shadow
 // stack and moves the frame to slot `base`; its `Return` pops back here.
 priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
+    a.flush()
+    a.forget()
     let ret = a.adr_ahead(LINK)
     a.push8(LINK, SHADOW)
     a.frame_by(base, .Add)
@@ -957,6 +1081,8 @@ priv fn Asm.frame_by(mut a: Asm, base: u32, m: Move) {
 
 // Exits with `code` about op `pc`; Blood resumes right after.
 priv fn Asm.exit(mut a: Asm, code: u32, pc: u64) {
+    a.flush()
+    a.forget()
     a.mov_imm(T0, pc)
     a.str_x(T0, CTX, wasm.JIT_CTX_PC.to_u32())
     let resume = a.adr_ahead(RESUME)

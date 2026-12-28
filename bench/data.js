@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798490310619,
+  "lastUpdate": 1798490395639,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -2042,6 +2042,126 @@ window.BENCHMARK_DATA = {
             "value": 1.606,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.6"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "602ab267788f7f7515edc869891a486549dae5da",
+          "message": "Rename registers on local.set and drop dead values\n\nlocal.set and local.tee copied the stack slot's register into the\nlocal's: one value held two registers, and the copy forced evictions.\nThe register now becomes the local's, and the stack slot an alias of\nit when a tee keeps it live.\n\nThe dry run records writes and flushes besides reads, so a value\nwritten again before any read or flush is dead: eviction drops it\nwithout a store. Reads through an alias also record the stack slot,\nor a tee's slot read later would look dead; a test covers that.\n\nThe dry run's read cursors are now rewound for the real run; they were\nleft at the end, so next-use eviction saw no reads.\n\nkeccak 3.4 -> 2.5 ms (wazero 2.0), seqhash 1940 -> 1840 ms.",
+          "timestamp": "2026-12-28T21:36:14+01:00",
+          "tree_id": "59dec2a9ab8a784ca68bd0c60015d0b6cde9db05",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/602ab267788f7f7515edc869891a486549dae5da"
+        },
+        "date": 1798490394152,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 127.32,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 127.3, 127.3, 127.4"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 341.121,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 341.0, 341.1, 341.4"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 3043.78,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3043.1, 3043.8, 3044.3"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1107.081,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1106.8, 1107.1, 1107.2"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 1.739,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.7, 1.7, 1.7"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 908.962,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 908.4, 909.0, 909.2"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 3.429,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3.4, 3.4, 3.4"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 160.631,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 160.6, 160.6, 160.7"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 16.431,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 16.4, 16.4, 16.4"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 522.174,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 521.3, 522.2, 528.0"
+          },
+          {
+            "name": "shootout-random",
+            "value": 149.668,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 149.7, 149.7, 149.7"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 2629.236,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2628.8, 2629.2, 2630.3"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 300.26,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 300.0, 300.3, 300.5"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 46.072,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 45.1, 46.1, 46.2"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.006,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.0, 1.0, 1.0"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 1.401,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
           }
         ]
       }

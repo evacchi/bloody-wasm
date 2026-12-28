@@ -1,0 +1,16 @@
+namespace hostfs
+
+/// Real host directories for `vfs.Source.Host` binds.
+pub layer hostfs.Live: vfs.HostIo needs { std.os.Libc, std.sys.Fs } {
+    fn stat(root: str, rel: str) -> vfs.Stat fails { vfs.Error } { stat(root, rel)? }
+    fn open(root: str, rel: str, o: vfs.OpenOptions) -> Option<i32> fails { vfs.Error } { open(root, rel, o)? }
+    fn read_dir(root: str, rel: str) -> Vec<vfs.DirEntry> fails { vfs.Error } { read_dir(root, rel)? }
+    fn mkdir(root: str, rel: str) fails { vfs.Error } { mkdir(root, rel)? }
+    fn remove(root: str, rel: str, what: vfs.RemoveKind) fails { vfs.Error } { remove(root, rel, what)? }
+    fn rename(root: str, from: str, to: str) fails { vfs.Error } { rename(root, from, to)? }
+    fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { vfs.Error } { fd_read_at(raw, at, n)? }
+    fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { vfs.Error } { fd_write_at(raw, at, bytes)? }
+    fn size(raw: i32) -> u64 fails { vfs.Error } { fd_size(raw)? }
+    fn truncate(raw: i32, len: u64) fails { vfs.Error } { fd_truncate(raw, len)? }
+    fn close(raw: i32) { fd_close(raw) }
+}

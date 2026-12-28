@@ -2,13 +2,13 @@ namespace vfs
 
 const RW_CREATE: OpenOptions = OpenOptions { write: true, create: true }
 
-priv fn put(mut ns: Namespace, path: str, data: [u8]) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+priv fn put(mut ns: Namespace, path: str, data: [u8]) needs { HostIo, std.sys.Stdio } fails { Error } {
     let h = ns.open(path, RW_CREATE)?
     let _ = ns.write(h, data)?
     ns.close(h)?
 }
 
-priv fn get(mut ns: Namespace, path: str) -> Vec<u8> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+priv fn get(mut ns: Namespace, path: str) -> Vec<u8> needs { HostIo, std.sys.Stdio } fails { Error } {
     let h = ns.open(path, OpenOptions {})?
     let data = ns.read(h, 1 << 20)?
     ns.close(h)?
@@ -25,7 +25,7 @@ priv fn names(es: Vec<DirEntry>) -> Vec<str> {
 }
 
 test "ramfs write, read, seek" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         ns.mkdir("/tmp")?
         put(mut ns, "/tmp/a", b"hello")?
@@ -41,7 +41,7 @@ test "ramfs write, read, seek" {
 }
 
 test "ramfs errors" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         let missing = try ns.open("/nope", OpenOptions {})
         assert missing is .Err(Error { kind: .NotFound, .. })
@@ -60,7 +60,7 @@ test "ramfs errors" {
 }
 
 test "handle survives unlink" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/f", b"keep")?
         let h = ns.open("/f", OpenOptions {})?
@@ -72,7 +72,7 @@ test "handle survives unlink" {
 }
 
 test "handles reuse lowest slot" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/f", b"")?
         let a = ns.open("/f", OpenOptions {})?
@@ -86,7 +86,7 @@ test "handles reuse lowest slot" {
 }
 
 test "bind replaces and shows mount points" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         put(mut ns, "/x", b"root")?
         ns.bind(.RamFs, "/mnt")?
@@ -106,7 +106,7 @@ test "bind replaces and shows mount points" {
 }
 
 test "bind a path aliases a directory" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
         ns.mkdir("/src")?
         put(mut ns, "/src/f", b"shared")?
@@ -118,7 +118,7 @@ test "bind a path aliases a directory" {
 }
 
 test "cons maps to stdio" {
-    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Capture } {
+    provide { HostIo.None, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("in")
         let ns = Namespace.new()
         ns.bind(.Cons, "/dev")?
@@ -135,52 +135,10 @@ test "cons maps to stdio" {
     }
 }
 
-test "hostfs is confined to its root" {
-    provide { std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
-        let base = ".blood/vfs-hostfs-test"
-        let _ = try std.sys.Fs.remove_tree(base)
-        std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
-        std.sys.write_text(std.path.join(base, "sub/f"), "host")?
-
+test "host bind needs a host layer" {
+    provide { HostIo.None, std.sys.Stdio.Null } {
         let ns = Namespace.new()
-        ns.bind(.Host(std.path.join(base, "sub")), "/data")?
-        assert get(mut ns, "/data/f")? == b"host".to_vec()
-
-        // `..` never climbs above the bound directory: "../f" is "<root>/f".
-        std.sys.write_text(std.path.join(base, "f"), "outside")?
-        assert HostFs.new(std.path.join(base, "sub"), 1).stat("../../f")?.size == 4
-
-        put(mut ns, "/data/g", b"guest")?
-        assert std.sys.Fs.read_text(std.path.join(base, "sub/g"))? == "guest"
-        assert names(ns.read_dir("/data")?) == ["f", "g"]
-
-        let _ = try std.sys.Fs.remove_tree(base)
-    }
-}
-
-
-test "hostfs refuses symlinks out of its root" {
-    let base = ".blood/vfs-symlink-test"
-    provide { std.sys.SystemFs, std.os.Libc } {
-        let _ = try std.sys.Fs.remove_tree(base)
-        std.sys.Fs.make_dir_all(std.path.join(base, "sub/d"))?
-        std.sys.write_text(std.path.join(base, "secret"), "outside")?
-        std.os.symlink("../secret", std.path.join(base, "sub/link"))?
-        std.os.symlink("../..", std.path.join(base, "sub/d/up"))?
-    }
-
-    provide { std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
-        let ns = Namespace.new()
-        ns.bind(.Host(std.path.join(base, "sub")), "/data")?
-
-        // A leaf symlink, and one used as a directory on the way.
-        let leaf = try ns.open("/data/link", OpenOptions {})
-        assert leaf is .Err(_)
-        let mid = try ns.open("/data/d/up/secret", OpenOptions {})
-        assert mid is .Err(_)
-        let st = try ns.stat("/data/link")
-        assert !(st is .Ok(Stat { size: 7, .. }))
-
-        let _ = try std.sys.Fs.remove_tree(base)
+        let r = try ns.bind(.Host("/"), "/data")
+        assert r is .Err(Error { kind: .NotSupported, .. })
     }
 }

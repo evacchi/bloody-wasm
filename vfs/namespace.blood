@@ -85,7 +85,7 @@ priv fn Namespace.next_dev(ns: Namespace) -> u64 {
 }
 
 /// Binds `src` at `dst`, replacing any bind there.
-pub fn Namespace.bind(mut ns: Namespace, src: Source, dst: str) needs { std.os.Libc } fails { Error } {
+pub fn Namespace.bind(mut ns: Namespace, src: Source, dst: str) needs { HostIo } fails { Error } {
     let at = clean(dst)
     let m: Mount = match src {
         .RamFs => {
@@ -96,7 +96,11 @@ pub fn Namespace.bind(mut ns: Namespace, src: Source, dst: str) needs { std.os.L
         .Cons => Mount { at: at.clone(), backend: .Cons, root: "" },
         .Host(dir) => {
             let dev = ns.next_dev()
-            ns.hosts.push(HostFs.new(dir, dev))
+            let host = HostFs.new(dir, dev)
+            if host.stat("")?.kind != .Dir {
+                fail err(.NotDir, dir)
+            }
+            ns.hosts.push(host)
             Mount { at: at.clone(), backend: .Host((ns.hosts.len() - 1).to_u32()), root: "" }
         }
         .Path(p) => {
@@ -151,7 +155,7 @@ priv fn cons_stat(rel: str) -> Stat fails { Error } {
     Stat { kind, size: 0, ino: 1, dev: CONS_DEV, nlink: 1, mtime_ns: 0 }
 }
 
-pub fn Namespace.stat(ns: Namespace, path: str) -> Stat needs { std.os.Libc } fails { Error } {
+pub fn Namespace.stat(ns: Namespace, path: str) -> Stat needs { HostIo } fails { Error } {
     let (b, rel) = ns.resolve(clean(path))
     match b {
         .Mem(i) => {
@@ -163,7 +167,7 @@ pub fn Namespace.stat(ns: Namespace, path: str) -> Stat needs { std.os.Libc } fa
     }
 }
 
-pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { std.os.Libc } fails { Error } {
+pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { HostIo } fails { Error } {
     let p = clean(path)
     let (b, rel) = ns.resolve(p)
     let out: Vec<DirEntry> = match b {
@@ -195,7 +199,7 @@ pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { std
     out
 }
 
-pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { std.os.Libc } fails { Error } {
+pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { HostIo } fails { Error } {
     let (b, rel) = ns.resolve(clean(path))
     match b {
         .Mem(i) => ns.mems[i].mkdir(rel)?,
@@ -204,7 +208,7 @@ pub fn Namespace.mkdir(mut ns: Namespace, path: str) needs { std.os.Libc } fails
     }
 }
 
-pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { std.os.Libc } fails { Error } {
+pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { HostIo } fails { Error } {
     let p = clean(path)
     for m in ns.mounts {
         if m.at == p {
@@ -220,7 +224,7 @@ pub fn Namespace.remove(mut ns: Namespace, path: str, what: RemoveKind) needs { 
 }
 
 /// Renames within one bound filesystem.
-pub fn Namespace.rename(mut ns: Namespace, from: str, to: str) needs { std.os.Libc } fails { Error } {
+pub fn Namespace.rename(mut ns: Namespace, from: str, to: str) needs { HostIo } fails { Error } {
     let (fb, frel) = ns.resolve(clean(from))
     let (tb, trel) = ns.resolve(clean(to))
     if fb != tb {
@@ -255,7 +259,7 @@ priv fn Namespace.add_handle(mut ns: Namespace, move h: Handle) -> u32 {
 }
 
 /// Opens `path`; returns a handle.
-pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs { std.os.Libc } fails { Error } {
+pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs { HostIo } fails { Error } {
     let p = clean(path)
     let (b, rel) = ns.resolve(p)
     let h = Handle {
@@ -300,10 +304,10 @@ pub fn Namespace.open(mut ns: Namespace, path: str, o: OpenOptions) -> u32 needs
     ns.add_handle(move h)
 }
 
-pub fn Namespace.close(mut ns: Namespace, h: u32) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Namespace.close(mut ns: Namespace, h: u32) needs { HostIo } fails { Error } {
     let raw = ns.handle(h)?.raw
     if raw != NO_RAW {
-        host_close(raw)
+        HostIo.close(raw)
     }
     ns.handles[h].live = false
 }
@@ -313,7 +317,7 @@ pub fn Namespace.handle_path(ns: Namespace, h: u32) -> str fails { Error } {
     ns.handle(h)?.path.clone()
 }
 
-pub fn Namespace.fstat(ns: Namespace, h: u32) -> Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Namespace.fstat(ns: Namespace, h: u32) -> Stat needs { HostIo } fails { Error } {
     let x = ns.handle(h)?
     match x.backend {
         .Mem(i) => ns.mems[i].stat_node(x.node),
@@ -322,14 +326,14 @@ pub fn Namespace.fstat(ns: Namespace, h: u32) -> Stat needs { std.sys.Fs, std.os
                 return ns.hosts[i].stat(x.rel)?
             }
             let st = ns.hosts[i].stat(x.rel)?
-            Stat { size: host_size(x.raw)?, ..st }
+            Stat { size: HostIo.size(x.raw)?, ..st }
         }
         .Cons => cons_stat(x.rel)?,
     }
 }
 
 /// Reads up to `n` bytes at the handle's offset, advancing it.
-pub fn Namespace.read(mut ns: Namespace, h: u32, n: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+pub fn Namespace.read(mut ns: Namespace, h: u32, n: u64) -> Vec<u8> needs { HostIo, std.sys.Stdio } fails { Error } {
     let at = ns.handle(h)?.offset
     let data = ns.pread(h, at, n)?
     ns.handles[h].offset = at + data.len()
@@ -337,7 +341,7 @@ pub fn Namespace.read(mut ns: Namespace, h: u32, n: u64) -> Vec<u8> needs { std.
 }
 
 /// Writes at the handle's offset (or the end, when appending), advancing it.
-pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio } fails { Error } {
     let x = ns.handle(h)?
     let at = if x.append { ns.fstat(h)?.size } else { x.offset }
     let n = ns.pwrite(h, at, bytes)?
@@ -346,7 +350,7 @@ pub fn Namespace.write(mut ns: Namespace, h: u32, bytes: [u8]) -> u64 needs { st
 }
 
 /// Reads up to `n` bytes at `at`; devices ignore `at`.
-pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> needs { HostIo, std.sys.Stdio } fails { Error } {
     let x = ns.handle(h)?
     if !x.readable {
         fail err(.Denied, x.path)
@@ -356,7 +360,7 @@ pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> ne
     }
     match x.backend {
         .Mem(i) => ns.mems[i].read_at(x.node, at, n),
-        .Host(_) => host_read_at(x.raw, at, n)?,
+        .Host(_) => HostIo.read_at(x.raw, at, n)?,
         .Cons => {
             if x.dev != .Stdin {
                 fail err(.Denied, x.path)
@@ -369,7 +373,7 @@ pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> ne
 }
 
 /// Writes at `at`; devices ignore `at`.
-pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Error } {
+pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 needs { HostIo, std.sys.Stdio } fails { Error } {
     let x = ns.handle(h)?
     if !x.writable {
         fail err(.Denied, x.path)
@@ -385,7 +389,7 @@ pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 
             ns.mems[i].write_at(node, at, bytes)
             bytes.len()
         }
-        .Host(_) => host_write_at(raw, at, bytes)?,
+        .Host(_) => HostIo.write_at(raw, at, bytes)?,
         .Cons => {
             let r = if dev == .Stdout {
                 try std.sys.Stdio.write_out(bytes)
@@ -403,7 +407,7 @@ pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 
 }
 
 /// Moves the handle's offset; returns the new one.
-pub fn Namespace.seek(mut ns: Namespace, h: u32, delta: i64, whence: Whence) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Namespace.seek(mut ns: Namespace, h: u32, delta: i64, whence: Whence) -> u64 needs { HostIo } fails { Error } {
     let x = ns.handle(h)?
     if x.backend == .Cons {
         fail err(.NotSupported, x.path)
@@ -421,14 +425,14 @@ pub fn Namespace.seek(mut ns: Namespace, h: u32, delta: i64, whence: Whence) -> 
     target.to_u64()
 }
 
-pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { HostIo } fails { Error } {
     let x = ns.handle(h)?
     if !x.writable {
         fail err(.Denied, x.path)
     }
     match x.backend {
         .Mem(i) => ns.mems[i].truncate(x.node, len),
-        .Host(_) => host_truncate(x.raw, len)?,
+        .Host(_) => HostIo.truncate(x.raw, len)?,
         .Cons => fail err(.NotSupported, x.path),
     }
 }

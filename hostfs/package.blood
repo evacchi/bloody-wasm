@@ -1,0 +1,8 @@
+Package {
+    name: "hostfs"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio]
+    deps: [Dep { name: "vfs", caps: [.Stdio] }]
+    // std.os.Libc: openat and friends confine host mounts.
+    ffi: Ffi {}
+}

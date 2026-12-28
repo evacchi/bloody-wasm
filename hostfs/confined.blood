@@ -1,0 +1,285 @@
+namespace hostfs
+
+// Host directories, confined. Serves `vfs.HostIo` through `hostfs.Live`.
+//
+//   rel "a/b/c" ─▶ root ─openat(a, NOFOLLOW)─▶ a ─openat(b, NOFOLLOW)─▶ b ─op(c, NOFOLLOW)
+//
+// Every step goes through a directory fd and refuses symlinks, so neither
+// `..` (cleaned away first) nor a link inside the directory can reach out.
+// Only `root` itself is resolved by host path.
+
+// POSIX `st_mode` file type bits.
+const S_IFMT: u16 = 0o170000
+const S_IFDIR: u16 = 0o040000
+const S_IFREG: u16 = 0o100000
+const S_IFLNK: u16 = 0o120000
+
+const DIR_MODE: u32 = 0o755
+const FILE_MODE: u32 = 0o644
+const NO_FLAGS: i32 = 0
+
+/// The directory itself, as a leaf.
+const SELF: str = "."
+
+// A refused symlink (ELOOP) reads as `Denied`.
+priv fn from_errno(e: std.os.Errno, path: str) -> vfs.Error {
+    let c = e.code
+    let kind: vfs.ErrKind = if c == std.os.ENOENT {
+        .NotFound
+    } else if c == std.os.EEXIST {
+        .Exists
+    } else if c == std.os.ENOTDIR {
+        .NotDir
+    } else if c == std.os.EISDIR {
+        .IsDir
+    } else if c == std.os.ENOTEMPTY {
+        .NotEmpty
+    } else if c == std.os.EACCES || c == std.os.EPERM || c == std.os.EROFS || c == std.os.ELOOP {
+        .Denied
+    } else if c == std.os.EINVAL {
+        .Invalid
+    } else if c == std.os.EXDEV {
+        .CrossDevice
+    } else {
+        .Io
+    }
+    vfs.err(kind, path)
+}
+
+priv fn kind_of(k: std.sys.FileKind) -> vfs.Kind {
+    match k {
+        .Dir => .Dir,
+        .File | .Symlink => .File,
+        .Other => .Device,
+    }
+}
+
+// A symlink is reported as itself, never followed.
+priv fn kind_of_mode(mode: u16) -> vfs.Kind {
+    let t = mode & S_IFMT
+    if t == S_IFDIR {
+        return .Dir
+    }
+    if t == S_IFREG || t == S_IFLNK {
+        return .File
+    }
+    .Device
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    std.text.into_bytes(s.clone())
+}
+
+// The directory holding the last component of `rel`, and that component.
+// The root itself is (root, ".").
+priv fn walk(root: str, rel: str) -> (std.os.DirFd, str) needs { std.os.Libc } fails { vfs.Error } {
+    let cs = vfs.components(rel)
+    let dir = std.os.DirFd.open_dir(root) catch { e => fail from_errno(e, rel) }
+    if cs.is_empty() {
+        return (dir, SELF.clone())
+    }
+    for i in 0..cs.len() - 1 {
+        let next = try std.os.DirFd.open_dir_at_nofollow(dir, cs[i])
+        std.os.DirFd.close_quiet(move dir)
+        dir = match next {
+            .Ok(d) => d,
+            .Err(e) => fail from_errno(e, rel),
+        }
+    }
+    (dir, cs[cs.len() - 1].clone())
+}
+
+// The directory at `rel` itself.
+priv fn open_dir(root: str, rel: str) -> std.os.DirFd needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    if leaf == SELF {
+        return dir
+    }
+    let r = try std.os.DirFd.open_dir_at_nofollow(dir, leaf)
+    std.os.DirFd.close_quiet(move dir)
+    match r {
+        .Ok(d) => d,
+        .Err(e) => fail from_errno(e, rel),
+    }
+}
+
+priv fn lstat(root: str, rel: str) -> std.sys.CStat needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    let r = try std.os.DirFd.fstatat(dir, leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    std.os.DirFd.close_quiet(move dir)
+    match r {
+        .Ok(st) => st,
+        .Err(e) => fail from_errno(e, rel),
+    }
+}
+
+priv fn stat(root: str, rel: str) -> vfs.Stat needs { std.os.Libc } fails { vfs.Error } {
+    let st = lstat(root, rel)?
+    let mtime = std.sys.stat_mtime(st)
+    let ns = mtime.sec * 1_000_000_000 + mtime.nsec
+    vfs.Stat {
+        kind: kind_of_mode(std.sys.stat_mode(st)),
+        size: std.num.max(std.sys.stat_size(st), 0).to_u64(),
+        ino: std.sys.stat_ino(st),
+        dev: 0,
+        nlink: std.sys.stat_nlink(st),
+        mtime_ns: std.num.max(ns, 0).to_u64(),
+    }
+}
+
+// Host open flags for `o`; never follows a symlink.
+priv fn open_flags(o: vfs.OpenOptions) -> i32 {
+    let writes = o.write || o.append || o.truncate
+    let f = if writes && o.read { std.os.O_RDWR } else if writes { std.os.O_WRONLY } else { std.os.O_RDONLY }
+    f = f | std.os.o_nofollow() | std.os.O_CLOEXEC
+    if o.create {
+        f = f | std.os.O_CREAT
+    }
+    if o.create && o.exclusive {
+        f = f | std.os.O_EXCL
+    }
+    if o.truncate {
+        f = f | std.os.O_TRUNC
+    }
+    f
+}
+
+/// Opens a file; returns its raw host descriptor, or `.None` for a directory.
+priv fn open(root: str, rel: str, o: vfs.OpenOptions) -> Option<i32> needs { std.os.Libc } fails { vfs.Error } {
+    let existing = try { Option<vfs.Stat>.Some(stat(root, rel)?) } catch {
+        vfs.Error { kind: .NotFound, .. } => Option<vfs.Stat>.None,
+        e => fail e,
+    }
+
+    if existing is .Some(st) && st.kind == .Dir {
+        if o.write || o.truncate || (o.create && o.exclusive) {
+            fail vfs.err(.IsDir, rel)
+        }
+        return .None
+    }
+    if o.directory {
+        fail vfs.err(if existing.is_some() { vfs.ErrKind.NotDir } else { vfs.ErrKind.NotFound }, rel)
+    }
+
+    let (dir, leaf) = walk(root, rel)?
+    let r = try std.os.DirFd.open_at_bytes(dir, bytes_of(leaf).view_of(), open_flags(o), FILE_MODE)
+    std.os.DirFd.close_quiet(move dir)
+    match r {
+        .Ok(fd) => .Some(std.os.into_raw(move fd)),
+        .Err(e) => fail from_errno(e, rel),
+    }
+}
+
+// Each call borrows the raw descriptor as an `Fd`, then gives it back unclosed.
+
+priv fn fd_read_at(raw: i32, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { vfs.Error } {
+    let buf = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.read_at(fd, at, n, mut buf)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(got) => buf.view_of()[0..got].to_vec(),
+        .Err(e) => fail vfs.from_io(e),
+    }
+}
+
+priv fn fd_write_at(raw: i32, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { vfs.Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.write_at(fd, at, bytes)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => n,
+        .Err(e) => fail vfs.from_io(e),
+    }
+}
+
+priv fn fd_size(raw: i32) -> u64 needs { std.sys.Fs } fails { vfs.Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.size(fd)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => n,
+        .Err(e) => fail vfs.from_io(e),
+    }
+}
+
+priv fn fd_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { vfs.Error } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Fs.truncate(fd, len)
+    let _ = std.os.into_raw(move fd)
+    if r is .Err(e) {
+        fail vfs.from_io(e)
+    }
+}
+
+priv fn fd_close(raw: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn read_dir(root: str, rel: str) -> Vec<vfs.DirEntry> needs { std.os.Libc } fails { vfs.Error } {
+    let dir = open_dir(root, rel)?
+    let r = try std.os.DirFd.list_dir(dir)
+    std.os.DirFd.close_quiet(move dir)
+    let entries = match r {
+        .Ok(es) => es,
+        .Err(e) => fail from_errno(e, rel),
+    }
+    let out: Vec<vfs.DirEntry> = []
+    for e in entries {
+        out.push(vfs.DirEntry { name: e.name.clone(), kind: kind_of(e.kind), ino: 0 })
+    }
+    out
+}
+
+priv fn mkdir(root: str, rel: str) needs { std.os.Libc } fails { vfs.Error } {
+    let (dir, leaf) = walk(root, rel)?
+    if leaf == SELF {
+        std.os.DirFd.close_quiet(move dir)
+        fail vfs.err(.Exists, rel)
+    }
+    let r = try std.os.DirFd.mkdir_at_bytes(dir, bytes_of(leaf).view_of(), DIR_MODE)
+    std.os.DirFd.close_quiet(move dir)
+    if r is .Err(e) {
+        fail from_errno(e, rel)
+    }
+}
+
+priv fn remove(root: str, rel: str, what: vfs.RemoveKind) needs { std.os.Libc } fails { vfs.Error } {
+    let st = stat(root, rel)?
+    if what == .File && st.kind == .Dir {
+        fail vfs.err(.IsDir, rel)
+    }
+    if what == .Dir && st.kind != .Dir {
+        fail vfs.err(.NotDir, rel)
+    }
+    let flags = if what == .Dir { std.os.AT_REMOVEDIR } else { NO_FLAGS }
+    let (dir, leaf) = walk(root, rel)?
+    if leaf == SELF {
+        std.os.DirFd.close_quiet(move dir)
+        fail vfs.err(.Denied, rel)
+    }
+    let r = try std.os.DirFd.unlink_at(dir, leaf, flags)
+    std.os.DirFd.close_quiet(move dir)
+    if r is .Err(e) {
+        fail from_errno(e, rel)
+    }
+}
+
+priv fn rename(root: str, from: str, to: str) needs { std.os.Libc } fails { vfs.Error } {
+    let (fdir, fleaf) = walk(root, from)?
+    let dest = try walk(root, to)
+    match dest {
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move fdir)
+            fail e
+        }
+        .Ok((tdir, tleaf)) => {
+            let r = try std.os.DirFd.rename_at_bytes(fdir, bytes_of(fleaf).view_of(), tdir, bytes_of(tleaf).view_of())
+            std.os.DirFd.close_quiet(move fdir)
+            std.os.DirFd.close_quiet(move tdir)
+            if r is .Err(e) {
+                fail from_errno(e, to)
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+namespace bloody
+
+test "cat reads a ramfs file" {
+    let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("testdata/wasi/zig-cc/cat.wasm")? }
+    let c = wasm.load(bytes)?
+    let store = wasm.Store.new()
+    let imports = link(mut store, c)?
+    let cfg = provide { vfs.HostIo.None, std.sys.Stdio.Null } {
+        let ns = vfs.Namespace.new()
+        ns.bind(.Cons, DEV)?
+        let h = ns.open("/f", vfs.OpenOptions { write: true, create: true })?
+        let _ = ns.write(h, b"from ramfs")?
+        ns.close(h)?
+        wasip1.Config { args: ["cat", "/f"], env: [], ns, preopens: ["/"] }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasip1.Wasi(move cfg) } {
+        assert start(mut store, move c, imports) == 0
+        assert std.sys.Stdio.Capture.stdout_bytes() == b"from ramfs".to_vec()
+    }
+}

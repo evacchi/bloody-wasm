@@ -1,13 +1,43 @@
 namespace vfs
 
-// A host directory bound into the namespace, confined to it.
+// Host directories, behind a service so the core needs no host access.
 //
-//   rel "a/b/c" ─▶ root ─openat(a, NOFOLLOW)─▶ a ─openat(b, NOFOLLOW)─▶ b ─op(c, NOFOLLOW)
+//   Namespace ──▶ HostFs{root} ──▶ HostIo ──▶ HostIo.None  (default: refuses)
+//                                         └─▶ hostfs.Live  (real, confined)
 //
-// Every step goes through a directory fd and refuses symlinks, so neither
-// `..` (cleaned away first) nor a link inside the directory can reach out.
-// Only `root` itself is resolved by host path.
+// Raw descriptors (`i32`) belong to the layer; the namespace only passes them back.
 
+pub service HostIo default HostIo.None {
+    fn stat(root: str, rel: str) -> Stat fails { Error }
+    /// A raw descriptor, or `.None` for a directory.
+    fn open(root: str, rel: str, o: OpenOptions) -> Option<i32> fails { Error }
+    fn read_dir(root: str, rel: str) -> Vec<DirEntry> fails { Error }
+    fn mkdir(root: str, rel: str) fails { Error }
+    fn remove(root: str, rel: str, what: RemoveKind) fails { Error }
+    fn rename(root: str, from: str, to: str) fails { Error }
+    fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { Error }
+    fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { Error }
+    fn size(raw: i32) -> u64 fails { Error }
+    fn truncate(raw: i32, len: u64) fails { Error }
+    fn close(raw: i32)
+}
+
+/// No host access: every host bind fails `NotSupported`.
+pub layer HostIo.None: HostIo {
+    fn stat(root: str, rel: str) -> Stat fails { Error } { fail err(.NotSupported, root) }
+    fn open(root: str, rel: str, o: OpenOptions) -> Option<i32> fails { Error } { fail err(.NotSupported, root) }
+    fn read_dir(root: str, rel: str) -> Vec<DirEntry> fails { Error } { fail err(.NotSupported, root) }
+    fn mkdir(root: str, rel: str) fails { Error } { fail err(.NotSupported, root) }
+    fn remove(root: str, rel: str, what: RemoveKind) fails { Error } { fail err(.NotSupported, root) }
+    fn rename(root: str, from: str, to: str) fails { Error } { fail err(.NotSupported, root) }
+    fn read_at(raw: i32, at: u64, n: u64) -> Vec<u8> fails { Error } { fail err(.BadHandle, "") }
+    fn write_at(raw: i32, at: u64, bytes: [u8]) -> u64 fails { Error } { fail err(.BadHandle, "") }
+    fn size(raw: i32) -> u64 fails { Error } { fail err(.BadHandle, "") }
+    fn truncate(raw: i32, len: u64) fails { Error } { fail err(.BadHandle, "") }
+    fn close(raw: i32) {}
+}
+
+/// A bound host directory.
 pub struct HostFs {
     priv root: str
     priv dev: u64
@@ -17,18 +47,30 @@ pub fn HostFs.new(root: str, dev: u64) -> HostFs {
     HostFs { root: root.clone(), dev }
 }
 
-// POSIX `st_mode` file type bits.
-const S_IFMT: u16 = 0o170000
-const S_IFDIR: u16 = 0o040000
-const S_IFREG: u16 = 0o100000
-const S_IFLNK: u16 = 0o120000
+pub fn HostFs.stat(h: HostFs, rel: str) -> Stat needs { HostIo } fails { Error } {
+    let s = HostIo.stat(h.root, rel)?
+    Stat { dev: h.dev, ..s }
+}
 
-const DIR_MODE: u32 = 0o755
-const FILE_MODE: u32 = 0o644
-const NO_FLAGS: i32 = 0
+pub fn HostFs.open(h: HostFs, rel: str, o: OpenOptions) -> Option<i32> needs { HostIo } fails { Error } {
+    HostIo.open(h.root, rel, o)?
+}
 
-/// The directory itself, as a leaf.
-const SELF: str = "."
+pub fn HostFs.read_dir(h: HostFs, rel: str) -> Vec<DirEntry> needs { HostIo } fails { Error } {
+    HostIo.read_dir(h.root, rel)?
+}
+
+pub fn HostFs.mkdir(h: HostFs, rel: str) needs { HostIo } fails { Error } {
+    HostIo.mkdir(h.root, rel)?
+}
+
+pub fn HostFs.remove(h: HostFs, rel: str, what: RemoveKind) needs { HostIo } fails { Error } {
+    HostIo.remove(h.root, rel, what)?
+}
+
+pub fn HostFs.rename(h: HostFs, from: str, to: str) needs { HostIo } fails { Error } {
+    HostIo.rename(h.root, from, to)?
+}
 
 /// Maps a host failure to a VFS one.
 pub fn from_io(e: std.sys.IoError) -> Error {
@@ -45,265 +87,3 @@ pub fn from_io(e: std.sys.IoError) -> Error {
     Error { kind, path: e.path.clone() }
 }
 
-// A refused symlink (ELOOP) reads as `Denied`.
-priv fn from_errno(e: std.os.Errno, path: str) -> Error {
-    let c = e.code
-    let kind: ErrKind = if c == std.os.ENOENT {
-        .NotFound
-    } else if c == std.os.EEXIST {
-        .Exists
-    } else if c == std.os.ENOTDIR {
-        .NotDir
-    } else if c == std.os.EISDIR {
-        .IsDir
-    } else if c == std.os.ENOTEMPTY {
-        .NotEmpty
-    } else if c == std.os.EACCES || c == std.os.EPERM || c == std.os.EROFS || c == std.os.ELOOP {
-        .Denied
-    } else if c == std.os.EINVAL {
-        .Invalid
-    } else if c == std.os.EXDEV {
-        .CrossDevice
-    } else {
-        .Io
-    }
-    err(kind, path)
-}
-
-priv fn kind_of(k: std.sys.FileKind) -> Kind {
-    match k {
-        .Dir => .Dir,
-        .File | .Symlink => .File,
-        .Other => .Device,
-    }
-}
-
-// A symlink is reported as itself, never followed.
-priv fn kind_of_mode(mode: u16) -> Kind {
-    let t = mode & S_IFMT
-    if t == S_IFDIR {
-        return .Dir
-    }
-    if t == S_IFREG || t == S_IFLNK {
-        return .File
-    }
-    .Device
-}
-
-priv fn bytes_of(s: str) -> std.bytes.Bytes {
-    std.text.into_bytes(s.clone())
-}
-
-// The directory holding the last component of `rel`, and that component.
-// The root itself is (root, ".").
-priv fn HostFs.walk(h: HostFs, rel: str) -> (std.os.DirFd, str) needs { std.os.Libc } fails { Error } {
-    let cs = components(rel)
-    let dir = std.os.DirFd.open_dir(h.root) catch { e => fail from_errno(e, rel) }
-    if cs.is_empty() {
-        return (dir, SELF.clone())
-    }
-    for i in 0..cs.len() - 1 {
-        let next = try std.os.DirFd.open_dir_at_nofollow(dir, cs[i])
-        std.os.DirFd.close_quiet(move dir)
-        dir = match next {
-            .Ok(d) => d,
-            .Err(e) => fail from_errno(e, rel),
-        }
-    }
-    (dir, cs[cs.len() - 1].clone())
-}
-
-// The directory at `rel` itself.
-priv fn HostFs.open_dir(h: HostFs, rel: str) -> std.os.DirFd needs { std.os.Libc } fails { Error } {
-    let (dir, leaf) = h.walk(rel)?
-    if leaf == SELF {
-        return dir
-    }
-    let r = try std.os.DirFd.open_dir_at_nofollow(dir, leaf)
-    std.os.DirFd.close_quiet(move dir)
-    match r {
-        .Ok(d) => d,
-        .Err(e) => fail from_errno(e, rel),
-    }
-}
-
-priv fn HostFs.lstat(h: HostFs, rel: str) -> std.sys.CStat needs { std.os.Libc } fails { Error } {
-    let (dir, leaf) = h.walk(rel)?
-    let r = try std.os.DirFd.fstatat(dir, leaf, std.os.AT_SYMLINK_NOFOLLOW)
-    std.os.DirFd.close_quiet(move dir)
-    match r {
-        .Ok(st) => st,
-        .Err(e) => fail from_errno(e, rel),
-    }
-}
-
-pub fn HostFs.stat(h: HostFs, rel: str) -> Stat needs { std.os.Libc } fails { Error } {
-    let st = h.lstat(rel)?
-    let mtime = std.sys.stat_mtime(st)
-    let ns = mtime.sec * 1_000_000_000 + mtime.nsec
-    Stat {
-        kind: kind_of_mode(std.sys.stat_mode(st)),
-        size: std.num.max(std.sys.stat_size(st), 0).to_u64(),
-        ino: std.sys.stat_ino(st),
-        dev: h.dev,
-        nlink: std.sys.stat_nlink(st),
-        mtime_ns: std.num.max(ns, 0).to_u64(),
-    }
-}
-
-// Host open flags for `o`; never follows a symlink.
-priv fn open_flags(o: OpenOptions) -> i32 {
-    let writes = o.write || o.append || o.truncate
-    let f = if writes && o.read { std.os.O_RDWR } else if writes { std.os.O_WRONLY } else { std.os.O_RDONLY }
-    f = f | std.os.o_nofollow() | std.os.O_CLOEXEC
-    if o.create {
-        f = f | std.os.O_CREAT
-    }
-    if o.create && o.exclusive {
-        f = f | std.os.O_EXCL
-    }
-    if o.truncate {
-        f = f | std.os.O_TRUNC
-    }
-    f
-}
-
-/// Opens a file; returns its raw host descriptor, or `.None` for a directory.
-pub fn HostFs.open(h: HostFs, rel: str, o: OpenOptions) -> Option<i32> needs { std.os.Libc } fails { Error } {
-    let existing = try { Option<Stat>.Some(h.stat(rel)?) } catch {
-        Error { kind: .NotFound, .. } => Option<Stat>.None,
-        e => fail e,
-    }
-
-    if existing is .Some(st) && st.kind == .Dir {
-        if o.write || o.truncate || (o.create && o.exclusive) {
-            fail err(.IsDir, rel)
-        }
-        return .None
-    }
-    if o.directory {
-        fail err(if existing.is_some() { ErrKind.NotDir } else { ErrKind.NotFound }, rel)
-    }
-
-    let (dir, leaf) = h.walk(rel)?
-    let r = try std.os.DirFd.open_at_bytes(dir, bytes_of(leaf).view_of(), open_flags(o), FILE_MODE)
-    std.os.DirFd.close_quiet(move dir)
-    match r {
-        .Ok(fd) => .Some(std.os.into_raw(move fd)),
-        .Err(e) => fail from_errno(e, rel),
-    }
-}
-
-// Each call borrows the raw descriptor as an `Fd`, then gives it back unclosed.
-
-pub fn host_read_at(raw: i32, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let buf = std.bytes.Bytes.new()
-    let fd = std.os.from_raw(raw)
-    let r = try std.sys.Fs.read_at(fd, at, n, mut buf)
-    let _ = std.os.into_raw(move fd)
-    match r {
-        .Ok(got) => buf.view_of()[0..got].to_vec(),
-        .Err(e) => fail from_io(e),
-    }
-}
-
-pub fn host_write_at(raw: i32, at: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
-    let fd = std.os.from_raw(raw)
-    let r = try std.sys.Fs.write_at(fd, at, bytes)
-    let _ = std.os.into_raw(move fd)
-    match r {
-        .Ok(n) => n,
-        .Err(e) => fail from_io(e),
-    }
-}
-
-pub fn host_size(raw: i32) -> u64 needs { std.sys.Fs } fails { Error } {
-    let fd = std.os.from_raw(raw)
-    let r = try std.sys.Fs.size(fd)
-    let _ = std.os.into_raw(move fd)
-    match r {
-        .Ok(n) => n,
-        .Err(e) => fail from_io(e),
-    }
-}
-
-pub fn host_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
-    let fd = std.os.from_raw(raw)
-    let r = try std.sys.Fs.truncate(fd, len)
-    let _ = std.os.into_raw(move fd)
-    if r is .Err(e) {
-        fail from_io(e)
-    }
-}
-
-pub fn host_close(raw: i32) needs { std.sys.Fs } {
-    std.sys.Fs.close_quiet(std.os.from_raw(raw))
-}
-
-pub fn HostFs.read_dir(h: HostFs, rel: str) -> Vec<DirEntry> needs { std.os.Libc } fails { Error } {
-    let dir = h.open_dir(rel)?
-    let r = try std.os.DirFd.list_dir(dir)
-    std.os.DirFd.close_quiet(move dir)
-    let entries = match r {
-        .Ok(es) => es,
-        .Err(e) => fail from_errno(e, rel),
-    }
-    let out: Vec<DirEntry> = []
-    for e in entries {
-        out.push(DirEntry { name: e.name.clone(), kind: kind_of(e.kind), ino: 0 })
-    }
-    out
-}
-
-pub fn HostFs.mkdir(h: HostFs, rel: str) needs { std.os.Libc } fails { Error } {
-    let (dir, leaf) = h.walk(rel)?
-    if leaf == SELF {
-        std.os.DirFd.close_quiet(move dir)
-        fail err(.Exists, rel)
-    }
-    let r = try std.os.DirFd.mkdir_at_bytes(dir, bytes_of(leaf).view_of(), DIR_MODE)
-    std.os.DirFd.close_quiet(move dir)
-    if r is .Err(e) {
-        fail from_errno(e, rel)
-    }
-}
-
-pub fn HostFs.remove(h: HostFs, rel: str, what: RemoveKind) needs { std.os.Libc } fails { Error } {
-    let st = h.stat(rel)?
-    if what == .File && st.kind == .Dir {
-        fail err(.IsDir, rel)
-    }
-    if what == .Dir && st.kind != .Dir {
-        fail err(.NotDir, rel)
-    }
-    let flags = if what == .Dir { std.os.AT_REMOVEDIR } else { NO_FLAGS }
-    let (dir, leaf) = h.walk(rel)?
-    if leaf == SELF {
-        std.os.DirFd.close_quiet(move dir)
-        fail err(.Denied, rel)
-    }
-    let r = try std.os.DirFd.unlink_at(dir, leaf, flags)
-    std.os.DirFd.close_quiet(move dir)
-    if r is .Err(e) {
-        fail from_errno(e, rel)
-    }
-}
-
-pub fn HostFs.rename(h: HostFs, from: str, to: str) needs { std.os.Libc } fails { Error } {
-    let (fdir, fleaf) = h.walk(from)?
-    let dest = try h.walk(to)
-    match dest {
-        .Err(e) => {
-            std.os.DirFd.close_quiet(move fdir)
-            fail e
-        }
-        .Ok((tdir, tleaf)) => {
-            let r = try std.os.DirFd.rename_at_bytes(fdir, bytes_of(fleaf).view_of(), tdir, bytes_of(tleaf).view_of())
-            std.os.DirFd.close_quiet(move fdir)
-            std.os.DirFd.close_quiet(move tdir)
-            if r is .Err(e) {
-                fail from_errno(e, to)
-            }
-        }
-    }
-}

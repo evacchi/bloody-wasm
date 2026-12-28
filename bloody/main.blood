@@ -64,17 +64,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env,
     let imports = link(mut store, c) catch {
         wasm.LinkError { why } => return fail_with(why),
     }
-    let ns = build_ns(mounts) catch {
-        vfs.Error { kind, path } => return fail_with("mount $path: $kind"),
-    }
 
-    let cfg = wasip1.Config { args, env, ns, preopens: [ROOT.clone()] }
-    try {
-        provide { wasip1.Wasi(move cfg) } {
-            start(mut store, move c, imports)
+    provide { hostfs.Live } {
+        let ns = build_ns(mounts) catch {
+            vfs.Error { kind, path } => return fail_with("mount $path: $kind"),
         }
-    } catch {
-        vfs.Error { kind, path } => fail_with("stdio $path: $kind"),
+        let cfg = wasip1.Config { args, env, ns, preopens: [ROOT.clone()] }
+        try {
+            provide { wasip1.Wasi(move cfg) } {
+                start(mut store, move c, imports)
+            }
+        } catch {
+            vfs.Error { kind, path } => fail_with("stdio $path: $kind"),
+        }
     }
 }
 
@@ -87,10 +89,12 @@ priv fn parse_mount(s: str) -> Mount {
     Mount { host: parts[0].clone(), guest: parts[1].clone() }
 }
 
-priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { std.os.Libc } fails { vfs.Error } {
+priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { vfs.HostIo } fails { vfs.Error } {
     let ns = vfs.Namespace.new()
     for m in mounts {
-        ns.bind(.Host(m.host.clone()), m.guest)?
+        ns.bind(.Host(m.host.clone()), m.guest) catch {
+            vfs.Error { kind, .. } => fail vfs.err(kind, m.host),
+        }
     }
     ns.bind(.Cons, DEV)?
     ns

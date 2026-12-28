@@ -1,11 +1,9 @@
 Package {
     name: "wasip1"
     version: "0.1.0"
-    caps: [.Fs, .Stdio, .Clock, .Random]
+    caps: [.Stdio, .Clock, .Random]
     deps: [
         Dep { name: "wasm", caps: [] }
-        Dep { name: "vfs", caps: [.Fs, .Stdio], allow_ffi: true }
+        Dep { name: "vfs", caps: [.Stdio] }
     ]
-    // std.os.Libc, for vfs host mounts.
-    ffi: Ffi {}
 }

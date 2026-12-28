@@ -1,0 +1,75 @@
+namespace hostfs
+
+const RW_CREATE: vfs.OpenOptions = vfs.OpenOptions { write: true, create: true }
+
+priv fn put(mut ns: vfs.Namespace, path: str, data: [u8]) needs { vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
+    let h = ns.open(path, RW_CREATE)?
+    let _ = ns.write(h, data)?
+    ns.close(h)?
+}
+
+priv fn get(mut ns: vfs.Namespace, path: str) -> Vec<u8> needs { vfs.HostIo, std.sys.Stdio } fails { vfs.Error } {
+    let h = ns.open(path, vfs.OpenOptions {})?
+    let data = ns.read(h, 1 << 20)?
+    ns.close(h)?
+    data
+}
+
+priv fn names(es: Vec<vfs.DirEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in es {
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+test "hostfs is confined to its root" {
+    provide { hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let base = ".blood/vfs-hostfs-test"
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(std.path.join(base, "sub"))?
+        std.sys.write_text(std.path.join(base, "sub/f"), "host")?
+
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(std.path.join(base, "sub")), "/data")?
+        assert get(mut ns, "/data/f")? == b"host".to_vec()
+
+        // `..` never climbs above the bound directory: "../f" is "<root>/f".
+        std.sys.write_text(std.path.join(base, "f"), "outside")?
+        assert vfs.HostFs.new(std.path.join(base, "sub"), 1).stat("../../f")?.size == 4
+
+        put(mut ns, "/data/g", b"guest")?
+        assert std.sys.Fs.read_text(std.path.join(base, "sub/g"))? == "guest"
+        assert names(ns.read_dir("/data")?) == ["f", "g"]
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+
+test "hostfs refuses symlinks out of its root" {
+    let base = ".blood/vfs-symlink-test"
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let _ = try std.sys.Fs.remove_tree(base)
+        std.sys.Fs.make_dir_all(std.path.join(base, "sub/d"))?
+        std.sys.write_text(std.path.join(base, "secret"), "outside")?
+        std.os.symlink("../secret", std.path.join(base, "sub/link"))?
+        std.os.symlink("../..", std.path.join(base, "sub/d/up"))?
+    }
+
+    provide { hostfs.Live, std.sys.SystemFs, std.os.Libc, std.sys.Stdio.Null } {
+        let ns = vfs.Namespace.new()
+        ns.bind(.Host(std.path.join(base, "sub")), "/data")?
+
+        // A leaf symlink, and one used as a directory on the way.
+        let leaf = try ns.open("/data/link", vfs.OpenOptions {})
+        assert leaf is .Err(_)
+        let mid = try ns.open("/data/d/up/secret", vfs.OpenOptions {})
+        assert mid is .Err(_)
+        let st = try ns.stat("/data/link")
+        assert !(st is .Ok(vfs.Stat { size: 7, .. }))
+
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}

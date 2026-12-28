@@ -27,7 +27,7 @@ priv struct State {
 }
 
 // Opens stdio and preopens, in fd order.
-priv fn open_state(move cfg: Config) -> State needs { std.os.Libc } fails { vfs.Error } {
+priv fn open_state(move cfg: Config) -> State needs { vfs.HostIo } fails { vfs.Error } {
     let ns = cfg.ns
     let fds: Vec<Option<Fd>> = []
     let read = vfs.OpenOptions {}
@@ -42,7 +42,7 @@ priv fn open_state(move cfg: Config) -> State needs { std.os.Libc } fails { vfs.
     State { args: cfg.args, env: cfg.env, ns, fds }
 }
 
-priv fn new_state(move cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.os.Libc } fails { vfs.Error } {
+priv fn new_state(move cfg: Config) -> std.sync.Shared<std.sync.Mutex<State>> needs { vfs.HostIo } fails { vfs.Error } {
     std.sync.Shared.new_mutex(open_state(move cfg)?)
 }
 
@@ -105,7 +105,7 @@ priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32) -> st
 
 // ── Reads and writes ────────────────────────────────────────────────────
 
-priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.write(h, data.view_of())?
@@ -113,7 +113,7 @@ priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32
     SUCCESS
 }
 
-priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.pwrite(h, at, data.view_of())?
@@ -121,7 +121,7 @@ priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u3
     SUCCESS
 }
 
-priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = st.ns.read(h, iov_len(mem, iovs, n)?)?
     let done = scatter(mut mem, iovs, n, data)?
@@ -129,7 +129,7 @@ priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32,
     SUCCESS
 }
 
-priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = st.ns.pread(h, at, iov_len(mem, iovs, n)?)?
     let done = scatter(mut mem, iovs, n, data)?
@@ -138,7 +138,7 @@ priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32
 }
 
 // Devices can't seek: ESPIPE, as POSIX says.
-priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence: u32, out: u32) -> u32 needs { std.sys.Fs, std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence: u32, out: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let w: vfs.Whence = match whence {
         WHENCE_SET => .Set,
@@ -158,7 +158,7 @@ priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence
 
 // ── Descriptors ─────────────────────────────────────────────────────────
 
-priv fn fd_close(mut st: State, fd: u32) -> u32 needs { std.sys.Fs, std.os.Libc } fails { Errno, vfs.Error } {
+priv fn fd_close(mut st: State, fd: u32) -> u32 needs { vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     st.ns.close(h)?
     st.fds[fd] = .None
@@ -166,7 +166,7 @@ priv fn fd_close(mut st: State, fd: u32) -> u32 needs { std.sys.Fs, std.os.Libc 
 }
 
 // Moves `from` onto `to`, closing what `to` held.
-priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { std.sys.Fs, std.os.Libc } fails { Errno, vfs.Error } {
+priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, from)?
     st.ns.close(handle_of(st, to)?)?
     let preopen: Option<str> = if st.fds[from] is .Some(f) { f.preopen.clone() } else { .None }
@@ -195,13 +195,13 @@ priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) fails { Fault
     store64(mut mem, at + 56, s.mtime_ns)?
 }
 
-priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { std.sys.Fs, std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let s = st.ns.fstat(handle_of(st, fd)?)?
     store_filestat(mut mem, at, s)?
     SUCCESS
 }
 
-priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { std.sys.Fs, std.os.Libc } fails { Errno, vfs.Error } {
+priv fn fd_set_size(mut st: State, fd: u32, size: u64) -> u32 needs { vfs.HostIo } fails { Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     st.ns.truncate(h, size)?
     SUCCESS
@@ -234,7 +234,7 @@ priv fn prestat_name(st: State, mut mem: wasm.Memory, fd: u32, at: u32, len: u32
 
 // Entries from index `cookie` on, "." and ".." first; the last one may be cut
 // short, which tells the guest to call again with a bigger buffer.
-priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32, cookie: u64, out: u32) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32, cookie: u64, out: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = st.ns.handle_path(handle_of(st, fd)?)?
     let here = st.ns.stat(path)?
     let all: Vec<vfs.DirEntry> = [
@@ -264,7 +264,7 @@ priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32,
 
 // ── Paths ───────────────────────────────────────────────────────────────
 
-priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
     let oflags = a[4].to_u32()
     let rights = a[5]
@@ -285,25 +285,25 @@ priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { 
     SUCCESS
 }
 
-priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32())?
     store_filestat(mut mem, a[4].to_u32(), st.ns.stat(path)?)?
     SUCCESS
 }
 
-priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
     st.ns.mkdir(path)?
     SUCCESS
 }
 
-priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
     st.ns.remove(path, what)?
     SUCCESS
 }
 
-priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.os.Libc } fails { Fault, Errno, vfs.Error } {
+priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let from = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32())?
     let to = path_at(st, mem, a[3].to_u32(), a[4].to_u32(), a[5].to_u32())?
     st.ns.rename(from, to)?

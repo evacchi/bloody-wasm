@@ -44,3 +44,27 @@ test "exit status round-trips" {
     assert exit_status(t) == .Some(7)
     assert exit_status(wasm.trap("unreachable")) == .None
 }
+
+// POSIX resolves `..` against directories that exist: `a/..` needs `a`.
+test "dot-dot needs an existing directory" {
+    provide { vfs.HostIo.None } {
+        let ns = vfs.Namespace.new()
+        ns.bind(.RamFs, "/")?
+        assert walk_code(ns, "/", "first/../second") == ENOENT
+
+        ns.mkdir("/first")?
+        assert walk(ns, "/", "first/../second")? == "/second"
+
+        let h = ns.open("/file", vfs.OpenOptions { write: true, create: true })?
+        ns.close(h)?
+        assert walk_code(ns, "/", "file/../x") == ENOTDIR
+    }
+}
+
+// The errno `walk` fails with, or SUCCESS.
+priv fn walk_code(ns: vfs.Namespace, base: str, rel: str) -> u32 needs { vfs.HostIo } {
+    try { let _ = walk(ns, base, rel)?; SUCCESS } catch {
+        Errno { code } => code,
+        vfs.Error { kind, path } => errno_of(vfs.Error { kind, path }),
+    }
+}

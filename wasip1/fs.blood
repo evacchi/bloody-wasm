@@ -94,13 +94,30 @@ priv fn add_fd(mut st: State, h: u32) -> u32 {
 }
 
 // The guest path at `ptr`, resolved against directory fd `dir`.
-priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32) -> str fails { Fault, Errno, vfs.Error } {
+priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32) -> str needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let base = st.ns.handle_path(handle_of(st, dir)?)?
     let raw = load_bytes(mem, ptr, len)?
     let rel = std.text.from_utf8_slice(raw.view_of()) catch {
         std.Malformed { .. } => fail Errno { code: EILSEQ },
     }
-    vfs.join(base, rel)
+    walk(st.ns, base, rel)?
+}
+
+// `rel` resolved against `base`, as POSIX does: a `..` steps out of a
+// directory that must exist. vfs paths are lexical; without this check,
+// `mkdir a/../b` succeeds with no `a`.
+priv fn walk(ns: vfs.Namespace, base: str, rel: str) -> str needs { vfs.HostIo } fails { Errno, vfs.Error } {
+    let at = vfs.join(base, "")
+    if rel.starts_with("/") {
+        at = "/"
+    }
+    for part in rel.split("/") {
+        if part == ".." && ns.stat(at)?.kind != .Dir {
+            fail Errno { code: ENOTDIR }
+        }
+        at = vfs.join(at, part)
+    }
+    at
 }
 
 // ── Reads and writes ────────────────────────────────────────────────────

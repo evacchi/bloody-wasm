@@ -1,0 +1,41 @@
+namespace wasm
+
+test "uleb u32" {
+    let r = Reader.new(b"\xe5\x8e\x26")
+    assert r.u32()? == 624485
+    let m = Reader.new(b"\xff\xff\xff\xff\x0f")
+    assert m.u32()? == std.u32.MAX
+}
+
+test "uleb too long" {
+    let r = Reader.new(b"\x80\x80\x80\x80\x80\x00")
+    let why = try { r.u32()?; "" } catch { DecodeError { why, .. } => why }
+    assert why == TOO_LONG
+}
+
+test "uleb too large" {
+    let r = Reader.new(b"\xff\xff\xff\xff\x1f")
+    let why = try { r.u32()?; "" } catch { DecodeError { why, .. } => why }
+    assert why == TOO_LARGE
+}
+
+test "sleb" {
+    let r = Reader.new(b"\x7f")
+    assert r.s32()? == -1
+    let m = Reader.new(b"\x80\x80\x80\x80\x78")
+    assert m.s32()? == std.i32.MIN
+    let big = Reader.new(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00")
+    assert big.s64()? == std.i64.MAX
+}
+
+test "sleb bad sign bits" {
+    let r = Reader.new(b"\xff\xff\xff\xff\x4f")
+    let why = try { r.s32()?; "" } catch { DecodeError { why, .. } => why }
+    assert why == TOO_LARGE
+}
+
+test "unexpected end" {
+    let r = Reader.new(b"\x80")
+    let why = try { r.u32()?; "" } catch { DecodeError { why, .. } => why }
+    assert why == UNEXPECTED_END
+}

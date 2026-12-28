@@ -1,0 +1,173 @@
+namespace wasm
+
+/// A malformed binary: `why` uses the spec's wording, `at` is the byte offset.
+@derive(Show)
+pub struct DecodeError {
+    pub at: u64
+    pub why: str
+}
+
+pub const UNEXPECTED_END: str = "unexpected end"
+pub const TOO_LONG: str = "integer representation too long"
+pub const TOO_LARGE: str = "integer too large"
+
+const LEB_PAYLOAD: u8 = 0x7f
+const LEB_MORE: u8 = 0x80
+const LEB_SIGN: u8 = 0x40
+const LEB_BITS: u64 = 7
+
+/// A cursor over a Wasm binary.
+@derive(Copy)
+pub struct Reader {
+    priv bytes: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+pub fn Reader.new(bytes: [u8]) -> Reader {
+    Reader { bytes, pos: 0, end: bytes.len() }
+}
+
+pub fn Reader.pos(r: Reader) -> u64 { r.pos }
+
+pub fn Reader.at_end(r: Reader) -> bool { r.pos >= r.end }
+
+pub fn Reader.fail(r: Reader, why: str) -> DecodeError {
+    DecodeError { at: r.pos, why: why.clone() }
+}
+
+/// A reader over the next `n` bytes; `r` skips past them.
+pub fn Reader.sub(mut r: Reader, n: u64) -> Reader fails { DecodeError } {
+    if n > r.end - r.pos {
+        fail r.fail(UNEXPECTED_END)
+    }
+    let s = Reader { bytes: r.bytes, pos: r.pos, end: r.pos + n }
+    r.pos += n
+    s
+}
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { DecodeError } {
+    if r.pos >= r.end {
+        fail r.fail(UNEXPECTED_END)
+    }
+    let b = r.bytes[r.pos]
+    r.pos += 1
+    b
+}
+
+pub fn Reader.peek(r: Reader) -> Option<u8> {
+    if r.pos >= r.end {
+        return .None
+    }
+    .Some(r.bytes[r.pos])
+}
+
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { DecodeError } {
+    if n > r.end - r.pos {
+        fail r.fail(UNEXPECTED_END)
+    }
+    let s = r.bytes[r.pos..r.pos + n]
+    r.pos += n
+    s
+}
+
+pub fn Reader.u32_le(mut r: Reader) -> u32 fails { DecodeError } {
+    let lo = r.u16_le()?.to_u32()
+    let hi = r.u16_le()?.to_u32()
+    lo | (hi << 16)
+}
+
+priv fn Reader.u16_le(mut r: Reader) -> u16 fails { DecodeError } {
+    let lo = r.byte()?.to_u16()
+    let hi = r.byte()?.to_u16()
+    lo | (hi << 8)
+}
+
+pub fn Reader.u64_le(mut r: Reader) -> u64 fails { DecodeError } {
+    let lo = r.u32_le()?.to_u64()
+    let hi = r.u32_le()?.to_u64()
+    lo | (hi << 32)
+}
+
+/// Unsigned LEB128 of at most `bits` bits.
+/// The last byte may carry only the bits left over: e.g. for u32 the 5th byte holds 4.
+pub fn Reader.uleb(mut r: Reader, bits: u64) -> u64 fails { DecodeError } {
+    let max = (bits + LEB_BITS - 1) / LEB_BITS
+    loop (i: u64 = 0, acc: u64 = 0) {
+        let b = r.byte()?
+        let payload = b & LEB_PAYLOAD
+        if i == max - 1 {
+            if b & LEB_MORE != 0 {
+                fail r.fail(TOO_LONG)
+            }
+            let used = bits - LEB_BITS * i
+            if payload.to_u64() >> used != 0 {
+                fail r.fail(TOO_LARGE)
+            }
+        }
+        let acc2 = acc | (payload.to_u64() << (LEB_BITS * i))
+        if b & LEB_MORE == 0 {
+            break acc2
+        }
+        continue(i + 1, acc2)
+    }
+}
+
+/// Signed LEB128 of at most `bits` bits.
+/// The last byte's unused bits must sign-extend the value: e.g. for s32 the 5th byte is 0x0X or 0x7X.
+pub fn Reader.sleb(mut r: Reader, bits: u64) -> i64 fails { DecodeError } {
+    let max = (bits + LEB_BITS - 1) / LEB_BITS
+    loop (i: u64 = 0, acc: u64 = 0) {
+        let b = r.byte()?
+        let payload = b & LEB_PAYLOAD
+        if i == max - 1 {
+            if b & LEB_MORE != 0 {
+                fail r.fail(TOO_LONG)
+            }
+            let used = bits - LEB_BITS * i
+            let high = payload >> (used - 1).to_u8()
+            let all: u8 = LEB_PAYLOAD >> (used - 1).to_u8()
+            if high != 0 && high != all {
+                fail r.fail(TOO_LARGE)
+            }
+        }
+        let shift = LEB_BITS * i
+        let acc2 = acc | (payload.to_u64() << shift)
+        if b & LEB_MORE == 0 {
+            break sign_extend(acc2, shift + LEB_BITS, b & LEB_SIGN != 0)
+        }
+        continue(i + 1, acc2)
+    }
+}
+
+// Fills the bits above `width` with ones when the value is negative.
+priv fn sign_extend(v: u64, width: u64, negative: bool) -> i64 {
+    if !negative || width >= 64 {
+        return v.to_i64()
+    }
+    let ones: u64 = std.u64.MAX << width
+    (v | ones).to_i64()
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { DecodeError } {
+    r.uleb(32)?.to_u32()
+}
+
+pub fn Reader.s32(mut r: Reader) -> i32 fails { DecodeError } {
+    r.sleb(32)?.to_i32()
+}
+
+pub fn Reader.s33(mut r: Reader) -> i64 fails { DecodeError } {
+    r.sleb(33)?
+}
+
+pub fn Reader.s64(mut r: Reader) -> i64 fails { DecodeError } {
+    r.sleb(64)?
+}
+
+/// Everything up to the end of this reader.
+pub fn Reader.rest(mut r: Reader) -> [u8] {
+    let s = r.bytes[r.pos..r.end]
+    r.pos = r.end
+    s
+}

@@ -1,0 +1,164 @@
+namespace wasm
+
+/// A decoded, not yet validated, Wasm 2.0 module.
+///
+///   bytes ──decode──▶ Module ──validate──▶ ... ──lower──▶ IR ──▶ interpreter
+pub struct Module {
+    pub types: Vec<FuncType>
+    pub imports: Vec<Import>
+    /// Type index of each defined (non-imported) function.
+    pub funcs: Vec<u32>
+    pub tables: Vec<TableType>
+    pub memories: Vec<Limits>
+    pub globals: Vec<Global>
+    pub exports: Vec<Export>
+    pub start: Option<u32>
+    pub elems: Vec<Elem>
+    pub data_count: Option<u32>
+    pub codes: Vec<Code>
+    pub datas: Vec<Data>
+}
+
+pub fn Module.empty() -> Module {
+    Module {
+        types: [],
+        imports: [],
+        funcs: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        exports: [],
+        start: .None,
+        elems: [],
+        data_count: .None,
+        codes: [],
+        datas: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValType {
+    I32
+    I64
+    F32
+    F64
+    V128
+    FuncRef
+    ExternRef
+}
+
+pub fn ValType.is_ref(t: ValType) -> bool {
+    t == .FuncRef || t == .ExternRef
+}
+
+pub struct FuncType {
+    pub params: Vec<ValType>
+    pub results: Vec<ValType>
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub min: u32
+    pub max: Option<u32>
+}
+
+@derive(Copy, Eq)
+pub struct TableType {
+    pub elem: ValType
+    pub limits: Limits
+}
+
+@derive(Copy, Eq)
+pub enum Mutability {
+    Const
+    Var
+}
+
+@derive(Copy, Eq)
+pub struct GlobalType {
+    pub val: ValType
+    pub mutability: Mutability
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExternKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+@derive(Copy)
+pub enum ImportDesc {
+    Func(u32)
+    Table(TableType)
+    Memory(Limits)
+    Global(GlobalType)
+}
+
+pub struct Import {
+    pub module: str
+    pub name: str
+    pub desc: ImportDesc
+}
+
+pub struct Export {
+    pub name: str
+    pub kind: ExternKind
+    pub index: u32
+}
+
+/// One instruction of a constant expression. Floats keep their raw bits.
+@derive(Copy, Eq)
+pub enum ConstInstr {
+    I32(i32)
+    I64(i64)
+    F32(u32)
+    F64(u64)
+    V128 { lo: u64, hi: u64 }
+    RefNull(ValType)
+    RefFunc(u32)
+    GlobalGet(u32)
+}
+
+pub struct Global {
+    pub ty: GlobalType
+    pub init: Vec<ConstInstr>
+}
+
+pub enum ElemMode {
+    Passive
+    Active { table: u32, offset: Vec<ConstInstr> }
+    Declarative
+}
+
+/// An element segment. Function-index forms are stored as `ref.func` items.
+pub struct Elem {
+    pub ty: ValType
+    pub mode: ElemMode
+    pub items: Vec<Vec<ConstInstr>>
+}
+
+pub enum DataMode {
+    Passive
+    Active { memory: u32, offset: Vec<ConstInstr> }
+}
+
+pub struct Data {
+    pub mode: DataMode
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy)
+pub struct LocalDecl {
+    pub count: u32
+    pub ty: ValType
+}
+
+/// A function body. `body` runs from the first instruction through the final `end`.
+pub struct Code {
+    pub locals: Vec<LocalDecl>
+    pub body: Vec<u8>
+    /// Offset of `body` in the module binary, for error positions.
+    pub offset: u64
+}

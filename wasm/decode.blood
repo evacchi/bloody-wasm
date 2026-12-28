@@ -1,0 +1,489 @@
+namespace wasm
+
+// Decodes the binary format into a `Module`. Function bodies stay raw bytes:
+// their instructions are decoded by the validator, in one pass with type checking.
+
+const MAGIC: [u8; 4] = b"\x00asm"
+const VERSION: u32 = 1
+
+@derive(Copy, Eq)
+priv enum SectionId {
+    Custom
+    Type
+    Import
+    Function
+    Table
+    Memory
+    Global
+    Export
+    Start
+    Element
+    Code
+    Data
+    DataCount
+}
+
+// Position in the mandated section order. `DataCount` (id 12) sits between `Element` and `Code`.
+priv fn SectionId.order(s: SectionId) -> u8 {
+    match s {
+        .Custom => 0,
+        .Type => 1,
+        .Import => 2,
+        .Function => 3,
+        .Table => 4,
+        .Memory => 5,
+        .Global => 6,
+        .Export => 7,
+        .Start => 8,
+        .Element => 9,
+        .DataCount => 10,
+        .Code => 11,
+        .Data => 12,
+    }
+}
+
+priv fn section_id(r: Reader, b: u8) -> SectionId fails { DecodeError } {
+    match b {
+        0 => .Custom,
+        1 => .Type,
+        2 => .Import,
+        3 => .Function,
+        4 => .Table,
+        5 => .Memory,
+        6 => .Global,
+        7 => .Export,
+        8 => .Start,
+        9 => .Element,
+        10 => .Code,
+        11 => .Data,
+        12 => .DataCount,
+        _ => fail r.fail("malformed section id"),
+    }
+}
+
+/// Decodes a module binary.
+pub fn decode(bytes: [u8]) -> Module fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let magic = r.take(4)?
+    if !magic.eq(MAGIC) {
+        fail DecodeError { at: 0, why: "magic header not detected" }
+    }
+    if r.u32_le()? != VERSION {
+        fail DecodeError { at: 4, why: "unknown binary version" }
+    }
+
+    let m = Module.empty()
+    let last: u8 = 0
+    while !r.at_end() {
+        let b = r.byte()?
+        let id = section_id(r, b)?
+        let size = r.u32()?
+        let s = r.sub(size.to_u64())?
+
+        // Non-custom sections appear at most once, in order.
+        if id != .Custom {
+            if id.order() <= last {
+                fail s.fail("unexpected content after last section")
+            }
+            last = id.order()
+        }
+
+        section(mut s, id, mut m)?
+        if !s.at_end() {
+            fail s.fail("section size mismatch")
+        }
+    }
+
+    if m.funcs.len() != m.codes.len() {
+        fail r.fail("function and code section have inconsistent lengths")
+    }
+    if m.data_count is .Some(n) && n.to_u64() != m.datas.len() {
+        fail r.fail("data count and data section have inconsistent lengths")
+    }
+    m
+}
+
+priv fn section(mut r: Reader, id: SectionId, mut m: Module) fails { DecodeError } {
+    match id {
+        .Custom => custom(mut r)?,
+        .Type => m.types = func_type_vec(mut r)?,
+        .Import => m.imports = import_vec(mut r)?,
+        .Function => m.funcs = index_vec(mut r)?,
+        .Table => m.tables = table_type_vec(mut r)?,
+        .Memory => m.memories = limits_vec(mut r)?,
+        .Global => m.globals = global_vec(mut r)?,
+        .Export => m.exports = export_vec(mut r)?,
+        .Start => m.start = .Some(r.u32()?),
+        .Element => m.elems = elem_vec(mut r)?,
+        .Code => m.codes = code_vec(mut r)?,
+        .Data => m.datas = data_vec(mut r)?,
+        .DataCount => m.data_count = .Some(r.u32()?),
+    }
+}
+
+// A custom section: a valid name, then opaque bytes.
+priv fn custom(mut r: Reader) fails { DecodeError } {
+    let _ = name(mut r)?
+    let _ = r.rest()
+}
+
+priv fn index(mut r: Reader) -> u32 fails { DecodeError } {
+    r.u32()?
+}
+
+priv fn name(mut r: Reader) -> str fails { DecodeError } {
+    let n = r.u32()?
+    let at = r.pos()
+    let raw = r.take(n.to_u64())?
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail DecodeError { at, why: "malformed UTF-8 encoding" },
+    }
+}
+
+pub fn val_type(mut r: Reader) -> ValType fails { DecodeError } {
+    let b = r.byte()?
+    match b {
+        0x7f => .I32,
+        0x7e => .I64,
+        0x7d => .F32,
+        0x7c => .F64,
+        0x7b => .V128,
+        0x70 => .FuncRef,
+        0x6f => .ExternRef,
+        _ => fail r.fail("malformed value type"),
+    }
+}
+
+pub fn ref_type(mut r: Reader) -> ValType fails { DecodeError } {
+    let b = r.byte()?
+    match b {
+        0x70 => .FuncRef,
+        0x6f => .ExternRef,
+        _ => fail r.fail("malformed reference type"),
+    }
+}
+
+priv fn func_type(mut r: Reader) -> FuncType fails { DecodeError } {
+    if r.byte()? != 0x60 {
+        fail r.fail("integer representation too long")
+    }
+    let params = val_type_vec(mut r)?
+    let results = val_type_vec(mut r)?
+    FuncType { params, results }
+}
+
+priv fn limits(mut r: Reader) -> Limits fails { DecodeError } {
+    let flag = r.byte()?
+    match flag {
+        0x00 => Limits { min: r.u32()?, max: .None },
+        0x01 => {
+            let min = r.u32()?
+            Limits { min, max: .Some(r.u32()?) }
+        }
+        _ => fail r.fail("integer too large"),
+    }
+}
+
+priv fn table_type(mut r: Reader) -> TableType fails { DecodeError } {
+    let elem = ref_type(mut r)?
+    TableType { elem, limits: limits(mut r)? }
+}
+
+priv fn global_type(mut r: Reader) -> GlobalType fails { DecodeError } {
+    let val = val_type(mut r)?
+    let b = r.byte()?
+    let mutability: Mutability = match b {
+        0 => .Const,
+        1 => .Var,
+        _ => fail r.fail("malformed mutability"),
+    }
+    GlobalType { val, mutability }
+}
+
+priv fn import(mut r: Reader) -> Import fails { DecodeError } {
+    let module = name(mut r)?
+    let field = name(mut r)?
+    let kind = r.byte()?
+    let desc: ImportDesc = match kind {
+        0 => .Func(r.u32()?),
+        1 => .Table(table_type(mut r)?),
+        2 => .Memory(limits(mut r)?),
+        3 => .Global(global_type(mut r)?),
+        _ => fail r.fail("malformed import kind"),
+    }
+    Import { module, name: field, desc }
+}
+
+priv fn global(mut r: Reader) -> Global fails { DecodeError } {
+    let ty = global_type(mut r)?
+    Global { ty, init: const_expr(mut r)? }
+}
+
+priv fn export(mut r: Reader) -> Export fails { DecodeError } {
+    let field = name(mut r)?
+    let b = r.byte()?
+    let kind: ExternKind = match b {
+        0 => .Func,
+        1 => .Table,
+        2 => .Memory,
+        3 => .Global,
+        _ => fail r.fail("malformed export kind"),
+    }
+    Export { name: field, kind, index: r.u32()? }
+}
+
+/// A constant expression through its `end`.
+pub fn const_expr(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
+    let out: Vec<ConstInstr> = []
+    loop {
+        let op = r.byte()?
+        let i: ConstInstr = match op {
+            0x0b => break out,
+            0x41 => .I32(r.s32()?),
+            0x42 => .I64(r.s64()?),
+            0x43 => .F32(r.u32_le()?),
+            0x44 => .F64(r.u64_le()?),
+            0xd0 => .RefNull(ref_type(mut r)?),
+            0xd2 => .RefFunc(r.u32()?),
+            0x23 => .GlobalGet(r.u32()?),
+            0xfd => v128_const(mut r)?,
+            _ => fail r.fail("constant expression required"),
+        }
+        out.push(i)
+    }
+}
+
+const V128_CONST: u32 = 12
+
+priv fn v128_const(mut r: Reader) -> ConstInstr fails { DecodeError } {
+    if r.u32()? != V128_CONST {
+        fail r.fail("constant expression required")
+    }
+    let lo = r.u64_le()?
+    ConstInstr.V128 { lo, hi: r.u64_le()? }
+}
+
+// The legacy `elemkind` byte: only funcref exists.
+priv fn elem_kind(mut r: Reader) -> ValType fails { DecodeError } {
+    if r.byte()? != 0x00 {
+        fail r.fail("malformed element kind")
+    }
+    .FuncRef
+}
+
+priv fn func_ref_item(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
+    [ConstInstr.RefFunc(r.u32()?)]
+}
+
+// Element segment flags (bit 0: passive/declarative, bit 1: explicit table or declarative,
+// bit 2: expressions instead of function indices):
+//   0 active t0, funcidx    4 active t0, exprs
+//   1 passive, funcidx      5 passive, exprs
+//   2 active tN, funcidx    6 active tN, exprs
+//   3 declarative, funcidx  7 declarative, exprs
+priv fn elem(mut r: Reader) -> Elem fails { DecodeError } {
+    let flags = r.u32()?
+    match flags {
+        0 => {
+            let offset = const_expr(mut r)?
+            Elem { ty: .FuncRef, mode: .Active { table: 0, offset }, items: func_ref_item_vec(mut r)? }
+        }
+        1 => {
+            let ty = elem_kind(mut r)?
+            Elem { ty, mode: .Passive, items: func_ref_item_vec(mut r)? }
+        }
+        2 => {
+            let table = r.u32()?
+            let offset = const_expr(mut r)?
+            let ty = elem_kind(mut r)?
+            Elem { ty, mode: .Active { table, offset }, items: func_ref_item_vec(mut r)? }
+        }
+        3 => {
+            let ty = elem_kind(mut r)?
+            Elem { ty, mode: .Declarative, items: func_ref_item_vec(mut r)? }
+        }
+        4 => {
+            let offset = const_expr(mut r)?
+            Elem { ty: .FuncRef, mode: .Active { table: 0, offset }, items: const_expr_vec(mut r)? }
+        }
+        5 => {
+            let ty = ref_type(mut r)?
+            Elem { ty, mode: .Passive, items: const_expr_vec(mut r)? }
+        }
+        6 => {
+            let table = r.u32()?
+            let offset = const_expr(mut r)?
+            let ty = ref_type(mut r)?
+            Elem { ty, mode: .Active { table, offset }, items: const_expr_vec(mut r)? }
+        }
+        7 => {
+            let ty = ref_type(mut r)?
+            Elem { ty, mode: .Declarative, items: const_expr_vec(mut r)? }
+        }
+        _ => fail r.fail("malformed elements segment kind"),
+    }
+}
+
+priv fn bytes_vec(mut r: Reader) -> Vec<u8> fails { DecodeError } {
+    let n = r.u32()?
+    let raw = r.take(n.to_u64())?
+    raw.to_vec()
+}
+
+// Data segment flags: 0 active m0, 1 passive, 2 active mN.
+priv fn data(mut r: Reader) -> Data fails { DecodeError } {
+    let flags = r.u32()?
+    match flags {
+        0 => {
+            let offset = const_expr(mut r)?
+            Data { mode: .Active { memory: 0, offset }, bytes: bytes_vec(mut r)? }
+        }
+        1 => Data { mode: .Passive, bytes: bytes_vec(mut r)? },
+        2 => {
+            let memory = r.u32()?
+            let offset = const_expr(mut r)?
+            Data { mode: .Active { memory, offset }, bytes: bytes_vec(mut r)? }
+        }
+        _ => fail r.fail("malformed data segment kind"),
+    }
+}
+
+const MAX_LOCALS: u64 = 0xffff_ffff
+
+priv fn code(mut r: Reader) -> Code fails { DecodeError } {
+    let size = r.u32()?
+    let b = r.sub(size.to_u64())?
+    let n = b.u32()?
+    let locals: Vec<LocalDecl> = []
+    let total: u64 = 0
+    for _ in 0..n {
+        let count = b.u32()?
+        total += count.to_u64()
+        if total > MAX_LOCALS {
+            fail b.fail("too many locals")
+        }
+        locals.push(LocalDecl { count, ty: val_type(mut b)? })
+    }
+    let offset = b.pos()
+    Code { locals, body: b.rest().to_vec(), offset }
+}
+
+// `vec(T)` readers: a u32 count, then that many items.
+// No up-front allocation: counts are untrusted.
+
+priv fn code_vec(mut r: Reader) -> Vec<Code> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Code> = []
+    for _ in 0..n {
+        out.push(code(mut r)?)
+    }
+    out
+}
+
+priv fn const_expr_vec(mut r: Reader) -> Vec<Vec<ConstInstr>> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Vec<ConstInstr>> = []
+    for _ in 0..n {
+        out.push(const_expr(mut r)?)
+    }
+    out
+}
+
+priv fn data_vec(mut r: Reader) -> Vec<Data> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Data> = []
+    for _ in 0..n {
+        out.push(data(mut r)?)
+    }
+    out
+}
+
+priv fn elem_vec(mut r: Reader) -> Vec<Elem> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Elem> = []
+    for _ in 0..n {
+        out.push(elem(mut r)?)
+    }
+    out
+}
+
+priv fn export_vec(mut r: Reader) -> Vec<Export> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Export> = []
+    for _ in 0..n {
+        out.push(export(mut r)?)
+    }
+    out
+}
+
+priv fn func_ref_item_vec(mut r: Reader) -> Vec<Vec<ConstInstr>> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Vec<ConstInstr>> = []
+    for _ in 0..n {
+        out.push(func_ref_item(mut r)?)
+    }
+    out
+}
+
+priv fn func_type_vec(mut r: Reader) -> Vec<FuncType> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<FuncType> = []
+    for _ in 0..n {
+        out.push(func_type(mut r)?)
+    }
+    out
+}
+
+priv fn global_vec(mut r: Reader) -> Vec<Global> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Global> = []
+    for _ in 0..n {
+        out.push(global(mut r)?)
+    }
+    out
+}
+
+priv fn import_vec(mut r: Reader) -> Vec<Import> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Import> = []
+    for _ in 0..n {
+        out.push(import(mut r)?)
+    }
+    out
+}
+
+priv fn index_vec(mut r: Reader) -> Vec<u32> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        out.push(index(mut r)?)
+    }
+    out
+}
+
+priv fn limits_vec(mut r: Reader) -> Vec<Limits> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<Limits> = []
+    for _ in 0..n {
+        out.push(limits(mut r)?)
+    }
+    out
+}
+
+priv fn table_type_vec(mut r: Reader) -> Vec<TableType> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<TableType> = []
+    for _ in 0..n {
+        out.push(table_type(mut r)?)
+    }
+    out
+}
+
+priv fn val_type_vec(mut r: Reader) -> Vec<ValType> fails { DecodeError } {
+    let n = r.u32()?
+    let out: Vec<ValType> = []
+    for _ in 0..n {
+        out.push(val_type(mut r)?)
+    }
+    out
+}

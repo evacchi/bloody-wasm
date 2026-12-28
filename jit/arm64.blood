@@ -86,6 +86,8 @@ priv struct Asm {
     consts: Vec<Known>
     /// Slots from here up are the operand stack: dead once popped.
     stack: u32
+    /// Registers the current op still reads: never evicted under it.
+    busy: Vec<bool>
 }
 
 /// A slot holding a constant; dirty until written to memory.
@@ -99,11 +101,13 @@ priv struct Known {
 priv fn Asm.new() -> Asm {
     let held: Vec<u32> = []
     let dirty: Vec<bool> = []
+    let busy: Vec<bool> = []
     for _ in CACHE_REGS {
         held.push(NO_SLOT)
         dirty.push(false)
+        busy.push(false)
     }
-    Asm { words: [], fixes: [], held, dirty, victim: 0, consts: [], stack: NO_SLOT }
+    Asm { words: [], fixes: [], held, dirty, victim: 0, consts: [], stack: NO_SLOT, busy }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -562,6 +566,7 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
             a.forget()
         }
         let at = a.here()
+        a.unpin()
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
             op_at.push(at)
@@ -682,13 +687,12 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .Const { d, v } => a.set_const(d, v),
         .Copy(x) => a.copy_slots(x.a, x.d, 1),
         .Select { d, a: x, b, c } => {
-            a.load(.X, T0, x)
-            a.load(.X, T1, b)
             // A v128 select is two Selects sharing `c`: read it, don't pop it.
             a.read(.W, T2, c)
+            let rx = a.src(x, T0)
+            let rb = a.src(b, T1)
             a.cmp_imm(.W, T2, 0)
-            a.csel(.X, T0, T0, T1, NE)
-            a.store(T0, d)
+            a.csel(.X, a.dst(d), rx, rb, NE)
         }
         .GlobalGet { d, g } => a.global_get(d, g),
         .GlobalSet { g, s } => a.global_set(g, s),
@@ -966,9 +970,8 @@ priv fn Asm.cached(a: Asm, slot: u32) -> Option<u64> {
 
 // A register for `slot`: a free one, or the next victim, written back if dirty.
 priv fn Asm.claim(mut a: Asm, slot: u32) -> u64 {
-    let free = a.cached(NO_SLOT) ?? {
-        let v = a.victim
-        a.victim = (v + 1) % a.held.len()
+    let free = a.free_reg() ?? {
+        let v = a.victim_reg()
         if a.dirty[v] {
             a.mem_store(CACHE_REGS[v], a.held[v])
         }
@@ -977,6 +980,66 @@ priv fn Asm.claim(mut a: Asm, slot: u32) -> u64 {
     a.held[free] = slot
     a.dirty[free] = false
     free
+}
+
+// A register holding nothing, and not pinned.
+priv fn Asm.free_reg(a: Asm) -> Option<u64> {
+    for i in 0..a.held.len() {
+        if a.held[i] == NO_SLOT && !a.busy[i] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// The next register round-robin that the current op doesn't read.
+// An op pins at most 3 of the 12, so one is always found.
+priv fn Asm.victim_reg(mut a: Asm) -> u64 {
+    while a.busy[a.victim] {
+        a.victim = (a.victim + 1) % a.held.len()
+    }
+    let v = a.victim
+    a.victim = (v + 1) % a.held.len()
+    v
+}
+
+priv fn Asm.unpin(mut a: Asm) {
+    for i in 0..a.busy.len() {
+        a.busy[i] = false
+    }
+}
+
+/// The register holding a slot's value, pinned for this op, loaded if
+/// needed; a small constant goes to `scratch`. Pops operand-stack slots.
+/// For `.W` use, the high half may be set: w-register views ignore it.
+priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
+    if a.const_of(slot) is .Some(v) {
+        if v <= HALF_MASK {
+            a.mov_imm(scratch, v)
+            a.popped(slot)
+            return scratch
+        }
+        a.const_to_reg(slot, v)
+    }
+    let i = a.cached(slot) ?? {
+        let j = a.claim(slot)
+        a.mem_load(.X, CACHE_REGS[j], slot)
+        j
+    }
+    a.busy[i] = true
+    a.popped(slot)
+    CACHE_REGS[i]
+}
+
+/// The register to compute a slot's new value in. Call after `src`: the
+/// operands' registers stay pinned, so it is never one of them unless the
+/// slot is the same; templates write it last.
+priv fn Asm.dst(mut a: Asm, slot: u32) -> u32 {
+    a.drop_const(slot)
+    let i = a.cached(slot) ?? a.claim(slot)
+    a.dirty[i] = true
+    a.busy[i] = true
+    CACHE_REGS[i]
 }
 
 /// Writes dirty registers and constants back; they stay cached.
@@ -1255,8 +1318,10 @@ priv fn Asm.step(mut a: Asm, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
 // ── Memory ──────────────────────────────────────────────────────────────
 
 /// T0 = effective address of an access of `size` bytes, bounds-checked.
+// The address is an i32: zero-extend it before adding the offset.
 priv fn Asm.ea(mut a: Asm, addr: u32, off: u32, size: u32) {
-    a.load(.W, T0, addr)
+    let ra = a.src(addr, T0)
+    a.mov(.W, T0, ra)
     if off != 0 {
         a.mov_imm(T1, off.to_u64())
         a.add(.X, T0, T0, T1)
@@ -1268,14 +1333,13 @@ priv fn Asm.ea(mut a: Asm, addr: u32, off: u32, size: u32) {
 
 priv fn Asm.ld(mut a: Asm, x: wasm.Ld, acc: Access, size: u32) {
     a.ea(x.a, x.off, size)
-    a.ldr_reg(acc, T0, MEM, T0)
-    a.store(T0, x.d)
+    a.ldr_reg(acc, a.dst(x.d), MEM, T0)
 }
 
 priv fn Asm.st(mut a: Asm, x: wasm.St, size: u32) {
     a.ea(x.a, x.off, size)
-    a.load(.X, T1, x.v)
-    a.str_reg(size.to_u64(), T1, MEM, T0)
+    let rv = a.src(x.v, T1)
+    a.str_reg(size.to_u64(), rv, MEM, T0)
 }
 
 // ── Integers ────────────────────────────────────────────────────────────
@@ -1284,91 +1348,91 @@ priv fn Asm.bin(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp) {
     if a.const_of(x.b) is .Some(v) && a.bin_imm(sf, x, k, v) {
         return
     }
-    a.load(sf, T0, x.a)
-    a.load(sf, T1, x.b)
+    let ra = a.src(x.a, T0)
+    let rb = a.src(x.b, T1)
+    let rd = a.dst(x.d)
     match k {
-        .Add => a.add(sf, T0, T0, T1),
-        .Sub => a.sub(sf, T0, T0, T1),
-        .Mul => a.mul(sf, T0, T0, T1),
-        .And => a.and(sf, T0, T0, T1),
-        .Or => a.orr(sf, T0, T0, T1),
-        .Xor => a.eor(sf, T0, T0, T1),
-        .Shl => a.lslv(sf, T0, T0, T1),
-        .ShrS => a.asrv(sf, T0, T0, T1),
-        .ShrU => a.lsrv(sf, T0, T0, T1),
-        .Rotr => a.rorv(sf, T0, T0, T1),
+        .Add => a.add(sf, rd, ra, rb),
+        .Sub => a.sub(sf, rd, ra, rb),
+        .Mul => a.mul(sf, rd, ra, rb),
+        .And => a.and(sf, rd, ra, rb),
+        .Or => a.orr(sf, rd, ra, rb),
+        .Xor => a.eor(sf, rd, ra, rb),
+        .Shl => a.lslv(sf, rd, ra, rb),
+        .ShrS => a.asrv(sf, rd, ra, rb),
+        .ShrU => a.lsrv(sf, rd, ra, rb),
+        .Rotr => a.rorv(sf, rd, ra, rb),
         .Rotl => {
-            a.neg(sf, T1, T1)
-            a.rorv(sf, T0, T0, T1)
+            a.neg(sf, T2, rb)
+            a.rorv(sf, rd, ra, T2)
         }
         .DivS => {
-            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
+            a.cbz(sf, rb, .Trap(wasm.JIT_DIV_ZERO))
             // MIN / -1 overflows: b == -1 and a - 1 overflows.
-            a.cmn_imm(sf, T1, 1)
-            a.ccmp_imm(sf, T0, 1, 0, EQ)
+            a.cmn_imm(sf, rb, 1)
+            a.ccmp_imm(sf, ra, 1, 0, EQ)
             a.b_cond(VS, .Trap(wasm.JIT_OVERFLOW))
-            a.sdiv(sf, T0, T0, T1)
+            a.sdiv(sf, rd, ra, rb)
         }
         .DivU => {
-            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
-            a.udiv(sf, T0, T0, T1)
+            a.cbz(sf, rb, .Trap(wasm.JIT_DIV_ZERO))
+            a.udiv(sf, rd, ra, rb)
         }
         // a - (a / b) * b; MIN % -1 is 0, as sdiv wraps.
         .RemS => {
-            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
-            a.sdiv(sf, T2, T0, T1)
-            a.msub(sf, T0, T2, T1, T0)
+            a.cbz(sf, rb, .Trap(wasm.JIT_DIV_ZERO))
+            a.sdiv(sf, T2, ra, rb)
+            a.msub(sf, rd, T2, rb, ra)
         }
         .RemU => {
-            a.cbz(sf, T1, .Trap(wasm.JIT_DIV_ZERO))
-            a.udiv(sf, T2, T0, T1)
-            a.msub(sf, T0, T2, T1, T0)
+            a.cbz(sf, rb, .Trap(wasm.JIT_DIV_ZERO))
+            a.udiv(sf, T2, ra, rb)
+            a.msub(sf, rd, T2, rb, ra)
         }
     }
-    a.store(T0, x.d)
 }
 
 priv fn Asm.cmp_op(mut a: Asm, sf: Sf, x: wasm.Bin, cond: u32) {
-    a.load(sf, T0, x.a)
-    a.cmp_with(sf, T0, x.b)
-    a.cset(T0, cond)
-    a.store(T0, x.d)
+    let ra = a.src(x.a, T0)
+    a.cmp_with(sf, ra, x.b)
+    a.cset(a.dst(x.d), cond)
 }
 
 priv fn Asm.eqz(mut a: Asm, sf: Sf, x: wasm.Un) {
-    a.load(sf, T0, x.a)
-    a.cmp_imm(sf, T0, 0)
-    a.cset(T0, EQ)
-    a.store(T0, x.d)
+    let ra = a.src(x.a, T0)
+    a.cmp_imm(sf, ra, 0)
+    a.cset(a.dst(x.d), EQ)
 }
 
 priv fn Asm.clz_op(mut a: Asm, sf: Sf, x: wasm.Un) {
-    a.load(sf, T0, x.a)
-    a.clz(sf, T0, T0)
-    a.store(T0, x.d)
+    let ra = a.src(x.a, T0)
+    a.clz(sf, a.dst(x.d), ra)
 }
 
 priv fn Asm.ctz_op(mut a: Asm, sf: Sf, x: wasm.Un) {
-    a.load(sf, T0, x.a)
-    a.rbit(sf, T0, T0)
-    a.clz(sf, T0, T0)
-    a.store(T0, x.d)
+    let ra = a.src(x.a, T0)
+    a.rbit(sf, T0, ra)
+    a.clz(sf, a.dst(x.d), T0)
 }
 
 // A `.W` load leaves the high half zero, so a 64-bit count is right for both.
+// Counts all 64 bits: an i32 is zero-extended first.
 priv fn Asm.popcnt_op(mut a: Asm, sf: Sf, x: wasm.Un) {
-    a.load(sf, T0, x.a)
-    a.popcnt(T0, T0)
-    a.store(T0, x.d)
+    let ra = a.src(x.a, T0)
+    a.mov(sf, T0, ra)
+    a.popcnt(a.dst(x.d), T0)
 }
 
 /// Loads `x.a` at width `sf`, sign-extending its low `bits` bits (0: none).
+// With `bits` 0, a `.W` move zero-extends: i32.wrap_i64, i64.extend_i32_u.
 priv fn Asm.extend(mut a: Asm, x: wasm.Un, sf: Sf, bits: u32) {
-    a.load(sf, T0, x.a)
-    if bits != 0 {
-        a.sext(sf, T0, T0, bits)
+    let ra = a.src(x.a, T0)
+    let rd = a.dst(x.d)
+    if bits == 0 {
+        a.mov(sf, rd, ra)
+    } else {
+        a.sext(sf, rd, ra, bits)
     }
-    a.store(T0, x.d)
 }
 
 // ── Floats ──────────────────────────────────────────────────────────────
@@ -1495,18 +1559,22 @@ priv fn Asm.bin_imm(mut a: Asm, sf: Sf, x: wasm.Bin, k: IntOp, v: u64) -> bool {
     }
 
     a.popped(x.b)
-    a.load(sf, T0, x.a)
+    let ra = a.src(x.a, T0)
+    let rd = a.dst(x.d)
+    if shift && n == 0 {
+        a.mov(sf, rd, ra)
+        return true
+    }
     match k {
-        .Add => if fits { a.add_imm(sf, T0, T0, c.to_u32()) } else { a.sub_imm(sf, T0, T0, neg.to_u32()) },
-        .Sub => if fits { a.sub_imm(sf, T0, T0, c.to_u32()) } else { a.add_imm(sf, T0, T0, neg.to_u32()) },
-        .Shl => if n != 0 { a.lsl_imm(sf, T0, T0, n) },
-        .ShrU => if n != 0 { a.lsr_sf(sf, T0, T0, n) },
-        .ShrS => if n != 0 { a.asr_imm(sf, T0, T0, n) },
-        .Rotr => if n != 0 { a.ror_imm(sf, T0, T0, n) },
-        .Rotl => if n != 0 { a.ror_imm(sf, T0, T0, width(sf) - n) },
+        .Add => if fits { a.add_imm(sf, rd, ra, c.to_u32()) } else { a.sub_imm(sf, rd, ra, neg.to_u32()) },
+        .Sub => if fits { a.sub_imm(sf, rd, ra, c.to_u32()) } else { a.add_imm(sf, rd, ra, neg.to_u32()) },
+        .Shl => a.lsl_imm(sf, rd, ra, n),
+        .ShrU => a.lsr_sf(sf, rd, ra, n),
+        .ShrS => a.asr_imm(sf, rd, ra, n),
+        .Rotr => a.ror_imm(sf, rd, ra, n),
+        .Rotl => a.ror_imm(sf, rd, ra, width(sf) - n),
         _ => {}
     }
-    a.store(T0, x.d)
     true
 }
 
@@ -1526,6 +1594,6 @@ priv fn Asm.cmp_with(mut a: Asm, sf: Sf, rn: u32, slot: u32) {
             return
         }
     }
-    a.load(sf, T1, slot)
-    a.cmp(sf, rn, T1)
+    let rm = a.src(slot, T1)
+    a.cmp(sf, rn, rm)
 }

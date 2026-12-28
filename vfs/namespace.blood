@@ -440,3 +440,19 @@ pub fn Namespace.truncate(mut ns: Namespace, h: u32, len: u64) needs { HostIo } 
 pub fn Namespace.handle_kind(ns: Namespace, h: u32) -> Kind fails { Error } {
     ns.handle(h)?.kind
 }
+
+// Host stdio descriptors behind #cons devices.
+const STDIN_FD: i32 = 0
+const STDOUT_FD: i32 = 1
+const STDERR_FD: i32 = 2
+
+/// Whether the handle is a #cons device backed by a host terminal.
+pub fn Namespace.is_tty(ns: Namespace, h: u32) -> bool needs { std.sys.Stdio } fails { Error } {
+    let fd: i32 = match ns.handle(h)?.dev {
+        .Stdin => STDIN_FD,
+        .Stdout => STDOUT_FD,
+        .Stderr => STDERR_FD,
+        .None => return false,
+    }
+    std.sys.Stdio.is_tty(fd)
+}

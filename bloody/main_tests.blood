@@ -18,3 +18,23 @@ test "cat reads a ramfs file" {
         assert std.sys.Stdio.Capture.stdout_bytes() == b"from ramfs".to_vec()
     }
 }
+
+test "stdio reports a terminal when the host has one" {
+    let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("testdata/wasi/zig-cc/wasi.wasm")? }
+    let c = wasm.load(bytes)?
+    let store = wasm.Store.new()
+    let imports = link(mut store, c)?
+    let cfg = provide { vfs.HostIo.None } {
+        let ns = vfs.Namespace.new()
+        ns.bind(.Cons, DEV)?
+        wasip1.Config { args: ["wasi", "stat"], env: [], ns, preopens: ["/"] }
+    }
+    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasip1.Wasi(move cfg) } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert start(mut store, move c, imports) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("stdout isatty: true")
+        assert out.contains("stdin isatty: true")
+        assert out.contains("/ isatty: false")
+    }
+}

@@ -175,12 +175,15 @@ priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { vfs.HostIo
     SUCCESS
 }
 
-priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault, Errno, vfs.Error } {
-    let kind = st.ns.handle_kind(handle_of(st, fd)?)?
+// A terminal can't seek, and says so through its rights.
+priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+    let h = handle_of(st, fd)?
+    let kind = st.ns.handle_kind(h)?
+    let rights = if st.ns.is_tty(h)? { RIGHTS_TTY } else { RIGHTS_ALL }
     store8(mut mem, at, filetype(kind))?
     store16(mut mem, at + 2, 0)?
-    store64(mut mem, at + 8, RIGHTS_ALL)?
-    store64(mut mem, at + 16, RIGHTS_ALL)?
+    store64(mut mem, at + 8, rights)?
+    store64(mut mem, at + 16, rights)?
     SUCCESS
 }
 

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798493816775,
+  "lastUpdate": 1798493894400,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -2762,6 +2762,126 @@ window.BENCHMARK_DATA = {
             "value": 1.402,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "048c10897b7dee1f331fd4527dcafabbb79e9c1b",
+          "message": "Call with bl and ret; skip a dying frame's stores\n\nNative calls branched with b and returned through the shadow stack with\nbr: the CPU predicted neither return. They now call with bl or blr and\nreturn with ret, which its return stack predicts; the shadow stack\nstill holds the return address, so exits resume as before.\n\nA return stored every dirty value, but the frame dies there, but for\nits results: values from the results up are now dropped (both\nbackends).\n\ned25519, whose hot spot is a small 128-bit multiply helper,\n2.40 -> 2.20 s; fib2 788 -> 742 ms.",
+          "timestamp": "2026-12-28T22:35:25+01:00",
+          "tree_id": "138ae1a1ec8d39fa89fa9443794d0276d7069344",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/048c10897b7dee1f331fd4527dcafabbb79e9c1b"
+        },
+        "date": 1798493892457,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 167.649,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 167.5, 167.6, 167.7"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 443.647,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 443.6, 443.6, 443.8"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 3632.375,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3632.0, 3632.4, 3632.7"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1301.574,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1301.6, 1301.6, 1303.3"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 1.974,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.0, 2.0, 2.0"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 975.506,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 974.8, 975.5, 975.6"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 5.297,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5.3, 5.3, 5.3"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 244.755,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 244.7, 244.8, 245.6"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 21.587,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 21.6, 21.6, 21.6"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 729.635,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 728.6, 729.6, 731.3"
+          },
+          {
+            "name": "shootout-random",
+            "value": 141.276,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 141.2, 141.3, 141.3"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 3064.074,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3063.1, 3064.1, 3065.5"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 470.674,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 470.5, 470.7, 471.5"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 47.889,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 47.8, 47.9, 47.9"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.147,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.1, 1.1, 1.1"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 1.557,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.6"
           }
         ]
       }

@@ -123,8 +123,9 @@ priv struct X64 {
     dirty: Vec<bool>
     /// An xmm holding an f32: its bits 32..63 are not zero.
     half: Vec<bool>
-    victim: u64
-    fvictim: u64
+    /// When each register was last used, in ops: the oldest is evicted.
+    used: Vec<u64>
+    clock: u64
     consts: Vec<Known>
     /// Slots from here up are the operand stack: dead once popped.
     stack: u32
@@ -155,7 +156,11 @@ priv fn X64.new() -> X64 {
         busy.push(false)
     }
     let home = busy.clone()
-    X64 { b: [], fixes: [], held, dirty, half, victim: 0, fvictim: XG_N, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    let used: Vec<u64> = []
+    for _ in 0..XG_N + XF_N {
+        used.push(0)
+    }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -954,26 +959,30 @@ priv fn X64.free_reg(a: X64, c: Class) -> Option<u64> {
     .None
 }
 
-// The next register of class `c`, round-robin, that the current op doesn't
-// read. An op pins at most 3, so one is always found.
-priv fn X64.victim_reg(mut a: X64, c: Class) -> u64 {
+// The least recently used register of class `c` that the current op
+// doesn't read and no home owns. An op pins at most 3, so one is found.
+priv fn X64.victim_reg(a: X64, c: Class) -> u64 {
     let (lo, hi) = xrange(c)
-    let v = if c == .Gp { a.victim } else { a.fvictim }
-    while a.busy[v] || a.home[v] {
-        v = if v + 1 == hi { lo } else { v + 1 }
-    }
-    let next = if v + 1 == hi { lo } else { v + 1 }
-    if c == .Gp {
-        a.victim = next
-    } else {
-        a.fvictim = next
+    let v = NO_ENTRY
+    for i in lo..hi {
+        if a.busy[i] || a.home[i] {
+            continue
+        }
+        if v == NO_ENTRY || a.used[i] < a.used[v] {
+            v = i
+        }
     }
     v
 }
 
+// Ends an op: what it pinned was just used.
 priv fn X64.unpin(mut a: X64) {
     a.settle()
+    a.clock += 1
     for i in 0..a.busy.len() {
+        if a.busy[i] {
+            a.used[i] = a.clock
+        }
         a.busy[i] = false
     }
 }
@@ -1146,13 +1155,18 @@ priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
             a.set_const(to + k, v)
             continue
         }
-        if a.cached(from + k) is .Some(i) && xclass(i) == .Fp {
-            a.busy[i] = true
+        // Register to register: the source stays cached and live.
+        let i = a.cached(from + k) ?? {
+            let j = a.claim(from + k, .Gp)
+            a.load(.X, xreg(j), XFRAME, slot_at(from + k))
+            j
+        }
+        a.busy[i] = true
+        if xclass(i) == .Fp {
             let wide: Sf = if a.half[i] { .W } else { .X }
             a.movaps(a.fdst(to + k, wide), xreg(i))
         } else {
-            a.read(.X, XT0, from + k)
-            a.store_reg(XT0, to + k)
+            a.mov(.X, a.dst(to + k), xreg(i))
         }
         a.unpin()
     }

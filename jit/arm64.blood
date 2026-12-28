@@ -80,9 +80,9 @@ priv struct Asm {
     held: Vec<u32>
     /// Whether it differs from memory.
     dirty: Vec<bool>
-    /// Next register to evict, per class.
-    victim: u64
-    fvictim: u64
+    /// When each register was last used, in ops: the oldest is evicted.
+    used: Vec<u64>
+    clock: u64
     /// Slots known to hold a constant, instead of a register.
     consts: Vec<Known>
     /// Slots from here up are the operand stack: dead once popped.
@@ -121,7 +121,11 @@ priv fn Asm.new() -> Asm {
         busy.push(false)
     }
     let home = busy.clone()
-    Asm { words: [], fixes: [], held, dirty, victim: 0, fvictim: GP_N, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    let used: Vec<u64> = []
+    for _ in 0..GP_N + FP_N {
+        used.push(0)
+    }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -1175,26 +1179,30 @@ priv fn Asm.free_reg(a: Asm, c: Class) -> Option<u64> {
     .None
 }
 
-// The next register of class `c`, round-robin, that the current op doesn't
-// read. An op pins at most 3, so one is always found.
-priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
+// The least recently used register of class `c` that the current op
+// doesn't read and no home owns. An op pins at most 3, so one is found.
+priv fn Asm.victim_reg(a: Asm, c: Class) -> u64 {
     let (lo, hi) = range_of(c)
-    let v = if c == .Gp { a.victim } else { a.fvictim }
-    while a.busy[v] || a.home[v] {
-        v = if v + 1 == hi { lo } else { v + 1 }
-    }
-    let next = if v + 1 == hi { lo } else { v + 1 }
-    if c == .Gp {
-        a.victim = next
-    } else {
-        a.fvictim = next
+    let v = NO_ENTRY
+    for i in lo..hi {
+        if a.busy[i] || a.home[i] {
+            continue
+        }
+        if v == NO_ENTRY || a.used[i] < a.used[v] {
+            v = i
+        }
     }
     v
 }
 
+// Ends an op: what it pinned was just used.
 priv fn Asm.unpin(mut a: Asm) {
     a.settle()
+    a.clock += 1
     for i in 0..a.busy.len() {
+        if a.busy[i] {
+            a.used[i] = a.clock
+        }
         a.busy[i] = false
     }
 }
@@ -1442,12 +1450,16 @@ priv fn Asm.copy_slots(mut a: Asm, from: u32, to: u32, n: u32) {
             a.set_const(to + k, v)
             continue
         }
-        if a.cached(from + k) is .Some(i) && class_of(i) == .Fp {
-            a.busy[i] = true
-            a.fmov_d(a.fdst(to + k), reg_of(i))
-        } else {
-            a.read(.X, T0, from + k)
-            a.store(T0, to + k)
+        // Register to register: the source stays cached and live.
+        let i = a.cached(from + k) ?? {
+            let j = a.claim(from + k, .Gp)
+            a.mem_load(.X, reg_of(j), from + k)
+            j
+        }
+        a.busy[i] = true
+        match class_of(i) {
+            .Fp => a.fmov_d(a.fdst(to + k), reg_of(i)),
+            .Gp => a.mov(.X, a.dst(to + k), reg_of(i)),
         }
         // Copies pin nothing past their own move: a branch may carry more
         // values than there are registers.

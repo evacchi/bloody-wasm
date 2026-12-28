@@ -51,7 +51,7 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt }
         }
     }
 
-    let (words, at) = link(low, native, batch)
+    let (words, at) = link(low, native, batch, CALL_REACH)
     if words.is_empty() {
         return []
     }

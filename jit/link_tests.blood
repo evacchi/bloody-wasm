@@ -1,0 +1,64 @@
+namespace jit
+
+// Linking calls beyond the reach of `b`, with a reach of a few words.
+
+const NOP: u32 = 0xd503_201f
+const B_SELF: u32 = 0x1400_0000
+
+// A function of `n` words that calls `callee` from its first word.
+priv fn caller(n: u64, callee: u32) -> Option<Lowered> {
+    let words: Vec<u32> = [B_SELF]
+    for _ in 1..n {
+        words.push(NOP)
+    }
+    .Some(Lowered { words, calls: [CallSite { at: 0, callee }] })
+}
+
+priv fn leaf(n: u64) -> Option<Lowered> {
+    let words: Vec<u32> = []
+    for _ in 0..n {
+        words.push(NOP)
+    }
+    .Some(Lowered { words, calls: [] })
+}
+
+priv fn sext(v: u64, bits: u64) -> i64 {
+    let sign = 1u64 << (bits - 1)
+    ((v ^ sign).to_i64()) - sign.to_i64()
+}
+
+// Where the `b` at word `at` ends up, following a veneer, for code
+// installed at address 0: a word offset.
+priv fn landing(words: [u32], at: u64) -> u64 {
+    let w = words[at]
+    let to = (at.to_i64() + sext((w & 0x3ff_ffff).to_u64(), 26)).to_u64()
+    let adrp = words[to]
+    if adrp & 0x9f00_0000 != 0x9000_0000 {
+        return to
+    }
+    let imm = (((adrp >> 5) & 0x7_ffff).to_u64() << 2) | ((adrp >> 29) & 3).to_u64()
+    let page = ((to * 4) & (0xffff_ffff_ffff_f000u64)).to_i64() + (sext(imm, 21) << 12)
+    let lo = ((words[to + 1] >> 10) & 0xfff).to_i64()
+    ((page + lo) / 4).to_u64()
+}
+
+test "a call in reach branches to its callee" {
+    let low: Vec<Option<Lowered>> = [caller(4, 1), leaf(4)]
+    let (words, at) = link(low, ok2(), Batch { first: 0, n: 2 }, 1 << 25)
+    assert landing(words, 0) == at[1]
+}
+
+test "a call out of reach goes through a veneer" {
+    let low: Vec<Option<Lowered>> = [caller(4000, 1), leaf(4000)]
+    let (words, at) = link(low, ok2(), Batch { first: 0, n: 2 }, 2048)
+    assert words[0] != B_SELF
+    assert landing(words, 0) == at[1]
+}
+
+test "a backward call out of reach goes through a veneer" {
+    let low: Vec<Option<Lowered>> = [leaf(4000), caller(4000, 0)]
+    let (words, at) = link(low, ok2(), Batch { first: 0, n: 2 }, 2048)
+    assert landing(words, at[1]) == at[0]
+}
+
+priv fn ok2() -> Vec<bool> { [true, true] }

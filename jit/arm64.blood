@@ -632,7 +632,59 @@ priv fn position(xs: Vec<u32>, x: u32) -> Option<u64> {
 
 /// Lays out the `ok` functions back to back and patches their calls.
 /// Returns the code and each function's word offset.
-priv fn link(low: Vec<Option<Lowered>>, ok: Vec<bool>, batch: Batch) -> (Vec<u32>, Vec<u64>) {
+//
+// Past `reach`, the code splits into chunks of half the reach, each
+// followed by an island of veneers for the callees outside it:
+//
+//   │ f0 f1 f2 │ island │ f3 f4 │ island │
+//      b ──────▶ adrp x16, callee; add x16, x16, :lo12:callee; br x16
+//
+// Installed code starts on a page, so the page deltas are known here.
+priv fn link(low: Vec<Option<Lowered>>, ok: Vec<bool>, batch: Batch, reach: u64) -> (Vec<u32>, Vec<u64>) {
+    let size: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..low.len() {
+        let n = if ok[i] && low[i] is .Some(l) { l.words.len() } else { 0 }
+        size.push(n)
+        total += n
+    }
+
+    // Chunk of each function; one chunk while everything is in reach.
+    let chunk: Vec<u64> = []
+    let c: u64 = 0
+    let filled: u64 = 0
+    for i in 0..low.len() {
+        if total >= reach && filled > 0 && filled + size[i] > reach / 2 {
+            c += 1
+            filled = 0
+        }
+        chunk.push(c)
+        filled += size[i]
+    }
+
+    // Each chunk's island: the callees it calls in other chunks.
+    let islands: Vec<Vec<u32>> = []
+    let veneer: Map<u64, u64> = Map.new()
+    for _ in 0..c + 1 {
+        islands.push([])
+    }
+    for i in 0..low.len() {
+        if !ok[i] || total < reach {
+            continue
+        }
+        let calls = if low[i] is .Some(l) { l.calls.clone() } else { [] }
+        for k in calls {
+            let j = (k.callee - batch.first).to_u64()
+            let key = (chunk[i] << 32) | j
+            if chunk[j] == chunk[i] || veneer.contains(key) {
+                continue
+            }
+            veneer.insert(key, 0)
+            islands[chunk[i]].push(k.callee)
+        }
+    }
+
+    // Lay out functions, then each chunk's island after its last one.
     let a = Asm.new()
     let at: Vec<u64> = []
     for i in 0..low.len() {
@@ -642,16 +694,60 @@ priv fn link(low: Vec<Option<Lowered>>, ok: Vec<bool>, batch: Batch) -> (Vec<u32
                 a.put(w)
             }
         }
-    }
-    for i in 0..low.len() {
-        if ok[i] && low[i] is .Some(l) {
-            for c in l.calls {
-                let _ = a.patch(at[i] + c.at, .Imm26, at[(c.callee - batch.first).to_u64()])
+        let last = i + 1 == low.len() || chunk[i + 1] != chunk[i]
+        if !last {
+            continue
+        }
+        for callee in islands[chunk[i]] {
+            let j = (callee - batch.first).to_u64()
+            veneer.insert((chunk[i] << 32) | j, a.here())
+            for _ in 0..VENEER_WORDS {
+                a.put(0)
             }
+        }
+    }
+
+    for i in 0..low.len() {
+        if !ok[i] {
+            continue
+        }
+        let calls = if low[i] is .Some(l) { l.calls.clone() } else { [] }
+        for k in calls {
+            let site = at[i] + k.at
+            let j = (k.callee - batch.first).to_u64()
+            let to = at[j]
+            if within(site, to, reach) {
+                let _ = a.patch(site, .Imm26, to)
+                continue
+            }
+            let v = veneer.lookup((chunk[i] << 32) | j) ?? continue
+            a.put_veneer(v, to)
+            let _ = a.patch(site, .Imm26, v)
         }
     }
     (a.words, at)
 }
+
+const VENEER_WORDS: u64 = 3
+
+// adrp x16, to; add x16, x16, :lo12:to; br x16 at word `v`; both are
+// word offsets from a page-aligned start.
+priv fn Asm.put_veneer(mut a: Asm, v: u64, to: u64) {
+    let page_mask = 0xffff_ffff_ffff_f000u64
+    let pages = (((to * 4) & page_mask).to_i64() - ((v * 4) & page_mask).to_i64()) >> 12
+    let imm = (pages.to_u64() & 0x1f_ffff).to_u32()
+    a.words[v] = 0x9000_0000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | ADDR
+    a.words[v + 1] = 0x9100_0000 | (((to * 4) & 0xfff).to_u32() << 10) | (ADDR << 5) | ADDR
+    a.words[v + 2] = 0xd61f_0000 | (ADDR << 5)
+}
+
+priv fn within(site: u64, to: u64, reach: u64) -> bool {
+    let d = to.to_i64() - site.to_i64()
+    d >= 0 - reach.to_i64() && d < reach.to_i64()
+}
+
+/// How far `b` reaches, in words: ±128 MB.
+const CALL_REACH: u64 = 1 << 25
 
 /// Emits op `code[pc]`; returns how many ops it covered.
 /// Ops this backend lacks exit to the interpreter for one step.

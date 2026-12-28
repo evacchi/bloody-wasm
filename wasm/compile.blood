@@ -1,0 +1,1080 @@
+namespace wasm
+
+// One pass over a function body: decode each instruction, type-check it
+// (the spec's validation algorithm), and emit register ops.
+//
+// Each operand stack value carries its slot. A block's label slots (`base`)
+// are where its params start; results end up there too:
+//
+//   (block (result i32) ... (br 0) ...)      vals: [.. | x@7]   base = 5
+//      br 0  ─▶  Br { from: 7, to: 5, n: 1, target: <end> }
+//
+// Code after `unreachable`/`br`/`return` is validated but not emitted.
+
+const MAX_LOCAL_SLOTS: u64 = 1 << 20
+const NATURAL_ALIGN_LIMIT: u32 = 32
+
+@derive(Copy, Eq)
+priv enum CtlKind {
+    Func
+    Block
+    Loop
+    If
+    Else
+}
+
+/// A value on the validation stack. `.None` is the spec's unknown type.
+@derive(Copy)
+priv struct Val {
+    ty: Option<ValType>
+    slot: u32
+}
+
+priv struct Ctl {
+    kind: CtlKind
+    params: Vec<ValType>
+    results: Vec<ValType>
+    /// Value stack height on entry, params excluded.
+    height: u64
+    /// Label slots: where branch values go.
+    base: u32
+    /// First slot for values pushed inside this block.
+    floor: u32
+    unreachable: bool
+    /// No code is emitted: the block began in dead code.
+    dead: bool
+    /// A loop's first op.
+    start: u32
+    /// Branch ops that jump to this block's end.
+    fixups: Vec<u32>
+    /// An `if`'s conditional jump, to patch at `else` or `end`.
+    else_fixup: Option<u32>
+}
+
+priv struct Fc {
+    r: Reader
+    base_offset: u64
+    code: Vec<Op>
+    vals: Vec<Val>
+    ctls: Vec<Ctl>
+    local_types: Vec<ValType>
+    local_slots: Vec<u32>
+    max: u32
+}
+
+priv fn width(t: Option<ValType>) -> u32 {
+    if t is .Some(.V128) { 2 } else { 1 }
+}
+
+priv fn widths(ts: Vec<ValType>) -> u32 {
+    let n: u32 = 0
+    for t in ts {
+        n += width(.Some(t))
+    }
+    n
+}
+
+/// Validates and lowers one function body.
+pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { DecodeError, ValidateError } {
+    let ft = m.types[ty]
+    let c = Fc {
+        r: Reader.new(body.body),
+        base_offset: body.offset,
+        code: [],
+        vals: [],
+        ctls: [],
+        local_types: [],
+        local_slots: [],
+        max: 0,
+    }
+
+    // Lay out params, then locals.
+    let next: u32 = 0
+    for p in ft.params {
+        c.local_types.push(p)
+        c.local_slots.push(next)
+        next += width(.Some(p))
+    }
+    let params = next
+    for d in body.locals {
+        if next.to_u64() + d.count.to_u64() * 2 > MAX_LOCAL_SLOTS {
+            fail DecodeError { at: body.offset, why: "too many locals" }
+        }
+        for _ in 0..d.count {
+            c.local_types.push(d.ty)
+            c.local_slots.push(next)
+            next += width(.Some(d.ty))
+        }
+    }
+    c.max = next
+
+    c.ctls.push(Ctl {
+        kind: .Func,
+        params: [],
+        results: ft.results.clone(),
+        height: 0,
+        base: 0,
+        floor: next,
+        unreachable: false,
+        dead: false,
+        start: 0,
+        fixups: [],
+        else_fixup: .None,
+    })
+
+    while !c.ctls.is_empty() {
+        instr(mut c, m, env)?
+    }
+    if !c.r.at_end() {
+        fail c.r.fail("section size mismatch")
+    }
+
+    Func { ty, code: c.code, params, locals: next, frame: c.max }
+}
+
+// ── Stack and emission helpers ──────────────────────────────────────────
+
+priv fn Fc.invalid(c: Fc, why: str) -> ValidateError {
+    ValidateError { at: c.base_offset + c.r.pos(), why: why.clone() }
+}
+
+priv fn Fc.top(c: Fc) -> u64 { c.ctls.len() - 1 }
+
+/// Whether ops emitted now can run.
+priv fn Fc.live(c: Fc) -> bool {
+    let t = c.top()
+    !c.ctls[t].unreachable && !c.ctls[t].dead
+}
+
+priv fn Fc.pc(c: Fc) -> u32 { c.code.len().to_u32() }
+
+priv fn Fc.emit(mut c: Fc, op: Op) {
+    if c.live() {
+        c.code.push(op)
+    }
+}
+
+// Where the next pushed value goes.
+priv fn Fc.next_slot(c: Fc) -> u32 {
+    let ctl = c.ctls[c.top()]
+    if c.vals.len() > ctl.height {
+        let v = c.vals[c.vals.len() - 1]
+        return v.slot + width(v.ty)
+    }
+    ctl.floor
+}
+
+priv fn Fc.push_at(mut c: Fc, ty: Option<ValType>, slot: u32) -> u32 {
+    c.vals.push(Val { ty, slot })
+    let end = slot + width(ty)
+    if end > c.max {
+        c.max = end
+    }
+    slot
+}
+
+priv fn Fc.push(mut c: Fc, ty: ValType) -> u32 {
+    let s = c.next_slot()
+    c.push_at(.Some(ty), s)
+}
+
+priv fn Fc.pop_any(mut c: Fc) -> Val fails { ValidateError } {
+    let ctl = c.ctls[c.top()]
+    if c.vals.len() == ctl.height {
+        if ctl.unreachable {
+            return Val { ty: .None, slot: ctl.floor }
+        }
+        fail c.invalid("type mismatch")
+    }
+    c.vals.pop() ?? Val { ty: .None, slot: 0 }
+}
+
+/// Pops a value of type `want`; returns its slot.
+priv fn Fc.pop(mut c: Fc, want: ValType) -> u32 fails { ValidateError } {
+    let v = c.pop_any()?
+    if v.ty is .Some(t) && t != want {
+        fail c.invalid("type mismatch")
+    }
+    v.slot
+}
+
+/// Pops `ts` (last first); returns the slot of the first, or the next free slot when empty.
+priv fn Fc.pop_all(mut c: Fc, ts: Vec<ValType>) -> u32 fails { ValidateError } {
+    let slot = c.next_slot()
+    for k in 0..ts.len() {
+        slot = c.pop(ts[ts.len() - 1 - k])?
+    }
+    slot
+}
+
+/// Pushes `ts` from slot `at` on.
+priv fn Fc.push_all(mut c: Fc, ts: Vec<ValType>, at: u32) {
+    let s = at
+    for t in ts {
+        c.push_at(.Some(t), s)
+        s += width(.Some(t))
+    }
+}
+
+priv fn Fc.set_unreachable(mut c: Fc) {
+    let t = c.top()
+    c.vals.truncate(c.ctls[t].height)
+    c.ctls[t].unreachable = true
+}
+
+priv fn Fc.label_types(c: Fc, depth: u32) -> Vec<ValType> fails { ValidateError } {
+    if depth.to_u64() >= c.ctls.len() {
+        fail c.invalid("unknown label")
+    }
+    let ctl = c.ctls[c.top() - depth.to_u64()]
+    if ctl.kind == .Loop { ctl.params.clone() } else { ctl.results.clone() }
+}
+
+/// Emits exactly one op that branches to label `depth`, carrying the values on top.
+/// The caller has checked the values' types.
+priv fn Fc.branch(mut c: Fc, depth: u32) fails { ValidateError } {
+    let ts = c.label_types(depth)?
+    let n = widths(ts)
+    let from = if ts.is_empty() { 0 } else { c.vals[c.vals.len() - ts.len()].slot }
+    let i = c.top() - depth.to_u64()
+    let kind = c.ctls[i].kind
+    let to = c.ctls[i].base
+
+    if !c.live() {
+        return
+    }
+    if kind == .Func {
+        c.emit(.Return { from, n })
+        return
+    }
+
+    let target = if kind == .Loop { c.ctls[i].start } else { 0 }
+    if kind != .Loop {
+        c.ctls[i].fixups.push(c.pc())
+    }
+    if n == 0 || from == to {
+        c.emit(.Jump(target))
+    } else {
+        c.emit(.Br(Br { from, to, n, target }))
+    }
+}
+
+/// What a label check leaves on the stack.
+@derive(Copy, Eq)
+priv enum Refill {
+    /// The label's types (`br_if`).
+    LabelTypes
+    /// The popped values, unknown ones staying unknown (`br_table`).
+    Popped
+}
+
+/// Checks the label's values are on top, then refills the stack.
+priv fn Fc.check_label(mut c: Fc, depth: u32, refill: Refill) fails { ValidateError } {
+    let ts = c.label_types(depth)?
+    if refill == .LabelTypes {
+        let at = c.pop_all(ts)?
+        c.push_all(ts, at)
+        return
+    }
+
+    let popped: Vec<Val> = []
+    for k in 0..ts.len() {
+        let v = c.pop_any()?
+        let want = ts[ts.len() - 1 - k]
+        if v.ty is .Some(t) && t != want {
+            fail c.invalid("type mismatch")
+        }
+        popped.push(v)
+    }
+    for k in 0..popped.len() {
+        c.vals.push(popped[popped.len() - 1 - k])
+    }
+}
+
+// Rewrites a forward branch's target.
+priv fn Fc.patch(mut c: Fc, pc: u32, target: u32) {
+    let op: Op = match c.code[pc] {
+        .Jump(_) => .Jump(target),
+        .Br(b) => .Br(Br { target, ..b }),
+        .BrIf { cond, .. } => .BrIf { cond, target },
+        .BrIfNot { cond, .. } => .BrIfNot { cond, target },
+        other => other,
+    }
+    c.code[pc] = op
+}
+
+/// Moves `n` slots of fallthrough values from `from` to `to`, when they differ.
+priv fn Fc.move_slots(mut c: Fc, from: u32, to: u32, n: u32) {
+    if from == to {
+        return
+    }
+    for k in 0..n {
+        c.emit(.Copy(Un { d: to + k, a: from + k }))
+    }
+}
+
+// ── Typed op helpers ────────────────────────────────────────────────────
+
+priv fn Fc.un(mut c: Fc, input: ValType, output: ValType) -> Un fails { ValidateError } {
+    let a = c.pop(input)?
+    let d = c.push(output)
+    Un { d, a }
+}
+
+priv fn Fc.bin(mut c: Fc, input: ValType, output: ValType) -> Bin fails { ValidateError } {
+    let b = c.pop(input)?
+    let a = c.pop(input)?
+    let d = c.push(output)
+    Bin { d, a, b }
+}
+
+priv fn Fc.load(mut c: Fc, env: Env, output: ValType, natural: u32) -> Ld fails { DecodeError, ValidateError } {
+    let off = memarg(mut c, env, natural)?
+    let a = c.pop(.I32)?
+    let d = c.push(output)
+    Ld { d, a, off }
+}
+
+priv fn Fc.store(mut c: Fc, env: Env, input: ValType, natural: u32) -> St fails { DecodeError, ValidateError } {
+    let off = memarg(mut c, env, natural)?
+    let v = c.pop(input)?
+    let a = c.pop(.I32)?
+    St { a, v, off }
+}
+
+// `memarg`: alignment exponent, then offset. `natural` is the access's natural exponent.
+priv fn memarg(mut c: Fc, env: Env, natural: u32) -> u32 fails { DecodeError, ValidateError } {
+    let align = c.r.u32()?
+    if align >= NATURAL_ALIGN_LIMIT {
+        fail c.r.fail("malformed memop flags")
+    }
+    let off = c.r.u32()?
+    need_memory(c, env)?
+    if align > natural {
+        fail c.invalid("alignment must not be larger than natural")
+    }
+    off
+}
+
+priv fn need_memory(c: Fc, env: Env) fails { ValidateError } {
+    if env.mems.is_empty() {
+        fail c.invalid("unknown memory 0")
+    }
+}
+
+priv fn zero_byte(mut c: Fc) fails { DecodeError } {
+    if c.r.byte()? != 0 {
+        fail c.r.fail("zero byte expected")
+    }
+}
+
+priv fn need_table(c: Fc, env: Env, t: u32) -> TableType fails { ValidateError } {
+    if t.to_u64() >= env.tables.len() {
+        fail c.invalid("unknown table $t")
+    }
+    env.tables[t]
+}
+
+// ── Control ─────────────────────────────────────────────────────────────
+
+/// A block type: `[] -> []`, `[] -> [t]`, or a type index.
+priv fn block_type(mut c: Fc, m: Module) -> FuncType fails { DecodeError, ValidateError } {
+    let .Some(b) = c.r.peek() else {
+        fail c.r.fail(UNEXPECTED_END)
+    }
+    if b == 0x40 {
+        let _ = c.r.byte()?
+        return FuncType { params: [], results: [] }
+    }
+    if b >= 0x40 && b < 0x80 {
+        return FuncType { params: [], results: [val_type(mut c.r)?] }
+    }
+    let idx = c.r.s33()?
+    if idx < 0 || idx.to_u64() >= m.types.len() {
+        fail c.invalid("unknown type")
+    }
+    m.types[idx.to_u64()].clone()
+}
+
+priv fn Fc.open(mut c: Fc, kind: CtlKind, move bt: FuncType, base: u32, floor: u32) {
+    let dead = !c.live()
+    let height = c.vals.len()
+    let start = c.pc()
+    c.ctls.push(Ctl {
+        kind,
+        params: bt.params,
+        results: bt.results,
+        height,
+        base,
+        floor,
+        unreachable: false,
+        dead,
+        start,
+        fixups: [],
+        else_fixup: .None,
+    })
+}
+
+priv fn Fc.block(mut c: Fc, m: Module, kind: CtlKind) fails { DecodeError, ValidateError } {
+    let bt = block_type(mut c, m)?
+    let base = c.pop_all(bt.params)?
+    let ps = bt.params.clone()
+    c.open(kind, move bt, base, base)
+    c.push_all(ps, base)
+}
+
+// `if` with params: the then-branch works on a copy above the params, so the
+// else-branch still finds them intact at `base`.
+priv fn Fc.if_(mut c: Fc, m: Module) fails { DecodeError, ValidateError } {
+    let bt = block_type(mut c, m)?
+    let cond = c.pop(.I32)?
+    let base = c.pop_all(bt.params)?
+    let n = widths(bt.params)
+
+    let skip = c.pc()
+    let live = c.live()
+    c.emit(.BrIfNot { cond, target: 0 })
+    c.move_slots(base, base + n, n)
+
+    let ps = bt.params.clone()
+    c.open(.If, move bt, base, base + n)
+    let t = c.top()
+    if live {
+        c.ctls[t].else_fixup = .Some(skip)
+    }
+    c.push_all(ps, base + n)
+}
+
+// Checks the block's results are exactly what's left, and moves them to `base`.
+priv fn Fc.close_values(mut c: Fc) fails { ValidateError } {
+    let t = c.top()
+    let rs = c.ctls[t].results.clone()
+    let from = c.pop_all(rs)?
+    if c.vals.len() != c.ctls[t].height {
+        fail c.invalid("type mismatch")
+    }
+    c.move_slots(from, c.ctls[t].base, widths(rs))
+}
+
+priv fn Fc.else_(mut c: Fc) fails { ValidateError } {
+    let t = c.top()
+    if c.ctls[t].kind != .If {
+        fail c.invalid("else without if")
+    }
+    c.close_values()?
+
+    // The then-branch jumps over the else-branch.
+    if c.live() {
+        c.ctls[t].fixups.push(c.pc())
+        c.emit(.Jump(0))
+    }
+    if c.ctls[t].else_fixup is .Some(pc) {
+        let here = c.pc()
+        c.patch(pc, here)
+        c.ctls[t].else_fixup = .None
+    }
+
+    c.vals.truncate(c.ctls[t].height)
+    let base = c.ctls[t].base
+    c.ctls[t].kind = .Else
+    c.ctls[t].unreachable = false
+    c.ctls[t].floor = base
+    let ps = c.ctls[t].params.clone()
+    c.push_all(ps, base)
+}
+
+priv fn Fc.end(mut c: Fc) fails { ValidateError } {
+    let t = c.top()
+    let kind = c.ctls[t].kind
+    if kind == .If && c.ctls[t].params != c.ctls[t].results {
+        fail c.invalid("type mismatch")
+    }
+
+    if kind == .Func {
+        let rs = c.ctls[t].results.clone()
+        let from = c.pop_all(rs)?
+        if c.vals.len() != 0 {
+            fail c.invalid("type mismatch")
+        }
+        c.emit(.Return { from, n: widths(rs) })
+        c.ctls.truncate(t)
+        return
+    }
+
+    c.close_values()?
+    let here = c.pc()
+    if c.ctls[t].else_fixup is .Some(pc) {
+        c.patch(pc, here)
+    }
+    let fixups = c.ctls[t].fixups.clone()
+    for pc in fixups {
+        c.patch(pc, here)
+    }
+
+    let rs = c.ctls[t].results.clone()
+    let base = c.ctls[t].base
+    c.ctls.truncate(t)
+    c.push_all(rs, base)
+}
+
+priv fn Fc.br_table(mut c: Fc) fails { DecodeError, ValidateError } {
+    let n = c.r.u32()?
+    let labels: Vec<u32> = []
+    for _ in 0..n {
+        labels.push(c.r.u32()?)
+    }
+    let default = c.r.u32()?
+    let idx = c.pop(.I32)?
+
+    let arity = c.label_types(default)?.len()
+    for l in labels {
+        if c.label_types(l)?.len() != arity {
+            fail c.invalid("type mismatch")
+        }
+        c.check_label(l, .Popped)?
+    }
+    c.check_label(default, .Popped)?
+
+    c.emit(.BrTable { idx, count: n })
+    for l in labels {
+        c.branch(l)?
+    }
+    c.branch(default)?
+    c.set_unreachable()
+}
+
+// ── Calls ───────────────────────────────────────────────────────────────
+
+priv fn Fc.call(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+    let f = c.r.u32()?
+    if f.to_u64() >= env.funcs.len() {
+        fail c.invalid("unknown function $f")
+    }
+    let ft = m.types[env.funcs[f]]
+    let base = c.pop_all(ft.params)?
+    c.emit(.Call { func: f, base })
+    c.push_all(ft.results, base)
+}
+
+priv fn Fc.call_indirect(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+    let ty = c.r.u32()?
+    let table = c.r.u32()?
+    let tt = need_table(c, env, table)?
+    if tt.elem != .FuncRef {
+        fail c.invalid("type mismatch")
+    }
+    if ty.to_u64() >= m.types.len() {
+        fail c.invalid("unknown type")
+    }
+    let ft = m.types[ty]
+    let idx = c.pop(.I32)?
+    let base = c.pop_all(ft.params)?
+    c.emit(.CallIndirect { ty, table, idx, base })
+    c.push_all(ft.results, base)
+}
+
+// ── Variables ───────────────────────────────────────────────────────────
+
+priv fn Fc.local(mut c: Fc) -> u64 fails { DecodeError, ValidateError } {
+    let x = c.r.u32()?
+    if x.to_u64() >= c.local_types.len() {
+        fail c.invalid("unknown local $x")
+    }
+    x.to_u64()
+}
+
+priv fn Fc.global(c: Fc, env: Env, g: u32) -> GlobalType fails { ValidateError } {
+    if g.to_u64() >= env.globals.len() {
+        fail c.invalid("unknown global $g")
+    }
+    env.globals[g]
+}
+
+// ── Parametric ──────────────────────────────────────────────────────────
+
+priv fn Fc.select(mut c: Fc, typed: Option<ValType>) fails { ValidateError } {
+    let cond = c.pop(.I32)?
+    let b = c.pop_any()?
+    let a = c.pop_any()?
+
+    let ty: Option<ValType> = match typed {
+        .Some(t) => {
+            if (a.ty is .Some(x) && x != t) || (b.ty is .Some(y) && y != t) {
+                fail c.invalid("type mismatch")
+            }
+            .Some(t)
+        }
+        .None => {
+            let t = if a.ty is .Some(x) { .Some(x) } else { b.ty }
+            if (a.ty is .Some(x) && b.ty is .Some(y) && x != y) || (t is .Some(r) && r.is_ref()) {
+                fail c.invalid("type mismatch")
+            }
+            t
+        }
+    }
+
+    let d = c.next_slot()
+    c.push_at(ty, d)
+    c.emit(.Select { d, a: a.slot, b: b.slot, c: cond })
+}
+
+// ── The instruction switch ──────────────────────────────────────────────
+
+priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+    let op = c.r.byte()?
+    match op {
+        0x00 => {
+            c.emit(.Unreachable)
+            c.set_unreachable()
+        }
+        0x01 => {}
+        0x02 => c.block(m, .Block)?,
+        0x03 => c.block(m, .Loop)?,
+        0x04 => c.if_(m)?,
+        0x05 => c.else_()?,
+        0x0b => c.end()?,
+        0x0c => {
+            let l = c.r.u32()?
+            c.check_label(l, .LabelTypes)?
+            c.branch(l)?
+            c.set_unreachable()
+        }
+        0x0d => {
+            let l = c.r.u32()?
+            let cond = c.pop(.I32)?
+            c.check_label(l, .LabelTypes)?
+            br_if(mut c, l, cond)?
+        }
+        0x0e => c.br_table()?,
+        0x0f => {
+            c.check_label(c.top().to_u32(), .LabelTypes)?
+            c.branch(c.top().to_u32())?
+            c.set_unreachable()
+        }
+        0x10 => c.call(m, env)?,
+        0x11 => c.call_indirect(m, env)?,
+
+        0x1a => {
+            let _ = c.pop_any()?
+        }
+        0x1b => c.select(.None)?,
+        0x1c => {
+            if c.r.u32()? != 1 {
+                fail c.invalid("invalid result arity")
+            }
+            let t = val_type(mut c.r)?
+            c.select(.Some(t))?
+        }
+
+        0x20 => {
+            let x = c.local()?
+            let d = c.push(c.local_types[x])
+            c.emit(.Copy(Un { d, a: c.local_slots[x] }))
+        }
+        0x21 => {
+            let x = c.local()?
+            let a = c.pop(c.local_types[x])?
+            c.emit(.Copy(Un { d: c.local_slots[x], a }))
+        }
+        0x22 => {
+            let x = c.local()?
+            let a = c.pop(c.local_types[x])?
+            c.push_at(.Some(c.local_types[x]), a)
+            c.emit(.Copy(Un { d: c.local_slots[x], a }))
+        }
+        0x23 => {
+            let g = c.r.u32()?
+            let gt = c.global(env, g)?
+            let d = c.push(gt.val)
+            c.emit(.GlobalGet { d, g })
+        }
+        0x24 => {
+            let g = c.r.u32()?
+            let gt = c.global(env, g)?
+            if gt.mutability != .Var {
+                fail c.invalid("global is immutable")
+            }
+            let s = c.pop(gt.val)?
+            c.emit(.GlobalSet { g, s })
+        }
+        0x25 => {
+            let t = c.r.u32()?
+            let tt = need_table(c, env, t)?
+            let idx = c.pop(.I32)?
+            let d = c.push(tt.elem)
+            c.emit(.TableGet { d, table: t, idx })
+        }
+        0x26 => {
+            let t = c.r.u32()?
+            let tt = need_table(c, env, t)?
+            let v = c.pop(tt.elem)?
+            let idx = c.pop(.I32)?
+            c.emit(.TableSet { table: t, idx, v })
+        }
+
+        0x28 => c.emit(.I32Load(c.load(env, .I32, 2)?)),
+        0x29 => c.emit(.I64Load(c.load(env, .I64, 3)?)),
+        0x2a => c.emit(.F32Load(c.load(env, .F32, 2)?)),
+        0x2b => c.emit(.F64Load(c.load(env, .F64, 3)?)),
+        0x2c => c.emit(.I32Load8S(c.load(env, .I32, 0)?)),
+        0x2d => c.emit(.I32Load8U(c.load(env, .I32, 0)?)),
+        0x2e => c.emit(.I32Load16S(c.load(env, .I32, 1)?)),
+        0x2f => c.emit(.I32Load16U(c.load(env, .I32, 1)?)),
+        0x30 => c.emit(.I64Load8S(c.load(env, .I64, 0)?)),
+        0x31 => c.emit(.I64Load8U(c.load(env, .I64, 0)?)),
+        0x32 => c.emit(.I64Load16S(c.load(env, .I64, 1)?)),
+        0x33 => c.emit(.I64Load16U(c.load(env, .I64, 1)?)),
+        0x34 => c.emit(.I64Load32S(c.load(env, .I64, 2)?)),
+        0x35 => c.emit(.I64Load32U(c.load(env, .I64, 2)?)),
+        0x36 => c.emit(.I32Store(c.store(env, .I32, 2)?)),
+        0x37 => c.emit(.I64Store(c.store(env, .I64, 3)?)),
+        0x38 => c.emit(.F32Store(c.store(env, .F32, 2)?)),
+        0x39 => c.emit(.F64Store(c.store(env, .F64, 3)?)),
+        0x3a => c.emit(.I32Store8(c.store(env, .I32, 0)?)),
+        0x3b => c.emit(.I32Store16(c.store(env, .I32, 1)?)),
+        0x3c => c.emit(.I64Store8(c.store(env, .I64, 0)?)),
+        0x3d => c.emit(.I64Store16(c.store(env, .I64, 1)?)),
+        0x3e => c.emit(.I64Store32(c.store(env, .I64, 2)?)),
+        0x3f => {
+            zero_byte(mut c)?
+            need_memory(c, env)?
+            let d = c.push(.I32)
+            c.emit(.MemorySize(d))
+        }
+        0x40 => {
+            zero_byte(mut c)?
+            need_memory(c, env)?
+            let d = c.pop(.I32)?
+            c.push_at(.Some(.I32), d)
+            c.emit(.MemoryGrow(d))
+        }
+
+        0x41 => {
+            let v = c.r.s32()?
+            let d = c.push(.I32)
+            c.emit(.Const { d, v: v.to_u32().to_u64() })
+        }
+        0x42 => {
+            let v = c.r.s64()?
+            let d = c.push(.I64)
+            c.emit(.Const { d, v: v.to_u64() })
+        }
+        0x43 => {
+            let v = c.r.u32_le()?
+            let d = c.push(.F32)
+            c.emit(.Const { d, v: v.to_u64() })
+        }
+        0x44 => {
+            let v = c.r.u64_le()?
+            let d = c.push(.F64)
+            c.emit(.Const { d, v })
+        }
+
+        0x45 => c.emit(.I32Eqz(c.un(.I32, .I32)?)),
+        0x46 => c.emit(.I32Eq(c.bin(.I32, .I32)?)),
+        0x47 => c.emit(.I32Ne(c.bin(.I32, .I32)?)),
+        0x48 => c.emit(.I32LtS(c.bin(.I32, .I32)?)),
+        0x49 => c.emit(.I32LtU(c.bin(.I32, .I32)?)),
+        0x4a => c.emit(.I32GtS(c.bin(.I32, .I32)?)),
+        0x4b => c.emit(.I32GtU(c.bin(.I32, .I32)?)),
+        0x4c => c.emit(.I32LeS(c.bin(.I32, .I32)?)),
+        0x4d => c.emit(.I32LeU(c.bin(.I32, .I32)?)),
+        0x4e => c.emit(.I32GeS(c.bin(.I32, .I32)?)),
+        0x4f => c.emit(.I32GeU(c.bin(.I32, .I32)?)),
+        0x50 => c.emit(.I64Eqz(c.un(.I64, .I32)?)),
+        0x51 => c.emit(.I64Eq(c.bin(.I64, .I32)?)),
+        0x52 => c.emit(.I64Ne(c.bin(.I64, .I32)?)),
+        0x53 => c.emit(.I64LtS(c.bin(.I64, .I32)?)),
+        0x54 => c.emit(.I64LtU(c.bin(.I64, .I32)?)),
+        0x55 => c.emit(.I64GtS(c.bin(.I64, .I32)?)),
+        0x56 => c.emit(.I64GtU(c.bin(.I64, .I32)?)),
+        0x57 => c.emit(.I64LeS(c.bin(.I64, .I32)?)),
+        0x58 => c.emit(.I64LeU(c.bin(.I64, .I32)?)),
+        0x59 => c.emit(.I64GeS(c.bin(.I64, .I32)?)),
+        0x5a => c.emit(.I64GeU(c.bin(.I64, .I32)?)),
+        0x5b => c.emit(.F32Eq(c.bin(.F32, .I32)?)),
+        0x5c => c.emit(.F32Ne(c.bin(.F32, .I32)?)),
+        0x5d => c.emit(.F32Lt(c.bin(.F32, .I32)?)),
+        0x5e => c.emit(.F32Gt(c.bin(.F32, .I32)?)),
+        0x5f => c.emit(.F32Le(c.bin(.F32, .I32)?)),
+        0x60 => c.emit(.F32Ge(c.bin(.F32, .I32)?)),
+        0x61 => c.emit(.F64Eq(c.bin(.F64, .I32)?)),
+        0x62 => c.emit(.F64Ne(c.bin(.F64, .I32)?)),
+        0x63 => c.emit(.F64Lt(c.bin(.F64, .I32)?)),
+        0x64 => c.emit(.F64Gt(c.bin(.F64, .I32)?)),
+        0x65 => c.emit(.F64Le(c.bin(.F64, .I32)?)),
+        0x66 => c.emit(.F64Ge(c.bin(.F64, .I32)?)),
+
+        0x67 => c.emit(.I32Clz(c.un(.I32, .I32)?)),
+        0x68 => c.emit(.I32Ctz(c.un(.I32, .I32)?)),
+        0x69 => c.emit(.I32Popcnt(c.un(.I32, .I32)?)),
+        0x6a => c.emit(.I32Add(c.bin(.I32, .I32)?)),
+        0x6b => c.emit(.I32Sub(c.bin(.I32, .I32)?)),
+        0x6c => c.emit(.I32Mul(c.bin(.I32, .I32)?)),
+        0x6d => c.emit(.I32DivS(c.bin(.I32, .I32)?)),
+        0x6e => c.emit(.I32DivU(c.bin(.I32, .I32)?)),
+        0x6f => c.emit(.I32RemS(c.bin(.I32, .I32)?)),
+        0x70 => c.emit(.I32RemU(c.bin(.I32, .I32)?)),
+        0x71 => c.emit(.I32And(c.bin(.I32, .I32)?)),
+        0x72 => c.emit(.I32Or(c.bin(.I32, .I32)?)),
+        0x73 => c.emit(.I32Xor(c.bin(.I32, .I32)?)),
+        0x74 => c.emit(.I32Shl(c.bin(.I32, .I32)?)),
+        0x75 => c.emit(.I32ShrS(c.bin(.I32, .I32)?)),
+        0x76 => c.emit(.I32ShrU(c.bin(.I32, .I32)?)),
+        0x77 => c.emit(.I32Rotl(c.bin(.I32, .I32)?)),
+        0x78 => c.emit(.I32Rotr(c.bin(.I32, .I32)?)),
+        0x79 => c.emit(.I64Clz(c.un(.I64, .I64)?)),
+        0x7a => c.emit(.I64Ctz(c.un(.I64, .I64)?)),
+        0x7b => c.emit(.I64Popcnt(c.un(.I64, .I64)?)),
+        0x7c => c.emit(.I64Add(c.bin(.I64, .I64)?)),
+        0x7d => c.emit(.I64Sub(c.bin(.I64, .I64)?)),
+        0x7e => c.emit(.I64Mul(c.bin(.I64, .I64)?)),
+        0x7f => c.emit(.I64DivS(c.bin(.I64, .I64)?)),
+        0x80 => c.emit(.I64DivU(c.bin(.I64, .I64)?)),
+        0x81 => c.emit(.I64RemS(c.bin(.I64, .I64)?)),
+        0x82 => c.emit(.I64RemU(c.bin(.I64, .I64)?)),
+        0x83 => c.emit(.I64And(c.bin(.I64, .I64)?)),
+        0x84 => c.emit(.I64Or(c.bin(.I64, .I64)?)),
+        0x85 => c.emit(.I64Xor(c.bin(.I64, .I64)?)),
+        0x86 => c.emit(.I64Shl(c.bin(.I64, .I64)?)),
+        0x87 => c.emit(.I64ShrS(c.bin(.I64, .I64)?)),
+        0x88 => c.emit(.I64ShrU(c.bin(.I64, .I64)?)),
+        0x89 => c.emit(.I64Rotl(c.bin(.I64, .I64)?)),
+        0x8a => c.emit(.I64Rotr(c.bin(.I64, .I64)?)),
+
+        0x8b => c.emit(.F32Abs(c.un(.F32, .F32)?)),
+        0x8c => c.emit(.F32Neg(c.un(.F32, .F32)?)),
+        0x8d => c.emit(.F32Ceil(c.un(.F32, .F32)?)),
+        0x8e => c.emit(.F32Floor(c.un(.F32, .F32)?)),
+        0x8f => c.emit(.F32Trunc(c.un(.F32, .F32)?)),
+        0x90 => c.emit(.F32Nearest(c.un(.F32, .F32)?)),
+        0x91 => c.emit(.F32Sqrt(c.un(.F32, .F32)?)),
+        0x92 => c.emit(.F32Add(c.bin(.F32, .F32)?)),
+        0x93 => c.emit(.F32Sub(c.bin(.F32, .F32)?)),
+        0x94 => c.emit(.F32Mul(c.bin(.F32, .F32)?)),
+        0x95 => c.emit(.F32Div(c.bin(.F32, .F32)?)),
+        0x96 => c.emit(.F32Min(c.bin(.F32, .F32)?)),
+        0x97 => c.emit(.F32Max(c.bin(.F32, .F32)?)),
+        0x98 => c.emit(.F32Copysign(c.bin(.F32, .F32)?)),
+        0x99 => c.emit(.F64Abs(c.un(.F64, .F64)?)),
+        0x9a => c.emit(.F64Neg(c.un(.F64, .F64)?)),
+        0x9b => c.emit(.F64Ceil(c.un(.F64, .F64)?)),
+        0x9c => c.emit(.F64Floor(c.un(.F64, .F64)?)),
+        0x9d => c.emit(.F64Trunc(c.un(.F64, .F64)?)),
+        0x9e => c.emit(.F64Nearest(c.un(.F64, .F64)?)),
+        0x9f => c.emit(.F64Sqrt(c.un(.F64, .F64)?)),
+        0xa0 => c.emit(.F64Add(c.bin(.F64, .F64)?)),
+        0xa1 => c.emit(.F64Sub(c.bin(.F64, .F64)?)),
+        0xa2 => c.emit(.F64Mul(c.bin(.F64, .F64)?)),
+        0xa3 => c.emit(.F64Div(c.bin(.F64, .F64)?)),
+        0xa4 => c.emit(.F64Min(c.bin(.F64, .F64)?)),
+        0xa5 => c.emit(.F64Max(c.bin(.F64, .F64)?)),
+        0xa6 => c.emit(.F64Copysign(c.bin(.F64, .F64)?)),
+
+        0xa7 => c.emit(.I32WrapI64(c.un(.I64, .I32)?)),
+        0xa8 => c.emit(.I32TruncF32S(c.un(.F32, .I32)?)),
+        0xa9 => c.emit(.I32TruncF32U(c.un(.F32, .I32)?)),
+        0xaa => c.emit(.I32TruncF64S(c.un(.F64, .I32)?)),
+        0xab => c.emit(.I32TruncF64U(c.un(.F64, .I32)?)),
+        0xac => c.emit(.I64ExtendI32S(c.un(.I32, .I64)?)),
+        0xad => c.emit(.I64ExtendI32U(c.un(.I32, .I64)?)),
+        0xae => c.emit(.I64TruncF32S(c.un(.F32, .I64)?)),
+        0xaf => c.emit(.I64TruncF32U(c.un(.F32, .I64)?)),
+        0xb0 => c.emit(.I64TruncF64S(c.un(.F64, .I64)?)),
+        0xb1 => c.emit(.I64TruncF64U(c.un(.F64, .I64)?)),
+        0xb2 => c.emit(.F32ConvertI32S(c.un(.I32, .F32)?)),
+        0xb3 => c.emit(.F32ConvertI32U(c.un(.I32, .F32)?)),
+        0xb4 => c.emit(.F32ConvertI64S(c.un(.I64, .F32)?)),
+        0xb5 => c.emit(.F32ConvertI64U(c.un(.I64, .F32)?)),
+        0xb6 => c.emit(.F32DemoteF64(c.un(.F64, .F32)?)),
+        0xb7 => c.emit(.F64ConvertI32S(c.un(.I32, .F64)?)),
+        0xb8 => c.emit(.F64ConvertI32U(c.un(.I32, .F64)?)),
+        0xb9 => c.emit(.F64ConvertI64S(c.un(.I64, .F64)?)),
+        0xba => c.emit(.F64ConvertI64U(c.un(.I64, .F64)?)),
+        0xbb => c.emit(.F64PromoteF32(c.un(.F32, .F64)?)),
+        0xbc => {
+            let _ = c.un(.F32, .I32)?
+        }
+        0xbd => {
+            let _ = c.un(.F64, .I64)?
+        }
+        0xbe => {
+            let _ = c.un(.I32, .F32)?
+        }
+        0xbf => {
+            let _ = c.un(.I64, .F64)?
+        }
+        0xc0 => c.emit(.I32Extend8S(c.un(.I32, .I32)?)),
+        0xc1 => c.emit(.I32Extend16S(c.un(.I32, .I32)?)),
+        0xc2 => c.emit(.I64Extend8S(c.un(.I64, .I64)?)),
+        0xc3 => c.emit(.I64Extend16S(c.un(.I64, .I64)?)),
+        0xc4 => c.emit(.I64Extend32S(c.un(.I64, .I64)?)),
+
+        0xd0 => {
+            let t = ref_type(mut c.r)?
+            let d = c.push(t)
+            c.emit(.Const { d, v: 0 })
+        }
+        0xd1 => {
+            let v = c.pop_any()?
+            if v.ty is .Some(t) && !t.is_ref() {
+                fail c.invalid("type mismatch")
+            }
+            let d = c.push(.I32)
+            c.emit(.RefIsNull(Un { d, a: v.slot }))
+        }
+        0xd2 => {
+            let f = c.r.u32()?
+            if f.to_u64() >= env.funcs.len() {
+                fail c.invalid("unknown function $f")
+            }
+            if !env.refs.contains(f) {
+                fail c.invalid("undeclared function reference")
+            }
+            let d = c.push(.FuncRef)
+            c.emit(.RefFunc { d, f })
+        }
+
+        0xfc => misc(mut c, env)?,
+        _ => fail c.r.fail("illegal opcode"),
+    }
+}
+
+priv fn br_if(mut c: Fc, l: u32, cond: u32) fails { ValidateError } {
+    let ts = c.label_types(l)?
+    let i = c.top() - l.to_u64()
+    let kind = c.ctls[i].kind
+    let from = if ts.is_empty() { 0 } else { c.vals[c.vals.len() - ts.len()].slot }
+    let plain = kind != .Func && (ts.is_empty() || from == c.ctls[i].base)
+
+    if !c.live() {
+        return
+    }
+    if plain {
+        let target = if kind == .Loop { c.ctls[i].start } else { 0 }
+        if kind != .Loop {
+            c.ctls[i].fixups.push(c.pc())
+        }
+        c.emit(.BrIf { cond, target })
+        return
+    }
+
+    // Values must move: skip over an unconditional branch when the condition is zero.
+    let skip = c.pc()
+    c.emit(.BrIfNot { cond, target: 0 })
+    c.branch(l)?
+    let here = c.pc()
+    c.patch(skip, here)
+}
+
+// 0xFC prefix: saturating truncation and bulk memory/table ops.
+priv fn misc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let sub = c.r.u32()?
+    match sub {
+        0 => c.emit(.I32TruncSatF32S(c.un(.F32, .I32)?)),
+        1 => c.emit(.I32TruncSatF32U(c.un(.F32, .I32)?)),
+        2 => c.emit(.I32TruncSatF64S(c.un(.F64, .I32)?)),
+        3 => c.emit(.I32TruncSatF64U(c.un(.F64, .I32)?)),
+        4 => c.emit(.I64TruncSatF32S(c.un(.F32, .I64)?)),
+        5 => c.emit(.I64TruncSatF32U(c.un(.F32, .I64)?)),
+        6 => c.emit(.I64TruncSatF64S(c.un(.F64, .I64)?)),
+        7 => c.emit(.I64TruncSatF64U(c.un(.F64, .I64)?)),
+        8 => {
+            let data = c.r.u32()?
+            zero_byte(mut c)?
+            need_data(c, env, data)?
+            need_memory(c, env)?
+            let base = three(mut c, .I32, .I32, .I32)?
+            c.emit(.MemoryInit { data, base })
+        }
+        9 => {
+            let data = c.r.u32()?
+            need_data(c, env, data)?
+            c.emit(.DataDrop(data))
+        }
+        10 => {
+            zero_byte(mut c)?
+            zero_byte(mut c)?
+            need_memory(c, env)?
+            let base = three(mut c, .I32, .I32, .I32)?
+            c.emit(.MemoryCopy(base))
+        }
+        11 => {
+            zero_byte(mut c)?
+            need_memory(c, env)?
+            let base = three(mut c, .I32, .I32, .I32)?
+            c.emit(.MemoryFill(base))
+        }
+        12 => {
+            let elem = c.r.u32()?
+            let table = c.r.u32()?
+            let tt = need_table(c, env, table)?
+            let et = need_elem(c, env, elem)?
+            if tt.elem != et {
+                fail c.invalid("type mismatch")
+            }
+            let base = three(mut c, .I32, .I32, .I32)?
+            c.emit(.TableInit { table, elem, base })
+        }
+        13 => {
+            let elem = c.r.u32()?
+            let _ = need_elem(c, env, elem)?
+            c.emit(.ElemDrop(elem))
+        }
+        14 => {
+            let dst = c.r.u32()?
+            let src = c.r.u32()?
+            let dt = need_table(c, env, dst)?
+            let st = need_table(c, env, src)?
+            if dt.elem != st.elem {
+                fail c.invalid("type mismatch")
+            }
+            let base = three(mut c, .I32, .I32, .I32)?
+            c.emit(.TableCopy { dst, src, base })
+        }
+        15 => {
+            let table = c.r.u32()?
+            let tt = need_table(c, env, table)?
+            let _ = c.pop(.I32)?
+            let d = c.pop(tt.elem)?
+            c.push_at(.Some(.I32), d)
+            c.emit(.TableGrow { d, table })
+        }
+        16 => {
+            let table = c.r.u32()?
+            let _ = need_table(c, env, table)?
+            let d = c.push(.I32)
+            c.emit(.TableSize { d, table })
+        }
+        17 => {
+            let table = c.r.u32()?
+            let tt = need_table(c, env, table)?
+            let base = three(mut c, .I32, tt.elem, .I32)?
+            c.emit(.TableFill { table, base })
+        }
+        _ => fail c.r.fail("illegal opcode"),
+    }
+}
+
+// Pops three operands `[a b c]` of the given types; returns the slot of `a`.
+priv fn three(mut c: Fc, a: ValType, b: ValType, last: ValType) -> u32 fails { ValidateError } {
+    let _ = c.pop(last)?
+    let _ = c.pop(b)?
+    c.pop(a)?
+}
+
+priv fn need_data(c: Fc, env: Env, data: u32) fails { DecodeError, ValidateError } {
+    let .Some(n) = env.data_count else {
+        fail c.r.fail("data count section required")
+    }
+    if data >= n {
+        fail c.invalid("unknown data segment $data")
+    }
+}
+
+priv fn need_elem(c: Fc, env: Env, elem: u32) -> ValType fails { ValidateError } {
+    if elem.to_u64() >= env.elems.len() {
+        fail c.invalid("unknown elem segment $elem")
+    }
+    env.elems[elem]
+}

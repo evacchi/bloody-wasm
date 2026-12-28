@@ -1,0 +1,268 @@
+namespace wasm
+
+// Module-level validation, then one validate-and-lower pass per function body.
+
+/// An invalid module: `why` uses the spec's wording.
+@derive(Show)
+pub struct ValidateError {
+    pub at: u64
+    pub why: str
+}
+
+/// A function lowered to register ops.
+pub struct Func {
+    /// Type index.
+    pub ty: u32
+    pub code: Vec<Op>
+    /// Slots taken by parameters.
+    pub params: u32
+    /// Slots taken by parameters and locals: the ones zeroed past `params` on entry.
+    pub locals: u32
+    /// Slots the frame needs, operand stack included.
+    pub frame: u32
+}
+
+/// A validated module and its lowered functions (defined ones only, in order).
+pub struct Compiled {
+    pub module: Module
+    pub funcs: Vec<Func>
+}
+
+const MAX_PAGES: u32 = 65536
+
+/// The spec's validation context `C`, flattened over imports and definitions.
+pub struct Env {
+    /// Type index of every function, imported ones first.
+    pub funcs: Vec<u32>
+    pub tables: Vec<TableType>
+    pub mems: Vec<Limits>
+    pub globals: Vec<GlobalType>
+    /// Globals visible to constant expressions: the imported ones.
+    pub const_globals: u64
+    pub elems: Vec<ValType>
+    pub data_count: Option<u32>
+    /// Functions a `ref.func` in a body may name.
+    pub refs: Set<u32>
+}
+
+priv fn invalid(why: str) -> ValidateError {
+    ValidateError { at: 0, why: why.clone() }
+}
+
+/// Validates `m` and lowers its function bodies.
+pub fn compile(move m: Module) -> Compiled fails { DecodeError, ValidateError } {
+    let env = environment(m)?
+    check_module(m, env)?
+
+    let funcs: Vec<Func> = []
+    let imported = env.funcs.len() - m.funcs.len()
+    for i in 0..m.codes.len() {
+        let ty = env.funcs[imported + i]
+        funcs.push(compile_func(m, env, ty, m.codes[i])?)
+    }
+    Compiled { module: m, funcs }
+}
+
+/// Decodes, validates and lowers a module binary.
+pub fn load(bytes: [u8]) -> Compiled fails { DecodeError, ValidateError } {
+    compile(decode(bytes)?)?
+}
+
+priv fn environment(m: Module) -> Env fails { ValidateError } {
+    let env = Env {
+        funcs: [],
+        tables: [],
+        mems: [],
+        globals: [],
+        const_globals: 0,
+        elems: [],
+        data_count: m.data_count,
+        refs: Set.new(),
+    }
+
+    for imp in m.imports {
+        match imp.desc {
+            .Func(t) => {
+                check_type(m, t)?
+                env.funcs.push(t)
+            }
+            .Table(t) => env.tables.push(t),
+            .Memory(l) => env.mems.push(l),
+            .Global(g) => env.globals.push(g),
+        }
+    }
+    env.const_globals = env.globals.len()
+
+    for t in m.funcs {
+        check_type(m, t)?
+        env.funcs.push(t)
+    }
+    for t in m.tables {
+        env.tables.push(t)
+    }
+    for l in m.memories {
+        env.mems.push(l)
+    }
+    for g in m.globals {
+        env.globals.push(g.ty)
+    }
+    for e in m.elems {
+        env.elems.push(e.ty)
+    }
+
+    // C.refs: functions named outside function bodies.
+    for g in m.globals {
+        declare_refs(mut env, g.init)
+    }
+    for e in m.elems {
+        for item in e.items {
+            declare_refs(mut env, item)
+        }
+    }
+    for x in m.exports {
+        if x.kind == .Func {
+            env.refs.insert(x.index)
+        }
+    }
+    env
+}
+
+priv fn declare_refs(mut env: Env, expr: Vec<ConstInstr>) {
+    for i in expr {
+        if i is .RefFunc(f) {
+            env.refs.insert(f)
+        }
+    }
+}
+
+priv fn check_type(m: Module, t: u32) fails { ValidateError } {
+    if t.to_u64() >= m.types.len() {
+        fail invalid("unknown type")
+    }
+}
+
+priv fn check_module(m: Module, env: Env) fails { ValidateError } {
+    for t in env.tables {
+        check_limits(t.limits, std.u32.MAX)?
+    }
+    if env.mems.len() > 1 {
+        fail invalid("multiple memories")
+    }
+    for l in env.mems {
+        check_limits(l, MAX_PAGES)?
+    }
+
+    for g in m.globals {
+        check_const(env, g.init, g.ty.val)?
+    }
+
+    for e in m.elems {
+        for item in e.items {
+            check_const(env, item, e.ty)?
+        }
+        if e.mode is .Active { table, offset } {
+            if table.to_u64() >= env.tables.len() {
+                fail invalid("unknown table")
+            }
+            if env.tables[table].elem != e.ty {
+                fail invalid("type mismatch")
+            }
+            check_const(env, offset, .I32)?
+        }
+    }
+
+    for d in m.datas {
+        if d.mode is .Active { memory, offset } {
+            if memory.to_u64() >= env.mems.len() {
+                fail invalid("unknown memory $memory")
+            }
+            check_const(env, offset, .I32)?
+        }
+    }
+
+    check_exports(m, env)?
+
+    if m.start is .Some(f) {
+        if f.to_u64() >= env.funcs.len() {
+            fail invalid("unknown function")
+        }
+        let ft = m.types[env.funcs[f]]
+        if !ft.params.is_empty() || !ft.results.is_empty() {
+            fail invalid("start function")
+        }
+    }
+}
+
+priv fn check_limits(l: Limits, max: u32) fails { ValidateError } {
+    if l.min > max {
+        fail invalid(limit_error(max))
+    }
+    let .Some(hi) = l.max else {
+        return
+    }
+    if hi > max {
+        fail invalid(limit_error(max))
+    }
+    if l.min > hi {
+        fail invalid("size minimum must not be greater than maximum")
+    }
+}
+
+priv fn limit_error(max: u32) -> str {
+    if max == MAX_PAGES {
+        return "memory size must be at most 65536 pages (4GiB)"
+    }
+    "table size"
+}
+
+priv fn check_exports(m: Module, env: Env) fails { ValidateError } {
+    let names: Set<str> = Set.new()
+    for x in m.exports {
+        if !names.insert(x.name.clone()) {
+            fail invalid("duplicate export name")
+        }
+        let count = match x.kind {
+            .Func => env.funcs.len(),
+            .Table => env.tables.len(),
+            .Memory => env.mems.len(),
+            .Global => env.globals.len(),
+        }
+        if x.index.to_u64() >= count {
+            fail invalid("unknown ${x.kind}")
+        }
+    }
+}
+
+/// A constant expression must produce exactly one value of type `want`.
+pub fn check_const(env: Env, expr: Vec<ConstInstr>, want: ValType) fails { ValidateError } {
+    if expr.len() != 1 {
+        fail invalid("type mismatch")
+    }
+    let got: ValType = match expr[0] {
+        .I32(_) => .I32,
+        .I64(_) => .I64,
+        .F32(_) => .F32,
+        .F64(_) => .F64,
+        .V128 { .. } => .V128,
+        .RefNull(t) => t,
+        .RefFunc(f) => {
+            if f.to_u64() >= env.funcs.len() {
+                fail invalid("unknown function $f")
+            }
+            .FuncRef
+        }
+        .GlobalGet(g) => {
+            if g.to_u64() >= env.const_globals {
+                fail invalid("unknown global $g")
+            }
+            let gt = env.globals[g]
+            if gt.mutability == .Var {
+                fail invalid("constant expression required")
+            }
+            gt.val
+        }
+    }
+    if got != want {
+        fail invalid("type mismatch")
+    }
+}

@@ -118,12 +118,15 @@ priv fn run_script(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails
     t
 }
 
-// Which commands this milestone checks: decoding only.
+// Which commands this milestone checks: loading only.
 priv fn expectation(kind: str, module_type: str) -> Option<Expect> {
     if kind == "module" {
         return .Some(.Loads)
     }
-    if kind == "assert_malformed" && module_type == "binary" {
+    if module_type != "binary" {
+        return .None
+    }
+    if kind == "assert_malformed" || kind == "assert_invalid" {
         return .Some(.Rejected)
     }
     .None
@@ -131,7 +134,8 @@ priv fn expectation(kind: str, module_type: str) -> Option<Expect> {
 
 priv fn load(path: str) -> Expect needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    try { let _ = wasm.decode(bytes)?; Expect.Loads } catch {
+    try { let _ = wasm.load(bytes)?; Expect.Loads } catch {
         wasm.DecodeError { .. } => .Rejected,
+        wasm.ValidateError { .. } => .Rejected,
     }
 }

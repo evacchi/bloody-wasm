@@ -1,0 +1,279 @@
+namespace wasm
+
+// The lowered IR: a flat array of register ops per function.
+//
+// A frame is a row of 64-bit slots relative to the frame pointer:
+//
+//   fp ─▶ [ params | locals | operand stack ... ]
+//
+// Validation fixes the operand stack height at every instruction, so each
+// stack value lives in a known slot and every op names its slots directly:
+//   (i32.add)  with the stack in slots 4, 5  ─▶  I32Add(Bin { d: 4, a: 4, b: 5 })
+//
+// Calls overlap frames: the callee's frame starts at the caller's first
+// argument slot, and its results land there.
+//
+// Branch targets are op indices. The same ops are the unit a copy-and-patch
+// backend would map to stencils, with the operands as holes.
+
+@derive(Copy, Eq, Show)
+pub struct Bin {
+    pub d: u32
+    pub a: u32
+    pub b: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Un {
+    pub d: u32
+    pub a: u32
+}
+
+/// A load: `d = mem[slot a + off]`.
+@derive(Copy, Eq, Show)
+pub struct Ld {
+    pub d: u32
+    pub a: u32
+    pub off: u32
+}
+
+/// A store: `mem[slot a + off] = slot v`.
+@derive(Copy, Eq, Show)
+pub struct St {
+    pub a: u32
+    pub v: u32
+    pub off: u32
+}
+
+/// Copies slots `from..from+n` to `to..to+n`, then jumps to `target`.
+@derive(Copy, Eq, Show)
+pub struct Br {
+    pub from: u32
+    pub to: u32
+    pub n: u32
+    pub target: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    // Control.
+    Unreachable
+    Jump(u32)
+    Br(Br)
+    /// Jumps to the target when the condition slot is non-zero.
+    BrIf { cond: u32, target: u32 }
+    /// Jumps to the target when the condition slot is zero.
+    BrIfNot { cond: u32, target: u32 }
+    /// Followed by `count + 1` `Jump`/`Br` ops: one per label, then the default.
+    BrTable { idx: u32, count: u32 }
+    /// Copies `from..from+n` to the frame's first slots and returns.
+    Return { from: u32, n: u32 }
+    /// Calls function `func` with its frame at slot `base`.
+    Call { func: u32, base: u32 }
+    /// Calls `table[slot idx]`, checking it has type `ty`.
+    CallIndirect { ty: u32, table: u32, idx: u32, base: u32 }
+
+    // Slots.
+    Const { d: u32, v: u64 }
+    Copy(Un)
+    /// `d = slot c != 0 ? slot a : slot b`.
+    Select { d: u32, a: u32, b: u32, c: u32 }
+    GlobalGet { d: u32, g: u32 }
+    GlobalSet { g: u32, s: u32 }
+
+    // References.
+    RefIsNull(Un)
+    RefFunc { d: u32, f: u32 }
+
+    // Tables. Bulk ops read their operands from consecutive slots at `base`.
+    TableGet { d: u32, table: u32, idx: u32 }
+    TableSet { table: u32, idx: u32, v: u32 }
+    TableSize { d: u32, table: u32 }
+    /// `d = grow(table, init: slot d, delta: slot d+1)`.
+    TableGrow { d: u32, table: u32 }
+    /// Operands: index, value, count.
+    TableFill { table: u32, base: u32 }
+    /// Operands: dest, src, count.
+    TableCopy { dst: u32, src: u32, base: u32 }
+    /// Operands: dest, src, count.
+    TableInit { table: u32, elem: u32, base: u32 }
+    ElemDrop(u32)
+
+    // Memory.
+    MemorySize(u32)
+    /// `d = grow(delta: slot d)`.
+    MemoryGrow(u32)
+    /// Operands: dest, src, count.
+    MemoryInit { data: u32, base: u32 }
+    DataDrop(u32)
+    /// Operands: dest, src, count.
+    MemoryCopy(u32)
+    /// Operands: dest, value, count.
+    MemoryFill(u32)
+
+    I32Load(Ld)
+    I64Load(Ld)
+    F32Load(Ld)
+    F64Load(Ld)
+    I32Load8S(Ld)
+    I32Load8U(Ld)
+    I32Load16S(Ld)
+    I32Load16U(Ld)
+    I64Load8S(Ld)
+    I64Load8U(Ld)
+    I64Load16S(Ld)
+    I64Load16U(Ld)
+    I64Load32S(Ld)
+    I64Load32U(Ld)
+    I32Store(St)
+    I64Store(St)
+    F32Store(St)
+    F64Store(St)
+    I32Store8(St)
+    I32Store16(St)
+    I64Store8(St)
+    I64Store16(St)
+    I64Store32(St)
+
+    // i32.
+    I32Eqz(Un)
+    I32Eq(Bin)
+    I32Ne(Bin)
+    I32LtS(Bin)
+    I32LtU(Bin)
+    I32GtS(Bin)
+    I32GtU(Bin)
+    I32LeS(Bin)
+    I32LeU(Bin)
+    I32GeS(Bin)
+    I32GeU(Bin)
+    I32Clz(Un)
+    I32Ctz(Un)
+    I32Popcnt(Un)
+    I32Add(Bin)
+    I32Sub(Bin)
+    I32Mul(Bin)
+    I32DivS(Bin)
+    I32DivU(Bin)
+    I32RemS(Bin)
+    I32RemU(Bin)
+    I32And(Bin)
+    I32Or(Bin)
+    I32Xor(Bin)
+    I32Shl(Bin)
+    I32ShrS(Bin)
+    I32ShrU(Bin)
+    I32Rotl(Bin)
+    I32Rotr(Bin)
+
+    // i64.
+    I64Eqz(Un)
+    I64Eq(Bin)
+    I64Ne(Bin)
+    I64LtS(Bin)
+    I64LtU(Bin)
+    I64GtS(Bin)
+    I64GtU(Bin)
+    I64LeS(Bin)
+    I64LeU(Bin)
+    I64GeS(Bin)
+    I64GeU(Bin)
+    I64Clz(Un)
+    I64Ctz(Un)
+    I64Popcnt(Un)
+    I64Add(Bin)
+    I64Sub(Bin)
+    I64Mul(Bin)
+    I64DivS(Bin)
+    I64DivU(Bin)
+    I64RemS(Bin)
+    I64RemU(Bin)
+    I64And(Bin)
+    I64Or(Bin)
+    I64Xor(Bin)
+    I64Shl(Bin)
+    I64ShrS(Bin)
+    I64ShrU(Bin)
+    I64Rotl(Bin)
+    I64Rotr(Bin)
+
+    // f32.
+    F32Eq(Bin)
+    F32Ne(Bin)
+    F32Lt(Bin)
+    F32Gt(Bin)
+    F32Le(Bin)
+    F32Ge(Bin)
+    F32Abs(Un)
+    F32Neg(Un)
+    F32Ceil(Un)
+    F32Floor(Un)
+    F32Trunc(Un)
+    F32Nearest(Un)
+    F32Sqrt(Un)
+    F32Add(Bin)
+    F32Sub(Bin)
+    F32Mul(Bin)
+    F32Div(Bin)
+    F32Min(Bin)
+    F32Max(Bin)
+    F32Copysign(Bin)
+
+    // f64.
+    F64Eq(Bin)
+    F64Ne(Bin)
+    F64Lt(Bin)
+    F64Gt(Bin)
+    F64Le(Bin)
+    F64Ge(Bin)
+    F64Abs(Un)
+    F64Neg(Un)
+    F64Ceil(Un)
+    F64Floor(Un)
+    F64Trunc(Un)
+    F64Nearest(Un)
+    F64Sqrt(Un)
+    F64Add(Bin)
+    F64Sub(Bin)
+    F64Mul(Bin)
+    F64Div(Bin)
+    F64Min(Bin)
+    F64Max(Bin)
+    F64Copysign(Bin)
+
+    // Conversions. Reinterprets keep the bits and lower to nothing.
+    I32WrapI64(Un)
+    I32TruncF32S(Un)
+    I32TruncF32U(Un)
+    I32TruncF64S(Un)
+    I32TruncF64U(Un)
+    I64ExtendI32S(Un)
+    I64ExtendI32U(Un)
+    I64TruncF32S(Un)
+    I64TruncF32U(Un)
+    I64TruncF64S(Un)
+    I64TruncF64U(Un)
+    F32ConvertI32S(Un)
+    F32ConvertI32U(Un)
+    F32ConvertI64S(Un)
+    F32ConvertI64U(Un)
+    F32DemoteF64(Un)
+    F64ConvertI32S(Un)
+    F64ConvertI32U(Un)
+    F64ConvertI64S(Un)
+    F64ConvertI64U(Un)
+    F64PromoteF32(Un)
+    I32Extend8S(Un)
+    I32Extend16S(Un)
+    I64Extend8S(Un)
+    I64Extend16S(Un)
+    I64Extend32S(Un)
+    I32TruncSatF32S(Un)
+    I32TruncSatF32U(Un)
+    I32TruncSatF64S(Un)
+    I32TruncSatF64U(Un)
+    I64TruncSatF32S(Un)
+    I64TruncSatF32U(Un)
+    I64TruncSatF64S(Un)
+    I64TruncSatF64U(Un)
+}

@@ -4,26 +4,54 @@ namespace jit
 // run's register cache; both backends use it.
 
 // The ops reading and writing each slot, in order, from the dry run, and
-// the ops that flush; cursors move forward as lowering does.
+// the flushes, each with the slots live after it; cursors move forward as
+// lowering does.
 //   slot 7: reads [12, 15, 40], writes [20]   at op 13: next read 15
-// A slot written before any read or flush is dead: its value can go.
+// A value is dead if written again before any read, or if the first
+// flush ahead finds it not live: then it needs no store.
 priv struct Reads {
     at: Vec<Vec<u64>>
     cursor: Vec<u64>
     writes: Vec<Vec<u64>>
     wcursor: Vec<u64>
-    flushes: Vec<u64>
+    flushes: Vec<Flush>
     fcursor: u64
+    /// Every use and flush in order, for `reads_solve`.
+    log: Vec<Event>
+}
+
+/// A flush, and the slots live after it: a bit set, filled by `reads_solve`.
+priv struct Flush {
+    pc: u64
+    at: FlushAt
+    live: Vec<u64>
+}
+
+/// Where in an op a flush happens: entering a branch target, before the
+/// op; or in the op.
+@derive(Copy, Eq)
+priv enum FlushAt {
+    Entry
+    Op
+}
+
+@derive(Copy)
+priv struct Event {
+    pc: u64
+    /// A slot, or for `.Flush` an index into `flushes`.
+    slot: u64
+    what: SlotUse
 }
 
 priv fn no_reads() -> Reads {
-    Reads { at: [], cursor: [], writes: [], wcursor: [], flushes: [], fcursor: 0 }
+    Reads { at: [], cursor: [], writes: [], wcursor: [], flushes: [], fcursor: 0, log: [] }
 }
 
 @derive(Copy, Eq)
 priv enum SlotUse {
     Read
     Write
+    Flush
 }
 
 /// Whether the dry run records reads.
@@ -43,6 +71,7 @@ priv fn reads_note(mut r: Reads, slot: u64, pc: u64, how: SlotUse) {
         r.writes.push([])
         r.wcursor.push(0)
     }
+    r.log.push(Event { pc, slot, what: how })
     if how == .Write {
         push_once(mut r.writes[slot], pc)
         return
@@ -58,26 +87,193 @@ priv fn push_once(mut v: Vec<u64>, pc: u64) {
     v.push(pc)
 }
 
-priv fn reads_flushed(mut r: Reads, pc: u64) {
-    push_once(mut r.flushes, pc)
+priv fn reads_flushed(mut r: Reads, pc: u64, at: FlushAt) {
+    r.log.push(Event { pc, slot: r.flushes.len(), what: .Flush })
+    r.flushes.push(Flush { pc, at, live: [] })
 }
 
-// Whether `slot`'s value from op `from` on is never read: written again
-// before any read of it and before any flush. Cursors move only to `pc`,
-// the op being lowered; `from` may be past it.
+// Whether `slot`'s value from op `from` on is never needed. The first of
+// its next read, next write and next flush decides: a read keeps it, a
+// write ends it, a flush keeps it if live after. Within an op: an entry
+// flush, reads, the op's flushes, then writes; a write may follow a
+// flush (an exit, then its result). Cursors move only to `pc`, the op
+// being lowered; `from` may be past it.
 priv fn reads_dead(mut r: Reads, slot: u64, pc: u64, from: u64) -> bool {
     if slot >= r.at.len() {
         return false
     }
-    let w = first_at(r.writes[slot], mut r.wcursor[slot], pc, from) ?? {
-        return false
-    }
     let rd = first_at(r.at[slot], mut r.cursor[slot], pc, from)
-    if rd is .Some(x) && x <= w {
+    let w = first_at(r.writes[slot], mut r.wcursor[slot], pc, from)
+    let fl = r.next_flush(pc, from)
+
+    // The flush, if it comes first.
+    if fl is .Some(k) {
+        let f = r.flushes[k]
+        let after_reads = if f.at == .Entry { f.pc } else { f.pc + 1 }
+        let before_read = !(rd is .Some(x) && x < after_reads)
+        let before_write = !(w is .Some(x) && x < f.pc)
+        if before_read && before_write {
+            return !has_bit(f.live, slot)
+        }
+    }
+    let wpc = w ?? {
         return false
     }
-    let fl = first_at(r.flushes, mut r.fcursor, pc, from)
-    !(fl is .Some(x) && x <= w)
+    !(rd is .Some(x) && x <= wpc)
+}
+
+// The first flush at or after `from`: an op's own flushes count at `from`
+// itself; an entry flush at `from` is behind it unless `from` is `pc`.
+priv fn Reads.next_flush(mut r: Reads, pc: u64, from: u64) -> Option<u64> {
+    while r.fcursor < r.flushes.len() && r.flushes[r.fcursor].pc < pc {
+        r.fcursor += 1
+    }
+    let k = r.fcursor
+    while k < r.flushes.len() && r.flushes[k].pc < from {
+        k += 1
+    }
+    if k == r.flushes.len() {
+        return .None
+    }
+    .Some(k)
+}
+
+// Whether `slot` is live after the real run's flush at `pc`: matched to
+// the dry run's by place. Unmatched, or ambiguous: live.
+priv fn reads_live(mut r: Reads, slot: u64, pc: u64, at: FlushAt) -> bool {
+    let k = r.next_flush(pc, pc) ?? {
+        return true
+    }
+    let found = NO_ENTRY
+    while k < r.flushes.len() && r.flushes[k].pc == pc {
+        if r.flushes[k].at == at {
+            if found != NO_ENTRY {
+                return true
+            }
+            found = k
+        }
+        k += 1
+    }
+    if found == NO_ENTRY {
+        return true
+    }
+    has_bit(r.flushes[found].live, slot)
+}
+
+// ── Liveness ────────────────────────────────────────────────────────────
+//
+// Backward over the log, per block (branch target to branch target), to a
+// fixpoint: what each flush must leave in memory.
+//
+//   read s: s live     write s: s not live
+//   flush in a jump/br: live-in of the target, only
+//   flush in a br_if: also live-in of the target
+//   flush in a return: the results
+//   entry flush: as is
+//   any other flush (call, exit to the interpreter): every slot
+
+// Past this many bit-set words per pass (blocks × slots / 64), liveness
+// costs more to compile than it saves: flushes then store every value.
+const LIVENESS_BUDGET: u64 = 1 << 14
+
+priv fn reads_solve(mut r: Reads, code: [wasm.Op], f: wasm.JitFunc, target: [bool]) {
+    let words = (r.at.len() + 63) / 64
+    let all = bits_all(words)
+
+    // Blocks: each op's block, and each block's first log entry.
+    let block_of: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for i in 0..f.end - f.entry {
+        if i == 0 || target[i] {
+            starts.push(f.entry + i)
+        }
+        block_of.push(starts.len() - 1)
+    }
+    let nb = starts.len()
+    if nb * words > LIVENESS_BUDGET {
+        return
+    }
+    let first: Vec<u64> = []
+    let e = 0
+    for b in 0..nb {
+        while e < r.log.len() && r.log[e].pc < starts[b] {
+            e += 1
+        }
+        first.push(e)
+    }
+    first.push(r.log.len())
+
+    let live_in: Vec<Vec<u64>> = []
+    for _ in 0..nb {
+        live_in.push(bits_none(words))
+    }
+    // To a fixpoint; then one more pass records each flush's set.
+    let pass: Trace = .Off
+    while true {
+        let changed = false
+        let b = nb
+        while b > 0 {
+            b -= 1
+            let live = if b + 1 < nb { live_in[b + 1].clone() } else { bits_none(words) }
+            let k = first[b + 1]
+            while k > first[b] {
+                k -= 1
+                let ev = r.log[k]
+                match ev.what {
+                    .Read => set_bit(mut live, ev.slot),
+                    .Write => clear_bit(mut live, ev.slot),
+                    .Flush => {
+                        if r.flushes[ev.slot].at == .Op {
+                            live = after_flush(code, f, ev.pc, live, live_in, block_of, all)
+                        }
+                        if pass == .Record {
+                            r.flushes[ev.slot].live = live.clone()
+                        }
+                    }
+                }
+            }
+            if live != live_in[b] {
+                live_in[b] = live
+                changed = true
+            }
+        }
+        if pass == .Record {
+            return
+        }
+        if !changed {
+            pass = .Record
+        }
+    }
+}
+
+// Live-in of the block starting at op `t`.
+priv fn into(live_in: [Vec<u64>], block_of: [u64], f: wasm.JitFunc, t: u64) -> Vec<u64> {
+    live_in[block_of[t - f.entry]].clone()
+}
+
+// What is live after an op's flush at `pc`, given `live` after the op.
+priv fn after_flush(code: [wasm.Op], f: wasm.JitFunc, pc: u64, live: Vec<u64>, live_in: [Vec<u64>], block_of: [u64], all: Vec<u64>) -> Vec<u64> {
+    match code[pc] {
+        .Jump(t) => into(live_in, block_of, f, t.to_u64()),
+        .Br(b) => into(live_in, block_of, f, b.target.to_u64()),
+        .BrIf { target, .. } => bits_or(live, into(live_in, block_of, f, target.to_u64())),
+        .BrIfNot { target, .. } => bits_or(live, into(live_in, block_of, f, target.to_u64())),
+        .BrTable { count, .. } => {
+            let acc = bits_none(live.len())
+            for k in 0..count.to_u64() + 1 {
+                acc = bits_or(acc, into(live_in, block_of, f, pc + 1 + k))
+            }
+            acc
+        }
+        .Return { n, .. } => {
+            let res = bits_none(live.len())
+            for k in 0..n.to_u64() {
+                set_bit(mut res, k)
+            }
+            res
+        }
+        _ => all,
+    }
 }
 
 // The first of `v`, sorted, at or after `from`; moves `c` to `pc`.
@@ -93,6 +289,55 @@ priv fn first_at(v: [u64], mut c: u64, pc: u64, from: u64) -> Option<u64> {
         return .None
     }
     .Some(v[k])
+}
+
+priv fn bits_none(words: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for _ in 0..words {
+        v.push(0)
+    }
+    v
+}
+
+priv fn bits_all(words: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for _ in 0..words {
+        v.push(ALL_BITS)
+    }
+    v
+}
+
+const ALL_BITS: u64 = 0xffff_ffff_ffff_ffff
+
+priv fn bits_or(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let v = a.clone()
+    for i in 0..v.len() {
+        v[i] = v[i] | b[i]
+    }
+    v
+}
+
+// Slots past the set were not seen by the dry run: live, to be safe.
+priv fn has_bit(v: [u64], k: u64) -> bool {
+    if k / 64 >= v.len() {
+        return true
+    }
+    (v[k / 64] >> (k % 64)) & 1 == 1
+}
+
+// Outside the set, a slot reads as live: nothing to record.
+priv fn set_bit(mut v: Vec<u64>, k: u64) {
+    if k / 64 >= v.len() {
+        return
+    }
+    v[k / 64] = v[k / 64] | (1u64 << (k % 64))
+}
+
+priv fn clear_bit(mut v: Vec<u64>, k: u64) {
+    if k / 64 >= v.len() {
+        return
+    }
+    v[k / 64] = v[k / 64] & (ALL_BITS ^ (1u64 << (k % 64)))
 }
 
 // For the real run: cursors back to the start.

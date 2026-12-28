@@ -155,6 +155,7 @@ priv struct X64 {
     trace: Trace
     pc: u64
     block_end: u64
+    flush_at: FlushAt
 }
 
 priv fn X64.new() -> X64 {
@@ -173,7 +174,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0, flush_at: .Op }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -539,7 +540,9 @@ priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         a.pc = pc
         a.block_end = ends[pc - f.entry]
         if target[pc - f.entry] {
+            a.flush_at = .Entry
             a.flush()
+            a.flush_at = .Op
             a.forget()
         }
         let at = a.here()
@@ -1124,20 +1127,29 @@ priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
 /// Writes dirty registers and constants back; they stay cached. Leaves
 /// flags and every scratch register but r10 alone.
 priv fn X64.flush(mut a: X64) {
-    if a.trace == .Record {
-        reads_flushed(mut a.reads, a.pc)
-    }
     a.settle()
     a.store_aliases()
+
+    // Recorded after the aliases' copies: they read before the flush.
+    if a.trace == .Record {
+        reads_flushed(mut a.reads, a.pc, a.flush_at)
+    }
+
+    // Dead values are dropped, not stored.
     for i in 0..a.held.len() {
-        if a.dirty[i] && !a.home[i] {
-            a.write_back(i)
-            a.dirty[i] = false
+        if !a.dirty[i] || a.home[i] {
+            continue
         }
+        if a.live_after(a.held[i]) {
+            a.write_back(i)
+        } else {
+            a.held[i] = NO_SLOT
+        }
+        a.dirty[i] = false
     }
     for i in 0..a.consts.len() {
         let k = a.consts[i]
-        if !k.dirty {
+        if !k.dirty || !a.live_after(k.slot) {
             continue
         }
         if k.v < 0x8000_0000 {
@@ -1148,6 +1160,14 @@ priv fn X64.flush(mut a: X64) {
         }
         a.consts[i] = Known { dirty: false, ..k }
     }
+}
+
+// Whether a flush must store `slot`: the dry run's liveness says.
+priv fn X64.live_after(mut a: X64, slot: u32) -> bool {
+    if a.trace == .Record {
+        return true
+    }
+    reads_live(mut a.reads, slot.to_u64(), a.pc, a.flush_at)
 }
 
 priv fn X64.forget(mut a: X64) {
@@ -1382,6 +1402,7 @@ priv fn xdry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool])
     }
     a.trace = .Record
     let _ = xlower_in(code, f, batch, native, mut a)
+    reads_solve(mut a.reads, code, f, targets(code, f))
     a
 }
 
@@ -2190,6 +2211,9 @@ priv fn X64.copy_aliases(mut a: X64, local: u32) {
 priv fn X64.store_aliases(mut a: X64) {
     let all = a.aliases.clone()
     for x in all {
+        if !a.live_after(x.temp) {
+            continue
+        }
         a.store_slot(x.local, x.temp)
     }
 }

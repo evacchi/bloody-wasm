@@ -46,7 +46,7 @@ pub fn exit_status(t: wasm.Trap) -> Option<u32> {
 }
 
 /// Serves WASI imports registered by `define`.
-pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { vfs.Error } {
+pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { vfs.Error } {
     let st: std.sync.Shared<std.sync.Mutex<State>> = new_state(move cfg)?
 
     fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
@@ -70,7 +70,7 @@ pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { std.sys.Fs, std.sys.S
 
 priv fn arg32(args: [u64], i: u64) -> u32 { args[i].to_u32() }
 
-priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault, Errno, vfs.Error } {
+priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault, Errno, vfs.Error } {
     match f {
         .ArgsSizesGet => sizes(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,
         .ArgsGet => strings(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,

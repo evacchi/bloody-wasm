@@ -27,7 +27,7 @@ priv struct Mount {
     guest: str
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let argv = std.os.args()
     let env: Vec<str> = []
     let mounts: Vec<Mount> = []
@@ -87,7 +87,7 @@ priv fn parse_mount(s: str) -> Mount {
     Mount { host: parts[0].clone(), guest: parts[1].clone() }
 }
 
-priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { std.sys.Fs } fails { vfs.Error } {
+priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { std.os.Libc } fails { vfs.Error } {
     let ns = vfs.Namespace.new()
     for m in mounts {
         ns.bind(.Host(m.host.clone()), m.guest)?

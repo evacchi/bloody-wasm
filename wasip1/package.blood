@@ -4,6 +4,8 @@ Package {
     caps: [.Fs, .Stdio, .Clock, .Random]
     deps: [
         Dep { name: "wasm", caps: [] }
-        Dep { name: "vfs", caps: [.Fs, .Stdio] }
+        Dep { name: "vfs", caps: [.Fs, .Stdio], allow_ffi: true }
     ]
+    // std.os.Libc, for vfs host mounts.
+    ffi: Ffi {}
 }

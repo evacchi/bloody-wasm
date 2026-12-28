@@ -22,17 +22,17 @@ priv fn run_start(bytes: [u8]) needs { wasm.Host } fails { wasm.DecodeError, was
 }
 
 // A namespace with only the console, at /dev.
-priv fn cons_ns() -> vfs.Namespace needs { std.sys.Fs } fails { vfs.Error } {
+priv fn cons_ns() -> vfs.Namespace needs { std.os.Libc } fails { vfs.Error } {
     let ns = vfs.Namespace.new()
     ns.bind(.Cons, "/dev")?
     ns
 }
 
 test "print_args writes argv" {
-    let cfg = provide { std.sys.Fs.Empty } {
+    let cfg = provide { std.sys.Fs.Empty, std.os.Libc } {
         Config { args: ["prog", "a", "bc"], env: [], ns: cons_ns()? }
     }
-    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, Wasi(move cfg) } {
+    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, Wasi(move cfg) } {
         run_start(PRINT_ARGS)?
         let want: Vec<u8> = b"prog\x00a\x00bc\x00"
         assert std.sys.Stdio.Capture.stdout_bytes() == want
@@ -46,15 +46,15 @@ test "exit status round-trips" {
 }
 
 test "cat reads a ramfs file" {
-    let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("testdata/wasi/zig-cc/cat.wasm")? }
-    let cfg = provide { std.sys.Fs.Empty, std.sys.Stdio.Null } {
+    let bytes = provide { std.sys.SystemFs, std.os.Libc } { std.sys.Fs.read("testdata/wasi/zig-cc/cat.wasm")? }
+    let cfg = provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Null } {
         let ns = cons_ns()?
         let h = ns.open("/f", vfs.OpenOptions { write: true, create: true })?
         let _ = ns.write(h, b"from ramfs")?
         ns.close(h)?
         Config { args: ["cat", "/f"], env: [], ns, preopens: ["/"] }
     }
-    provide { std.sys.Fs.Empty, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, Wasi(move cfg) } {
+    provide { std.sys.Fs.Empty, std.os.Libc, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, Wasi(move cfg) } {
         run_start(bytes)?
         assert std.sys.Stdio.Capture.stdout_bytes() == b"from ramfs".to_vec()
     }

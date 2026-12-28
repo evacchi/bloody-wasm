@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798482307240,
+  "lastUpdate": 1798482470850,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -360,6 +360,126 @@ window.BENCHMARK_DATA = {
             "value": 60.191,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 60.1, 60.2, 60.8"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "efba0c4e161bae431e744e3301403c4ecabfdb83",
+          "message": "Add an x86-64 JIT backend\n\nThe same design as arm64: per-op templates over frame slots, the\nregister cache with constants, a shadow stack for return addresses,\nand resumable exits for ops it lacks, host and indirect calls.\namd64.blood reuses arm64.blood's shared types; its encoder and cache\nare its own.\n\nNative code never touches the hardware stack, so bw_jit_enter calls\nit and an exit is a ret. Only the frame, memory base, shadow stack and\ncontext are pinned (rbx, r12, r14, r15); memory length, globals, the\nslot limit and the call depth are read from the context. Calls are\nrel32, so every function compiles. Scalar f32/f64 min and max exit to\nthe interpreter: minss/maxss differ from Wasm on NaN and zeros.\n\nRt.arch picks the backend at run time. CI now runs on x86-64 too.\n\nUnder Rosetta, the spec suite, Zig's std tests and the 60 Go wasip1\npackages pass.",
+          "timestamp": "2026-12-28T19:08:46+01:00",
+          "tree_id": "4ff55dab591df0008389800595b6785cec518f90",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/efba0c4e161bae431e744e3301403c4ecabfdb83"
+        },
+        "date": 1798482469607,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 308.022,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 307.9, 308.0, 316.9"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 654.949,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 654.4, 654.9, 656.1"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 12812.395,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 12790.0, 12812.4, 12823.7"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1795.186,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1794.7, 1795.2, 1795.2"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 5.286,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5.3, 5.3, 7.8"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1721.955,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1720.6, 1722.0, 1722.8"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 19.25,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 19.2, 19.2, 19.3"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 466.112,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 465.4, 466.1, 466.6"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 18.63,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 18.6, 18.6, 18.6"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 1222.314,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1221.7, 1222.3, 1225.2"
+          },
+          {
+            "name": "shootout-random",
+            "value": 184.775,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 184.8, 184.8, 184.8"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 10236.635,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 10232.5, 10236.6, 10269.4"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 852.557,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 850.6, 852.6, 854.3"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 65.803,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 65.7, 65.8, 66.0"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 3.067,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3.1, 3.1, 3.1"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 4.192,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 4.2, 4.2, 4.4"
           }
         ]
       }

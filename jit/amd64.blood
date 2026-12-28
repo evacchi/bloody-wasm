@@ -130,6 +130,17 @@ priv struct X64 {
     stack: u32
     /// Registers the current op still reads.
     busy: Vec<bool>
+    /// Registers holding one local for the whole function: see arm64.blood.
+    home: Vec<bool>
+    /// A temporary computing a home's value in the other class, and that
+    /// home: `settle` moves it. `NO_ENTRY` if none.
+    pending: u64
+    pend_home: u64
+    /// Dry run: per local, uses weighted by loop depth, per class; spills.
+    uses: Vec<u64>
+    fuses: Vec<u64>
+    weight: u64
+    spills: u64
 }
 
 priv fn X64.new() -> X64 {
@@ -143,7 +154,8 @@ priv fn X64.new() -> X64 {
         half.push(false)
         busy.push(false)
     }
-    X64 { b: [], fixes: [], held, dirty, half, victim: 0, fvictim: XG_N, consts: [], stack: NO_SLOT, busy }
+    let home = busy.clone()
+    X64 { b: [], fixes: [], held, dirty, half, victim: 0, fvictim: XG_N, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -476,6 +488,13 @@ priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { 
 
 priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> XLowered {
     let a = X64.new()
+    let homes = xpick_homes(code, f, batch, native)
+    a.set_homes(homes)
+    xlower_in(code, f, batch, native, mut a)
+}
+
+// Lowers `f` with `a`'s homes; counts uses if `a.uses` is sized.
+priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], mut a: X64) -> XLowered {
     let calls: Vec<CallSite> = []
 
     // Prologue: count the call, check the frame fits, zero the locals.
@@ -488,8 +507,10 @@ priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         a.store_imm(.X, XFRAME, slot_at(k), 0)
     }
     a.stack = f.locals
+    a.reload()
 
     let target = targets(code, f)
+    let depth = loop_depth(code, f)
     let op_at: Vec<u64> = []
     let pc = f.entry
     while pc < f.end {
@@ -499,6 +520,7 @@ priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         }
         let at = a.here()
         a.unpin()
+        a.weight = weight_of(depth[pc - f.entry])
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
             op_at.push(at)
@@ -537,7 +559,7 @@ priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         }
         a.patch(fx.at, to)
     }
-    XLowered { b: a.b, calls }
+    XLowered { b: a.b.clone(), calls }
 }
 
 /// Float compares.
@@ -572,6 +594,7 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .Return { from, n } => {
             a.copy_slots(from, 0, n)
             a.flush()
+            a.spill_below(n)
             a.alu_mem_imm(EXT_ADD, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
             a.alu_imm(EXT_SUB, .X, XSHADOW, 8)
             a.rm(NO_PRE, .W, 0xff, 4, XSHADOW, 0, .IfNeeded)
@@ -829,6 +852,7 @@ priv fn X64.load_slot(mut a: X64, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into general register `rt` without popping it.
 priv fn X64.read(mut a: X64, sf: Sf, rt: u32, slot: u32) {
+    a.count(slot, .Gp)
     if a.const_of(slot) is .Some(v) {
         if v <= 0xffff_ffff {
             a.mov_imm(rt, v)
@@ -863,7 +887,7 @@ priv fn X64.popped(mut a: X64, slot: u32) {
 
 priv fn X64.uncache(mut a: X64, slot: u32) {
     a.drop_const(slot)
-    if a.cached(slot) is .Some(i) {
+    if a.cached(slot) is .Some(i) && !a.home[i] {
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
@@ -935,7 +959,7 @@ priv fn X64.free_reg(a: X64, c: Class) -> Option<u64> {
 priv fn X64.victim_reg(mut a: X64, c: Class) -> u64 {
     let (lo, hi) = xrange(c)
     let v = if c == .Gp { a.victim } else { a.fvictim }
-    while a.busy[v] {
+    while a.busy[v] || a.home[v] {
         v = if v + 1 == hi { lo } else { v + 1 }
     }
     let next = if v + 1 == hi { lo } else { v + 1 }
@@ -948,6 +972,7 @@ priv fn X64.victim_reg(mut a: X64, c: Class) -> u64 {
 }
 
 priv fn X64.unpin(mut a: X64) {
+    a.settle()
     for i in 0..a.busy.len() {
         a.busy[i] = false
     }
@@ -956,6 +981,7 @@ priv fn X64.unpin(mut a: X64) {
 /// The general register holding a slot, pinned for this op, loaded if
 /// needed; a 32-bit constant, or a value in an xmm, goes to `scratch`.
 priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
+    a.count(slot, .Gp)
     if a.const_of(slot) is .Some(v) {
         if v <= 0xffff_ffff {
             a.mov_imm(scratch, v)
@@ -982,6 +1008,7 @@ priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
 /// The xmm holding a slot's float, as `src` does; `scratch` takes a
 /// constant or a value in a general register.
 priv fn X64.fsrc(mut a: X64, slot: u32, scratch: u32) -> u32 {
+    a.count(slot, .Fp)
     if a.const_of(slot) is .Some(v) {
         a.mov_imm(XLINK, v)
         a.to_xmm(.X, scratch, XLINK)
@@ -1009,6 +1036,10 @@ priv fn X64.dst(mut a: X64, slot: u32) -> u32 { a.dst_in(slot, .Gp, .X) }
 priv fn X64.fdst(mut a: X64, slot: u32, sf: Sf) -> u32 { a.dst_in(slot, .Fp, sf) }
 
 priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
+    a.count(slot, c)
+    if a.home_of(slot) is .Some(h) {
+        return a.home_dst(h, c, sf)
+    }
     a.drop_const(slot)
     let i = match a.cached(slot) {
         .Some(j) if xclass(j) == c => j,
@@ -1028,8 +1059,9 @@ priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
 /// Writes dirty registers and constants back; they stay cached. Leaves
 /// flags and every scratch register but r10 alone.
 priv fn X64.flush(mut a: X64) {
+    a.settle()
     for i in 0..a.held.len() {
-        if a.dirty[i] {
+        if a.dirty[i] && !a.home[i] {
             a.write_back(i)
             a.dirty[i] = false
         }
@@ -1051,6 +1083,9 @@ priv fn X64.flush(mut a: X64) {
 
 priv fn X64.forget(mut a: X64) {
     for i in 0..a.held.len() {
+        if a.home[i] {
+            continue
+        }
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
@@ -1067,6 +1102,10 @@ priv fn X64.const_of(a: X64, slot: u32) -> Option<u64> {
 }
 
 priv fn X64.set_const(mut a: X64, slot: u32, v: u64) {
+    if a.home_of(slot) is .Some(i) {
+        a.home_const(i, v)
+        return
+    }
     a.uncache(slot)
     a.consts.push(Known { slot, v, dirty: true })
 }
@@ -1177,6 +1216,7 @@ priv fn X64.br_table(mut a: X64, pc: u64, idx: u32, count: u32) {
 // stack and moves the frame to slot `base`; its `Return` jumps back here.
 priv fn X64.call(mut a: X64, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.flush()
+    a.spill()
     a.forget()
     let ret = a.push_return()
     a.frame_by(base, .Add)
@@ -1185,6 +1225,7 @@ priv fn X64.call(mut a: X64, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.imm32(0)
     a.bind(ret)
     a.frame_by(base, .Sub)
+    a.reload()
 }
 
 // lea r10, ret; mov [r14], r10; add r14, 8. Returns the label to bind.
@@ -1208,6 +1249,7 @@ priv fn X64.call_out(mut a: X64, pc: u64, base: u32) {
     a.bind(ret)
     a.frame_by(base, .Sub)
     a.bind(skip)
+    a.reload()
 }
 
 priv fn X64.frame_by(mut a: X64, base: u32, m: Move) {
@@ -1215,9 +1257,11 @@ priv fn X64.frame_by(mut a: X64, base: u32, m: Move) {
     a.alu_imm(ext, .X, XFRAME, base * 8)
 }
 
-// Exits with `code` about op `pc`; Blood resumes right after.
+// Exits with `code` about op `pc`; Blood resumes right after, where the
+// caller reloads the homes.
 priv fn X64.exit(mut a: X64, code: u32, pc: u64) {
     a.flush()
+    a.spill()
     a.forget()
     a.mov_imm(XT0, pc)
     a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_PC), XT0)
@@ -1227,7 +1271,143 @@ priv fn X64.exit(mut a: X64, code: u32, pc: u64) {
     a.bind(resume)
 }
 
-priv fn X64.step(mut a: X64, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
+priv fn X64.step(mut a: X64, pc: u64) {
+    a.exit(wasm.JIT_STEP, pc)
+    a.reload()
+}
+
+// ── Homes ───────────────────────────────────────────────────────────────
+//
+// As on arm64. Only 2 of the 6 general cache registers: an op pins 3
+// and claims a 4th.
+
+const XG_HOMES: u64 = 2
+const XF_HOMES: u64 = 6
+
+priv fn xpick_homes(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Vec<Home> {
+    let none: Vec<Home> = []
+    if !has_loop(loop_depth(code, f)) {
+        return none
+    }
+    let a = X64.new()
+    for _ in 0..f.locals {
+        a.uses.push(0)
+        a.fuses.push(0)
+    }
+    let _ = xlower_in(code, f, batch, native, mut a)
+    best_homes(a.uses, a.fuses, a.spills, XG_HOMES, XF_HOMES)
+}
+
+priv fn X64.set_homes(mut a: X64, homes: [Home]) {
+    let g = XG_N
+    let v = XG_N + XF_N
+    for h in homes {
+        let i = if h.class == .Gp {
+            g -= 1
+            g
+        } else {
+            v -= 1
+            v
+        }
+        a.held[i] = h.slot
+        a.home[i] = true
+    }
+}
+
+priv fn X64.count(mut a: X64, slot: u32, c: Class) {
+    let k = slot.to_u64()
+    if k >= a.uses.len() {
+        return
+    }
+    if c == .Gp {
+        a.uses[k] += a.weight
+    } else {
+        a.fuses[k] += a.weight
+    }
+}
+
+priv fn X64.home_of(a: X64, slot: u32) -> Option<u64> {
+    for i in 0..a.held.len() {
+        if a.home[i] && a.held[i] == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn X64.home_dst(mut a: X64, h: u64, c: Class, sf: Sf) -> u32 {
+    if xclass(h) == c {
+        a.busy[h] = true
+        a.half[h] = c == .Fp && sf == .W
+        return xreg(h)
+    }
+    let t = a.free_reg(c) ?? {
+        let v = a.victim_reg(c)
+        if a.dirty[v] {
+            a.write_back(v)
+        }
+        v
+    }
+    a.drop_const(a.held[t])
+    a.held[t] = NO_SLOT
+    a.dirty[t] = false
+    a.busy[t] = true
+    a.half[t] = c == .Fp && sf == .W
+    a.pending = t
+    a.pend_home = h
+    xreg(t)
+}
+
+priv fn X64.settle(mut a: X64) {
+    if a.pending == NO_ENTRY {
+        return
+    }
+    let t = a.pending
+    let h = a.pend_home
+    if xclass(h) == .Gp {
+        a.xmm_to_gp(t, xreg(h))
+    } else {
+        a.to_xmm(.X, xreg(h), xreg(t))
+        a.half[h] = false
+    }
+    a.pending = NO_ENTRY
+}
+
+priv fn X64.home_const(mut a: X64, h: u64, v: u64) {
+    if xclass(h) == .Gp {
+        a.mov_imm(xreg(h), v)
+        return
+    }
+    a.mov_imm(XLINK, v)
+    a.to_xmm(.X, xreg(h), XLINK)
+    a.half[h] = false
+}
+
+priv fn X64.spill(mut a: X64) { a.spill_below(NO_SLOT) }
+
+priv fn X64.spill_below(mut a: X64, n: u32) {
+    a.spills += a.weight
+    for i in 0..a.held.len() {
+        if a.home[i] && a.held[i] < n {
+            a.write_back(i)
+        }
+    }
+}
+
+priv fn X64.reload(mut a: X64) {
+    for i in 0..a.held.len() {
+        if !a.home[i] {
+            continue
+        }
+        let at = slot_at(a.held[i])
+        if xclass(i) == .Gp {
+            a.load(.X, xreg(i), XFRAME, at)
+        } else {
+            a.rm(PF3, .W, 0x0f7e, xreg(i), XFRAME, at, .IfNeeded)
+            a.half[i] = false
+        }
+    }
+}
 
 // ── Memory ──────────────────────────────────────────────────────────────
 

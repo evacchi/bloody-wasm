@@ -89,6 +89,18 @@ priv struct Asm {
     stack: u32
     /// Registers the current op still reads: never evicted under it.
     busy: Vec<bool>
+    /// Registers that hold one local for the whole function: see `Home`.
+    home: Vec<bool>
+    /// A temporary computing a home's new value in the other class, and
+    /// that home: `settle` moves it. `NO_ENTRY` if none.
+    pending: u64
+    pend_home: u64
+    /// Dry run: per local, uses weighted by loop depth, per class.
+    uses: Vec<u64>
+    fuses: Vec<u64>
+    weight: u64
+    /// Dry run: spills (calls, exits, returns) weighted by loop depth.
+    spills: u64
 }
 
 /// A slot holding a constant; dirty until written to memory.
@@ -108,7 +120,8 @@ priv fn Asm.new() -> Asm {
         dirty.push(false)
         busy.push(false)
     }
-    Asm { words: [], fixes: [], held, dirty, victim: 0, fvictim: GP_N, consts: [], stack: NO_SLOT, busy }
+    let home = busy.clone()
+    Asm { words: [], fixes: [], held, dirty, victim: 0, fvictim: GP_N, consts: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -556,6 +569,13 @@ priv enum IntOp {
 /// whether batch function `i` is native code, which calls can branch to.
 priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
     let a = Asm.new()
+    let homes = pick_homes(code, f, batch, native)
+    a.set_homes(homes)
+    lower_in(code, f, batch, native, mut a)
+}
+
+// Lowers `f` with `a`'s homes; counts uses if `a.uses` is sized.
+priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], mut a: Asm) -> Option<Lowered> {
     let calls: Vec<CallSite> = []
 
     // Prologue: count the call, check the frame fits, zero the locals.
@@ -568,10 +588,12 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
         a.mem_store(ZR, k)
     }
     a.stack = f.locals
+    a.reload()
 
     // Ops. Data ops after a `VShuffle` get no code but keep their index.
     // At a branch target, the cache starts empty: a branch flushes it first.
     let target = targets(code, f)
+    let depth = loop_depth(code, f)
     let op_at: Vec<u64> = []
     let pc = f.entry
     while pc < f.end {
@@ -581,6 +603,7 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
         }
         let at = a.here()
         a.unpin()
+        a.weight = weight_of(depth[pc - f.entry])
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
             op_at.push(at)
@@ -622,7 +645,7 @@ priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) ->
             return .None
         }
     }
-    .Some(Lowered { words: a.words, calls })
+    .Some(Lowered { words: a.words.clone(), calls })
 }
 
 priv fn position(xs: Vec<u32>, x: u32) -> Option<u64> {
@@ -774,6 +797,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .Return { from, n } => {
             a.copy_slots(from, 0, n)
             a.flush()
+            a.spill_below(n)
             a.add_imm(.X, DEPTH, DEPTH, 1)
             a.pop8(LINK, SHADOW)
             a.br(LINK)
@@ -1057,6 +1081,7 @@ priv fn Asm.load(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
 
 /// Reads a slot into x`rt` without popping it: a copy leaves its source live.
 priv fn Asm.read(mut a: Asm, sf: Sf, rt: u32, slot: u32) {
+    a.count(slot, .Gp)
     if a.const_of(slot) is .Some(v) {
         if v <= HALF_MASK {
             a.mov_imm(rt, v)
@@ -1089,7 +1114,7 @@ priv fn Asm.popped(mut a: Asm, slot: u32) {
 /// Drops a slot from the cache, whatever holds it, without writing it back.
 priv fn Asm.uncache(mut a: Asm, slot: u32) {
     a.drop_const(slot)
-    if a.cached(slot) is .Some(i) {
+    if a.cached(slot) is .Some(i) && !a.home[i] {
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
@@ -1155,7 +1180,7 @@ priv fn Asm.free_reg(a: Asm, c: Class) -> Option<u64> {
 priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
     let (lo, hi) = range_of(c)
     let v = if c == .Gp { a.victim } else { a.fvictim }
-    while a.busy[v] {
+    while a.busy[v] || a.home[v] {
         v = if v + 1 == hi { lo } else { v + 1 }
     }
     let next = if v + 1 == hi { lo } else { v + 1 }
@@ -1168,6 +1193,7 @@ priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
 }
 
 priv fn Asm.unpin(mut a: Asm) {
+    a.settle()
     for i in 0..a.busy.len() {
         a.busy[i] = false
     }
@@ -1178,6 +1204,7 @@ priv fn Asm.unpin(mut a: Asm) {
 /// Pops operand-stack slots. For `.W` use, the high half may be set:
 /// w-register views ignore it.
 priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
+    a.count(slot, .Gp)
     if a.const_of(slot) is .Some(v) {
         if v <= HALF_MASK {
             a.mov_imm(scratch, v)
@@ -1204,6 +1231,7 @@ priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
 /// registers; `scratch` takes a constant or a value in an x register.
 /// f32 bits are the low half: the s view.
 priv fn Asm.fsrc(mut a: Asm, slot: u32, scratch: u32) -> u32 {
+    a.count(slot, .Fp)
     if a.const_of(slot) is .Some(v) {
         a.mov_imm(LINK, v)
         a.fmov_to(.X, scratch, LINK)
@@ -1234,6 +1262,10 @@ priv fn Asm.dst(mut a: Asm, slot: u32) -> u32 { a.dst_in(slot, .Gp) }
 priv fn Asm.fdst(mut a: Asm, slot: u32) -> u32 { a.dst_in(slot, .Fp) }
 
 priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
+    a.count(slot, c)
+    if a.home_of(slot) is .Some(h) {
+        return a.home_dst(h, c)
+    }
     a.drop_const(slot)
     let i = match a.cached(slot) {
         .Some(j) if class_of(j) == c => j,
@@ -1251,8 +1283,9 @@ priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
 
 /// Writes dirty registers and constants back; they stay cached.
 priv fn Asm.flush(mut a: Asm) {
+    a.settle()
     for i in 0..a.held.len() {
-        if a.dirty[i] {
+        if a.dirty[i] && !a.home[i] {
             a.write_back(i)
             a.dirty[i] = false
         }
@@ -1275,6 +1308,9 @@ priv fn Asm.flush(mut a: Asm) {
 /// Empties the cache. Flush first, unless memory is already current.
 priv fn Asm.forget(mut a: Asm) {
     for i in 0..a.held.len() {
+        if a.home[i] {
+            continue
+        }
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
@@ -1292,6 +1328,10 @@ priv fn Asm.const_of(a: Asm, slot: u32) -> Option<u64> {
 
 // The slot now holds `v`: no code until it's read or flushed.
 priv fn Asm.set_const(mut a: Asm, slot: u32, v: u64) {
+    if a.home_of(slot) is .Some(i) {
+        a.home_const(i, v)
+        return
+    }
     a.uncache(slot)
     a.consts.push(Known { slot, v, dirty: true })
 }
@@ -1481,6 +1521,7 @@ priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
 // stack and moves the frame to slot `base`; its `Return` pops back here.
 priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.flush()
+    a.spill()
     a.forget()
     let ret = a.adr_ahead(LINK)
     a.push8(LINK, SHADOW)
@@ -1489,6 +1530,7 @@ priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.b_site()
     a.adr_bind(ret)
     a.frame_by(base, .Sub)
+    a.reload()
 }
 
 // A call Blood resolves: it performs it, or names a native entry in
@@ -1498,6 +1540,7 @@ priv fn Asm.call_out(mut a: Asm, pc: u64, base: u32) {
     a.exit(wasm.JIT_CALL, pc)
     a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
     a.cbz_ahead(T0, base)
+    a.reload()
 }
 
 // Skips, if `target` is 0, a native call to `target` at frame `base`.
@@ -1529,9 +1572,11 @@ priv fn Asm.frame_by(mut a: Asm, base: u32, m: Move) {
     }
 }
 
-// Exits with `code` about op `pc`; Blood resumes right after.
+// Exits with `code` about op `pc`; Blood resumes right after, where the
+// caller reloads the homes.
 priv fn Asm.exit(mut a: Asm, code: u32, pc: u64) {
     a.flush()
+    a.spill()
     a.forget()
     a.mov_imm(T0, pc)
     a.str_x(T0, CTX, wasm.JIT_CTX_PC.to_u32())
@@ -1542,7 +1587,245 @@ priv fn Asm.exit(mut a: Asm, code: u32, pc: u64) {
 }
 
 // The interpreter runs op `pc`.
-priv fn Asm.step(mut a: Asm, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
+priv fn Asm.step(mut a: Asm, pc: u64) {
+    a.exit(wasm.JIT_STEP, pc)
+    a.reload()
+}
+
+// ── Homes ───────────────────────────────────────────────────────────────
+//
+// In a function with loops, the locals most used inside them get a
+// register for the whole function: a home. Branch targets keep homes, so
+// loop-carried values never touch memory. Memory is current only around
+// exits, calls and returns:
+//
+//   prologue: reload │ loop: ops on homes ─▶ br ─┐ │ exit: spill … reload
+//                    └──────────────◀───────────┘
+//
+// A dry run of the lowering counts uses to pick them.
+
+/// A local and the register class it lives in.
+@derive(Copy)
+priv struct Home {
+    slot: u32
+    class: Class
+}
+
+/// Homes per class; the rest of the cache serves temporaries.
+const GP_HOMES: u64 = 6
+const FP_HOMES: u64 = 10
+const NO_ENTRY: u64 = 0xffff_ffff_ffff_ffff
+
+/// Ops at each loop depth count this many times more: 8^depth.
+const DEPTH_SHIFT: u64 = 3
+const DEPTH_MAX: u32 = 6
+
+priv fn weight_of(depth: u32) -> u64 {
+    if depth == 0 {
+        return 0
+    }
+    let d = if depth > DEPTH_MAX { DEPTH_MAX } else { depth }
+    1 << (d.to_u64() * DEPTH_SHIFT)
+}
+
+/// Each op's loop nesting: how many backward branches span it.
+priv fn loop_depth(code: [wasm.Op], f: wasm.JitFunc) -> Vec<u32> {
+    let d: Vec<u32> = []
+    for _ in f.entry..f.end {
+        d.push(0)
+    }
+    for pc in f.entry..f.end {
+        let to = match code[pc] {
+            .Jump(x) => x.to_u64(),
+            .Br(b) => b.target.to_u64(),
+            .BrIf { target, .. } => target.to_u64(),
+            .BrIfNot { target, .. } => target.to_u64(),
+            _ => continue,
+        }
+        if to > pc {
+            continue
+        }
+        for k in to..pc + 1 {
+            d[k - f.entry] += 1
+        }
+    }
+    d
+}
+
+priv fn has_loop(depth: [u32]) -> bool {
+    for d in depth {
+        if d > 0 {
+            return true
+        }
+    }
+    false
+}
+
+// Lowers once without homes, counting uses in loops; picks the most used
+// locals per class, by the class they are mostly used in. A home pays a
+// store and a load at each spill: it must be used more than that.
+priv fn pick_homes(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Vec<Home> {
+    let none: Vec<Home> = []
+    let depth = loop_depth(code, f)
+    if !has_loop(depth) {
+        return none
+    }
+    let a = Asm.new()
+    for _ in 0..f.locals {
+        a.uses.push(0)
+        a.fuses.push(0)
+    }
+    let _ = lower_in(code, f, batch, native, mut a)
+    best_homes(a.uses, a.fuses, a.spills, GP_HOMES, FP_HOMES)
+}
+
+/// The most used locals, at most `gp` and `fp` per class, by the class
+/// each is mostly used in; each used more than twice the spills.
+priv fn best_homes(uses: [u64], fuses: [u64], spills: u64, gp: u64, fp: u64) -> Vec<Home> {
+    let homes: Vec<Home> = []
+    let ng: u64 = 0
+    let nf: u64 = 0
+    let taken: Vec<bool> = []
+    for _ in uses {
+        taken.push(false)
+    }
+    loop {
+        // The most used local not yet taken.
+        let best = NO_ENTRY
+        let most: u64 = 0
+        for k in 0..uses.len() {
+            let w = uses[k] + fuses[k]
+            if !taken[k] && w > most && w > 2 * spills {
+                best = k
+                most = w
+            }
+        }
+        if best == NO_ENTRY {
+            break
+        }
+        taken[best] = true
+        let class: Class = if fuses[best] > uses[best] { .Fp } else { .Gp }
+        if class == .Gp && ng < gp {
+            ng += 1
+            homes.push(Home { slot: best.to_u32(), class })
+        } else if class == .Fp && nf < fp {
+            nf += 1
+            homes.push(Home { slot: best.to_u32(), class })
+        }
+    }
+    homes
+}
+
+// Homes take cache registers from the top of each class.
+priv fn Asm.set_homes(mut a: Asm, homes: [Home]) {
+    let (_, gp_hi) = range_of(.Gp)
+    let (_, fp_hi) = range_of(.Fp)
+    let g = gp_hi
+    let v = fp_hi
+    for h in homes {
+        let i = if h.class == .Gp {
+            g -= 1
+            g
+        } else {
+            v -= 1
+            v
+        }
+        a.held[i] = h.slot
+        a.home[i] = true
+    }
+}
+
+priv fn Asm.count(mut a: Asm, slot: u32, c: Class) {
+    let k = slot.to_u64()
+    if k >= a.uses.len() {
+        return
+    }
+    if c == .Gp {
+        a.uses[k] += a.weight
+    } else {
+        a.fuses[k] += a.weight
+    }
+}
+
+priv fn Asm.home_of(a: Asm, slot: u32) -> Option<u64> {
+    for i in 0..a.held.len() {
+        if a.home[i] && a.held[i] == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// The register for a home's new value: the home itself, or a temporary of
+// class `c` that `settle` moves into it after the op.
+priv fn Asm.home_dst(mut a: Asm, h: u64, c: Class) -> u32 {
+    if class_of(h) == c {
+        a.busy[h] = true
+        return reg_of(h)
+    }
+    let t = a.free_reg(c) ?? {
+        let v = a.victim_reg(c)
+        if a.dirty[v] {
+            a.write_back(v)
+        }
+        v
+    }
+    a.drop_const(a.held[t])
+    a.held[t] = NO_SLOT
+    a.dirty[t] = false
+    a.busy[t] = true
+    a.pending = t
+    a.pend_home = h
+    reg_of(t)
+}
+
+priv fn Asm.settle(mut a: Asm) {
+    if a.pending == NO_ENTRY {
+        return
+    }
+    let t = reg_of(a.pending)
+    let h = reg_of(a.pend_home)
+    match class_of(a.pend_home) {
+        .Gp => a.fmov_from(.X, h, t),
+        .Fp => a.fmov_to(.X, h, t),
+    }
+    a.pending = NO_ENTRY
+}
+
+priv fn Asm.home_const(mut a: Asm, h: u64, v: u64) {
+    if class_of(h) == .Gp {
+        a.mov_imm(reg_of(h), v)
+        return
+    }
+    a.mov_imm(LINK, v)
+    a.fmov_to(.X, reg_of(h), LINK)
+}
+
+/// Writes every home to memory.
+priv fn Asm.spill(mut a: Asm) { a.spill_below(NO_SLOT) }
+
+/// Writes the homes of slots below `n` to memory: a return's results.
+priv fn Asm.spill_below(mut a: Asm, n: u32) {
+    a.spills += a.weight
+    for i in 0..a.held.len() {
+        if a.home[i] && a.held[i] < n {
+            a.write_back(i)
+        }
+    }
+}
+
+/// Loads every home from memory.
+priv fn Asm.reload(mut a: Asm) {
+    for i in 0..a.held.len() {
+        if !a.home[i] {
+            continue
+        }
+        match class_of(i) {
+            .Gp => a.mem_load(.X, reg_of(i), a.held[i]),
+            .Fp => a.fmem_load(reg_of(i), a.held[i]),
+        }
+    }
+}
 
 // ── Memory ──────────────────────────────────────────────────────────────
 

@@ -14,7 +14,7 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 
 - **Wasm 2.0, SIMD included:** every spec test in binary format passes.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR, and an arm64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles, unless a branch is out of arm64 range: integer, float, memory and control ops run natively; for other ops, host calls and `call_indirect`, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
+- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles, unless a branch is out of arm64 range: integer, float, memory and control ops run natively; for other ops, host calls and `call_indirect`, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
 
 ## How it works
 
@@ -33,7 +33,7 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
                    │ wasm.Host service (imports)           │ wasm.Jit service
    wasip1          ▼                          jit          ▼
    ┌────────────────────────────────────────────────┐ ┌──────────────────────┐
-   │ WASI preview1 calls ─▶ fd table ─▶ vfs handles │ │ op ─▶ arm64 template │
+   │ WASI preview1 calls ─▶ fd table ─▶ vfs handles │ │ op ─▶ native template│
    └───────────────┬────────────────────────────────┘ │ installed with mmap  │
                    │                                  └──────────────────────┘
    vfs             ▼               a Plan 9 / Wanix-style namespace
@@ -50,7 +50,7 @@ Each layer only talks to the one below it:
 | Package | What | Needs |
 |---|---|---|
 | `wasm` | Decoder, validator, compiler, store, interpreter | nothing from the host |
-| `jit` | arm64 backend: provides `wasm.Jit` | FFI (`rt.c`) |
+| `jit` | arm64 and x86-64 backends: provide `wasm.Jit` | FFI (`rt.c`) |
 | `vfs` | Namespace, ramfs, console, binds | `Stdio` |
 | `hostfs` | Host directories, confined to their root | `Fs`, FFI |
 | `wasip1` | WASI preview 1 over `wasm.Host` and `vfs` | `Stdio`, `Clock`, `Random` |
@@ -70,7 +70,7 @@ At instantiation, a module's ops are copied into the store's code array and patc
 
 ### The JIT
 
-`jit.Native` turns each op into a hand-encoded arm64 template, copy-and-patch style: slot offsets and branch targets are holes. No object files. Native frames use the interpreter's slot layout, so the interpreter can run any single op of a native frame.
+`jit.Native` turns each op into a hand-encoded arm64 or x86-64 template, copy-and-patch style: slot offsets and branch targets are holes. No object files. Native frames use the interpreter's slot layout, so the interpreter can run any single op of a native frame.
 
 Pinned registers: x19 frame, x20 memory base, x21 memory length, x22 globals, x23 slot limit, x24 call depth left, x25 shadow-stack top, x26 exit address, x27 context.
 
@@ -129,7 +129,7 @@ blood build wasmbench.main --release -o out/wasmbench
 bench/run.sh 3 0                # iterations, warmup; writes results/
 ```
 
-CI runs them on x86-64, where everything is interpreted, and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
+CI runs them on x86-64 and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
 
 ## License
 

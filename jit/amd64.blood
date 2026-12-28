@@ -1,0 +1,1723 @@
+namespace jit
+
+// The x86-64 code generator: an encoder, then the lowering of IR ops.
+// It mirrors arm64.blood: same templates, register cache and exits; it
+// shares that file's free types and fns (Sf, Target, Known, IntOp, Range,
+// targets), as Blood keeps private methods file-local.
+//
+//   prologue │ op │ op │ ... │ leave │ trap stubs
+//
+// Native code never touches the hardware stack: return addresses live on
+// the shadow stack (r14), and leaving is a `ret` into bw_jit_enter.
+
+// ══ Encoding ═══════════════════════════════════════════════════════════
+//
+// Instructions are bytes: [66|F2|F3] [REX] opcode modrm [sib] [disp] [imm].
+// Register numbers are the hardware ones; 8 and up set a REX bit.
+
+const RAX: u32 = 0
+const RCX: u32 = 1
+const RDX: u32 = 2
+const RBX: u32 = 3
+const RBP: u32 = 5
+const RSI: u32 = 6
+const RDI: u32 = 7
+const R8: u32 = 8
+const R9: u32 = 9
+const R10: u32 = 10
+const R11: u32 = 11
+const R12: u32 = 12
+const R13: u32 = 13
+const R14: u32 = 14
+const R15: u32 = 15
+
+// Condition codes (the low nibble of jcc, setcc, cmovcc).
+const CC_O: u32 = 0x0
+const CC_B: u32 = 0x2
+const CC_AE: u32 = 0x3
+const CC_E: u32 = 0x4
+const CC_NE: u32 = 0x5
+const CC_BE: u32 = 0x6
+const CC_A: u32 = 0x7
+const CC_P: u32 = 0xa
+const CC_NP: u32 = 0xb
+const CC_L: u32 = 0xc
+const CC_GE: u32 = 0xd
+const CC_LE: u32 = 0xe
+const CC_G: u32 = 0xf
+
+// Legacy prefixes.
+const NO_PRE: u32 = 0
+const P66: u32 = 0x66
+const PF2: u32 = 0xf2
+const PF3: u32 = 0xf3
+
+// Group-1 ALU ops: `op r/m, r` opcodes and /ext for `op r/m, imm32`.
+const ALU_ADD: u32 = 0x01
+const ALU_OR: u32 = 0x09
+const ALU_AND: u32 = 0x21
+const ALU_SUB: u32 = 0x29
+const ALU_XOR: u32 = 0x31
+const ALU_CMP: u32 = 0x39
+const EXT_ADD: u32 = 0
+const EXT_OR: u32 = 1
+const EXT_AND: u32 = 4
+const EXT_SUB: u32 = 5
+const EXT_XOR: u32 = 6
+const EXT_CMP: u32 = 7
+
+// Shift group /ext.
+const SH_ROL: u32 = 0
+const SH_ROR: u32 = 1
+const SH_SHL: u32 = 4
+const SH_SHR: u32 = 5
+const SH_SAR: u32 = 7
+
+// F7 group /ext.
+const F7_NOT: u32 = 2
+const F7_NEG: u32 = 3
+const F7_DIV: u32 = 6
+const F7_IDIV: u32 = 7
+
+// SSE scalar ops (after F3 for f32, F2 for f64, then 0F).
+const SSE_SQRT: u32 = 0x0f51
+const SSE_ADD: u32 = 0x0f58
+const SSE_MUL: u32 = 0x0f59
+const SSE_CVT: u32 = 0x0f5a
+const SSE_SUB: u32 = 0x0f5c
+const SSE_DIV: u32 = 0x0f5e
+
+// roundss/roundsd modes.
+const ROUND_NEAREST: u32 = 0
+const ROUND_FLOOR: u32 = 1
+const ROUND_CEIL: u32 = 2
+const ROUND_TRUNC: u32 = 3
+
+/// Whether an instruction needs a REX prefix even without REX bits: byte
+/// access to sil, dil, bpl.
+@derive(Copy, Eq)
+priv enum Rex {
+    IfNeeded
+    Always
+}
+
+@derive(Copy)
+priv struct XFix {
+    /// The rel32 field.
+    at: u64
+    to: Target
+}
+
+priv struct X64 {
+    b: Vec<u8>
+    fixes: Vec<XFix>
+    /// The slot each cache register holds, or `NO_SLOT`.
+    held: Vec<u32>
+    /// Whether it differs from memory.
+    dirty: Vec<bool>
+    /// An xmm holding an f32: its bits 32..63 are not zero.
+    half: Vec<bool>
+    victim: u64
+    fvictim: u64
+    consts: Vec<Known>
+    /// Slots from here up are the operand stack: dead once popped.
+    stack: u32
+    /// Registers the current op still reads.
+    busy: Vec<bool>
+}
+
+priv fn X64.new() -> X64 {
+    let held: Vec<u32> = []
+    let dirty: Vec<bool> = []
+    let half: Vec<bool> = []
+    let busy: Vec<bool> = []
+    for _ in 0..XG_N + XF_N {
+        held.push(NO_SLOT)
+        dirty.push(false)
+        half.push(false)
+        busy.push(false)
+    }
+    X64 { b: [], fixes: [], held, dirty, half, victim: 0, fvictim: XG_N, consts: [], stack: NO_SLOT, busy }
+}
+
+priv fn X64.here(a: X64) -> u64 { a.b.len() }
+
+priv fn X64.byte(mut a: X64, v: u32) { a.b.push((v & 0xff).to_u8()) }
+
+priv fn X64.imm32(mut a: X64, v: u32) {
+    for k in 0..4u32 {
+        a.byte(v >> (k * 8))
+    }
+}
+
+priv fn X64.imm64(mut a: X64, v: u64) {
+    a.imm32((v & 0xffff_ffff).to_u32())
+    a.imm32((v >> 32).to_u32())
+}
+
+priv fn X64.set32(mut a: X64, at: u64, v: u32) {
+    for k in 0..4u64 {
+        a.b[at + k] = ((v >> (k.to_u32() * 8)) & 0xff).to_u8()
+    }
+}
+
+/// Points the rel32 at `at` to `to`.
+priv fn X64.patch(mut a: X64, at: u64, to: u64) {
+    let d = to.to_i64() - (at.to_i64() + 4)
+    a.set32(at, (d.to_u64() & 0xffff_ffff).to_u32())
+}
+
+priv fn wbit(sf: Sf) -> u32 {
+    match sf {
+        .W => 0,
+        .X => 8,
+    }
+}
+
+priv fn X64.rex(mut a: X64, w: u32, r: u32, x: u32, b: u32, how: Rex) {
+    let v = 0x40 | w | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3)
+    if v != 0x40 || how == .Always {
+        a.byte(v)
+    }
+}
+
+// One to three opcode bytes, high first: 0x0faf is 0f af.
+priv fn X64.opc(mut a: X64, op: u32) {
+    if op > 0xffff {
+        a.byte(op >> 16)
+    }
+    if op > 0xff {
+        a.byte(op >> 8)
+    }
+    a.byte(op)
+}
+
+priv fn X64.pre(mut a: X64, pre: u32) {
+    if pre != NO_PRE {
+        a.byte(pre)
+    }
+}
+
+/// op with a register operand: modrm(11, reg, rm).
+priv fn X64.rr(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, rm: u32, how: Rex) {
+    a.pre(pre)
+    a.rex(wbit(sf), reg, 0, rm, how)
+    a.opc(op)
+    a.byte(0xc0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+/// op with a memory operand [base + disp].
+priv fn X64.rm(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, base: u32, disp: i64, how: Rex) {
+    a.pre(pre)
+    a.rex(wbit(sf), reg, 0, base, how)
+    a.opc(op)
+    let short = disp >= -128 && disp <= 127
+    let md: u32 = if short { 0x40 } else { 0x80 }
+    a.byte(md | ((reg & 7) << 3) | (base & 7))
+    if base & 7 == 4 {
+        a.byte(0x24)
+    }
+    if short {
+        a.byte((disp.to_u64() & 0xff).to_u32())
+    } else {
+        a.imm32((disp.to_u64() & 0xffff_ffff).to_u32())
+    }
+}
+
+/// op with a memory operand [base + index]; base is never rbp or r13.
+priv fn X64.rx(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, base: u32, index: u32, how: Rex) {
+    a.pre(pre)
+    a.rex(wbit(sf), reg, index, base, how)
+    a.opc(op)
+    a.byte(((reg & 7) << 3) | 4)
+    a.byte(((index & 7) << 3) | (base & 7))
+}
+
+// ── General purpose ─────────────────────────────────────────────────────
+
+/// mov dst, src; a `.W` move zero-extends.
+priv fn X64.mov(mut a: X64, sf: Sf, dst: u32, src: u32) { a.rr(NO_PRE, sf, 0x89, src, dst, .IfNeeded) }
+
+/// op dst, src: add, sub, and, or, xor, cmp.
+priv fn X64.alu(mut a: X64, op: u32, sf: Sf, dst: u32, src: u32) { a.rr(NO_PRE, sf, op, src, dst, .IfNeeded) }
+
+/// op dst, imm32 (sign-extended for `.X`).
+priv fn X64.alu_imm(mut a: X64, ext: u32, sf: Sf, dst: u32, imm: u32) {
+    a.rr(NO_PRE, sf, 0x81, ext, dst, .IfNeeded)
+    a.imm32(imm)
+}
+
+priv fn X64.test(mut a: X64, sf: Sf, r: u32, s: u32) { a.rr(NO_PRE, sf, 0x85, s, r, .IfNeeded) }
+
+priv fn X64.shift_imm(mut a: X64, ext: u32, sf: Sf, dst: u32, n: u32) {
+    a.rr(NO_PRE, sf, 0xc1, ext, dst, .IfNeeded)
+    a.byte(n)
+}
+
+/// Shifts dst by cl.
+priv fn X64.shift_cl(mut a: X64, ext: u32, sf: Sf, dst: u32) { a.rr(NO_PRE, sf, 0xd3, ext, dst, .IfNeeded) }
+
+priv fn X64.f7(mut a: X64, ext: u32, sf: Sf, r: u32) { a.rr(NO_PRE, sf, 0xf7, ext, r, .IfNeeded) }
+
+/// imul dst, src
+priv fn X64.imul(mut a: X64, sf: Sf, dst: u32, src: u32) { a.rr(NO_PRE, sf, 0x0faf, dst, src, .IfNeeded) }
+
+/// cdq / cqo: sign-extends eax into edx, rax into rdx.
+priv fn X64.cqo(mut a: X64, sf: Sf) {
+    a.rex(wbit(sf), 0, 0, 0, .IfNeeded)
+    a.byte(0x99)
+}
+
+/// Loads a constant: mov r32, imm32 zero-extends; mov r/m64, imm32
+/// sign-extends; else movabs.
+priv fn X64.mov_imm(mut a: X64, dst: u32, v: u64) {
+    if v <= 0xffff_ffff {
+        a.rex(0, 0, 0, dst, .IfNeeded)
+        a.byte(0xb8 + (dst & 7))
+        a.imm32(v.to_u32())
+        return
+    }
+    if v >= 0xffff_ffff_8000_0000 {
+        a.rr(NO_PRE, .X, 0xc7, 0, dst, .IfNeeded)
+        a.imm32((v & 0xffff_ffff).to_u32())
+        return
+    }
+    a.rex(8, 0, 0, dst, .IfNeeded)
+    a.byte(0xb8 + (dst & 7))
+    a.imm64(v)
+}
+
+/// setcc on al or cl.
+priv fn X64.setcc(mut a: X64, cc: u32, r: u32) { a.rr(NO_PRE, .W, 0x0f90 + cc, 0, r, .IfNeeded) }
+
+/// movzx dst32, r8 (al or cl).
+priv fn X64.movzx8(mut a: X64, dst: u32, r: u32) { a.rr(NO_PRE, .W, 0x0fb6, dst, r, .IfNeeded) }
+
+priv fn X64.cmov(mut a: X64, cc: u32, sf: Sf, dst: u32, src: u32) { a.rr(NO_PRE, sf, 0x0f40 + cc, dst, src, .IfNeeded) }
+
+// ── Branches ────────────────────────────────────────────────────────────
+
+priv fn X64.jmp(mut a: X64, to: Target) {
+    a.byte(0xe9)
+    a.fixes.push(XFix { at: a.here(), to })
+    a.imm32(0)
+}
+
+priv fn X64.jcc(mut a: X64, cc: u32, to: Target) {
+    a.byte(0x0f)
+    a.byte(0x80 + cc)
+    a.fixes.push(XFix { at: a.here(), to })
+    a.imm32(0)
+}
+
+/// jmp to a label ahead; `bind` places it.
+priv fn X64.jmp_ahead(mut a: X64) -> u64 {
+    a.byte(0xe9)
+    a.imm32(0)
+    a.here() - 4
+}
+
+priv fn X64.jcc_ahead(mut a: X64, cc: u32) -> u64 {
+    a.byte(0x0f)
+    a.byte(0x80 + cc)
+    a.imm32(0)
+    a.here() - 4
+}
+
+priv fn X64.bind(mut a: X64, at: u64) { a.patch(at, a.here()) }
+
+/// lea r, [rip + label ahead]; `bind` places the label.
+priv fn X64.lea_ahead(mut a: X64, r: u32) -> u64 {
+    a.rex(8, r, 0, 0, .IfNeeded)
+    a.byte(0x8d)
+    a.byte(((r & 7) << 3) | 5)
+    a.imm32(0)
+    a.here() - 4
+}
+
+priv fn X64.jmp_reg(mut a: X64, r: u32) { a.rr(NO_PRE, .W, 0xff, 4, r, .IfNeeded) }
+
+priv fn X64.ret(mut a: X64) { a.byte(0xc3) }
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+priv fn X64.load(mut a: X64, sf: Sf, dst: u32, base: u32, disp: i64) { a.rm(NO_PRE, sf, 0x8b, dst, base, disp, .IfNeeded) }
+
+priv fn X64.store(mut a: X64, sf: Sf, base: u32, disp: i64, src: u32) { a.rm(NO_PRE, sf, 0x89, src, base, disp, .IfNeeded) }
+
+/// mov qword [base + disp], imm32 sign-extended; `.W` stores a dword.
+priv fn X64.store_imm(mut a: X64, sf: Sf, base: u32, disp: i64, imm: u32) {
+    a.rm(NO_PRE, sf, 0xc7, 0, base, disp, .IfNeeded)
+    a.imm32(imm)
+}
+
+/// op qword [base + disp], imm32
+priv fn X64.alu_mem_imm(mut a: X64, ext: u32, base: u32, disp: i64, imm: u32) {
+    a.rm(NO_PRE, .X, 0x81, ext, base, disp, .IfNeeded)
+    a.imm32(imm)
+}
+
+/// cmp r, qword [base + disp]
+priv fn X64.cmp_mem(mut a: X64, r: u32, base: u32, disp: i64) { a.rm(NO_PRE, .X, 0x3b, r, base, disp, .IfNeeded) }
+
+priv fn X64.lea(mut a: X64, dst: u32, base: u32, disp: i64) { a.rm(NO_PRE, .X, 0x8d, dst, base, disp, .IfNeeded) }
+
+// ── SSE ─────────────────────────────────────────────────────────────────
+
+/// The scalar prefix: F3 for f32, F2 for f64.
+priv fn fpre(sf: Sf) -> u32 {
+    match sf {
+        .W => PF3,
+        .X => PF2,
+    }
+}
+
+/// op xd, xs
+priv fn X64.sse(mut a: X64, pre: u32, op: u32, dst: u32, src: u32) { a.rr(pre, .W, op, dst, src, .IfNeeded) }
+
+/// movq/movd xmm, r
+priv fn X64.to_xmm(mut a: X64, sf: Sf, x: u32, r: u32) { a.rr(P66, sf, 0x0f6e, x, r, .IfNeeded) }
+
+/// movq/movd r, xmm; movd zero-extends.
+priv fn X64.from_xmm(mut a: X64, sf: Sf, r: u32, x: u32) { a.rr(P66, sf, 0x0f7e, x, r, .IfNeeded) }
+
+priv fn X64.movaps(mut a: X64, dst: u32, src: u32) { a.sse(NO_PRE, 0x0f28, dst, src) }
+
+/// ucomiss / ucomisd a, b
+priv fn X64.ucomi(mut a: X64, sf: Sf, x: u32, y: u32) {
+    let pre = if sf == .X { P66 } else { NO_PRE }
+    a.sse(pre, 0x0f2e, x, y)
+}
+
+// ══ Lowering ═══════════════════════════════════════════════════════════
+
+// Pinned registers, loaded by bw_jit_enter. Memory length, globals, the
+// slot limit and the call depth stay in the context.
+const XFRAME: u32 = RBX
+const XMEM: u32 = R12
+const XSHADOW: u32 = R14
+const XCTX: u32 = R15
+
+// Scratch: rax, rcx, rdx (division and shifts need them), r10, r11.
+const XT0: u32 = RAX
+const XT1: u32 = RCX
+const XT2: u32 = RDX
+/// Resume and return addresses.
+const XLINK: u32 = R10
+const XTMP: u32 = R11
+
+// Float scratch: xmm0, xmm1, xmm15.
+const XV0: u32 = 0
+const XV1: u32 = 1
+const XV2: u32 = 15
+
+/// Context field offsets, in bytes.
+priv fn ctx_at(i: u64) -> i64 { (i * 8).to_i64() }
+
+const CTX_MEM_LEN: u64 = 2
+const CTX_GLOBALS: u64 = 3
+const CTX_LIMIT: u64 = 4
+
+priv fn slot_at(slot: u32) -> i64 { slot.to_i64() * 8 }
+
+/// One function's code; branches inside it are resolved.
+priv struct XLowered {
+    b: Vec<u8>
+    calls: Vec<CallSite>
+}
+
+/// Lowers every function and installs them; returns their entries, 0 for none.
+priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
+    let batch = Batch { first: funcs[0].addr, n: funcs.len().to_u32() }
+    let native: Vec<bool> = []
+    for _ in funcs {
+        native.push(true)
+    }
+    let low: Vec<XLowered> = []
+    for f in funcs {
+        low.push(lower_x64(code, f, batch, native))
+    }
+
+    // Back to back; calls are rel32, so every function is in reach.
+    let a = X64.new()
+    let at: Vec<u64> = []
+    for l in low {
+        at.push(a.here())
+        for v in l.b {
+            a.b.push(v)
+        }
+    }
+    for i in 0..low.len() {
+        for c in low[i].calls {
+            a.patch(at[i] + c.at, at[(c.callee - batch.first).to_u64()])
+        }
+    }
+
+    let base = Rt.install_bytes(a.b)
+    let entries: Vec<u64> = []
+    for i in 0..low.len() {
+        entries.push(if base != 0 { base + at[i] } else { 0 })
+    }
+    entries
+}
+
+priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> XLowered {
+    let a = X64.new()
+    let calls: Vec<CallSite> = []
+
+    // Prologue: count the call, check the frame fits, zero the locals.
+    a.alu_mem_imm(EXT_SUB, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
+    a.jcc(CC_E, .Trap(wasm.JIT_STACK))
+    a.lea(XT0, XFRAME, slot_at(f.frame))
+    a.cmp_mem(XT0, XCTX, ctx_at(CTX_LIMIT))
+    a.jcc(CC_A, .Trap(wasm.JIT_STACK))
+    for k in f.params..f.locals {
+        a.store_imm(.X, XFRAME, slot_at(k), 0)
+    }
+    a.stack = f.locals
+
+    let target = targets(code, f)
+    let op_at: Vec<u64> = []
+    let pc = f.entry
+    while pc < f.end {
+        if target[pc - f.entry] {
+            a.flush()
+            a.forget()
+        }
+        let at = a.here()
+        a.unpin()
+        let n = a.op(code, pc, batch, native, mut calls)
+        for _ in 0..n {
+            op_at.push(at)
+        }
+        pc += n
+    }
+    a.jmp(.Trap(wasm.JIT_UNREACHABLE))
+
+    // Leaving: store the state for Blood, then return into bw_jit_enter.
+    let leave = a.here()
+    a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_FRAME), XFRAME)
+    a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_SHADOW), XSHADOW)
+    a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_RESUME), XLINK)
+    a.ret()
+
+    // One stub per trap code.
+    let traps: Vec<u32> = []
+    let trap_at: Vec<u64> = []
+    for fx in a.fixes {
+        if fx.to is .Trap(c) && position(traps, c).is_none() {
+            traps.push(c)
+        }
+    }
+    for c in traps {
+        trap_at.push(a.here())
+        a.mov_imm(RAX, c.to_u64())
+        a.jmp(.Leave)
+    }
+
+    let fixes = a.fixes.clone()
+    for fx in fixes {
+        let to = match fx.to {
+            .Op(i) => op_at[i - f.entry],
+            .Leave => leave,
+            .Trap(c) => trap_at[position(traps, c) ?? 0],
+        }
+        a.patch(fx.at, to)
+    }
+    XLowered { b: a.b, calls }
+}
+
+/// Float compares.
+@derive(Copy, Eq)
+priv enum FCmp {
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+}
+
+/// Emits op `code[pc]`; returns how many ops it covered.
+/// Ops this backend lacks exit to the interpreter for one step.
+priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], mut calls: Vec<CallSite>) -> u64 {
+    match code[pc] {
+        // Control.
+        .Unreachable => a.jmp(.Trap(wasm.JIT_UNREACHABLE)),
+        .Jump(t) => {
+            a.flush()
+            a.jmp(.Op(t.to_u64()))
+        }
+        .Br(b) => {
+            a.copy_slots(b.from, b.to, b.n)
+            a.flush()
+            a.jmp(.Op(b.target.to_u64()))
+        }
+        .BrIf { cond, target } => a.br_if(cond, target, .NonZero),
+        .BrIfNot { cond, target } => a.br_if(cond, target, .Zero),
+        .BrTable { idx, count } => a.br_table(pc, idx, count),
+        .Return { from, n } => {
+            a.copy_slots(from, 0, n)
+            a.flush()
+            a.alu_mem_imm(EXT_ADD, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
+            a.alu_imm(EXT_SUB, .X, XSHADOW, 8)
+            a.rm(NO_PRE, .W, 0xff, 4, XSHADOW, 0, .IfNeeded)
+        }
+        .Call { func, base } => {
+            let inside = func >= batch.first && func < batch.first + batch.n
+            if inside && native[(func - batch.first).to_u64()] {
+                a.call(func, base, mut calls)
+            } else {
+                a.call_out(pc, base)
+            }
+        }
+        .CallIndirect { base, .. } => a.call_out(pc, base),
+        .VShuffle { .. } => {
+            a.step(pc)
+            return 3
+        }
+
+        // Slots.
+        .Const { d, v } => a.set_const(d, v),
+        .Copy(x) => a.copy_slots(x.a, x.d, 1),
+        .Select { d, a: x, b, c } => {
+            // A v128 select is two Selects sharing `c`: read it, don't pop it.
+            a.read(.W, XT2, c)
+            let rx = a.src(x, XT0)
+            let rb = a.src(b, XT1)
+            let rd = a.dst(d)
+            a.mov(.X, XTMP, rb)
+            a.test(.W, XT2, XT2)
+            a.cmov(CC_NE, .X, XTMP, rx)
+            a.mov(.X, rd, XTMP)
+        }
+        .GlobalGet { d, g } => a.global_get(d, g),
+        .GlobalSet { g, s } => a.global_set(g, s),
+        .GlobalGet2 { d, g } => {
+            a.global_get(d, g)
+            a.global_get(d + 1, g + 1)
+        }
+        .GlobalSet2 { g, s } => {
+            a.global_set(g, s)
+            a.global_set(g + 1, s + 1)
+        }
+
+        // Memory.
+        .MemorySize(d) => {
+            a.load(.X, XT0, XCTX, ctx_at(CTX_MEM_LEN))
+            a.shift_imm(SH_SHR, .X, XT0, PAGE_SHIFT)
+            a.store_reg(XT0, d)
+        }
+        .I32Load(x) => a.ld(x, .U32, 4),
+        .I64Load(x) => a.ld(x, .U64, 8),
+        .F32Load(x) => a.ld(x, .U32, 4),
+        .F64Load(x) => a.ld(x, .U64, 8),
+        .I32Load8S(x) => a.ld(x, .S8W, 1),
+        .I32Load8U(x) => a.ld(x, .U8, 1),
+        .I32Load16S(x) => a.ld(x, .S16W, 2),
+        .I32Load16U(x) => a.ld(x, .U16, 2),
+        .I64Load8S(x) => a.ld(x, .S8X, 1),
+        .I64Load8U(x) => a.ld(x, .U8, 1),
+        .I64Load16S(x) => a.ld(x, .S16X, 2),
+        .I64Load16U(x) => a.ld(x, .U16, 2),
+        .I64Load32S(x) => a.ld(x, .S32X, 4),
+        .I64Load32U(x) => a.ld(x, .U32, 4),
+        .I32Store(x) => a.st(x, 4),
+        .I64Store(x) => a.st(x, 8),
+        .F32Store(x) => a.st(x, 4),
+        .F64Store(x) => a.st(x, 8),
+        .I32Store8(x) => a.st(x, 1),
+        .I32Store16(x) => a.st(x, 2),
+        .I64Store8(x) => a.st(x, 1),
+        .I64Store16(x) => a.st(x, 2),
+        .I64Store32(x) => a.st(x, 4),
+
+        // i32.
+        .I32Eqz(x) => a.eqz(.W, x),
+        .I32Eq(x) => a.cmp_op(.W, x, CC_E),
+        .I32Ne(x) => a.cmp_op(.W, x, CC_NE),
+        .I32LtS(x) => a.cmp_op(.W, x, CC_L),
+        .I32LtU(x) => a.cmp_op(.W, x, CC_B),
+        .I32GtS(x) => a.cmp_op(.W, x, CC_G),
+        .I32GtU(x) => a.cmp_op(.W, x, CC_A),
+        .I32LeS(x) => a.cmp_op(.W, x, CC_LE),
+        .I32LeU(x) => a.cmp_op(.W, x, CC_BE),
+        .I32GeS(x) => a.cmp_op(.W, x, CC_GE),
+        .I32GeU(x) => a.cmp_op(.W, x, CC_AE),
+        .I32Clz(x) => a.clz_op(.W, x),
+        .I32Ctz(x) => a.ctz_op(.W, x),
+        .I32Popcnt(x) => a.popcnt_op(.W, x),
+        .I32Add(x) => a.bin(.W, x, .Add),
+        .I32Sub(x) => a.bin(.W, x, .Sub),
+        .I32Mul(x) => a.bin(.W, x, .Mul),
+        .I32DivS(x) => a.bin(.W, x, .DivS),
+        .I32DivU(x) => a.bin(.W, x, .DivU),
+        .I32RemS(x) => a.bin(.W, x, .RemS),
+        .I32RemU(x) => a.bin(.W, x, .RemU),
+        .I32And(x) => a.bin(.W, x, .And),
+        .I32Or(x) => a.bin(.W, x, .Or),
+        .I32Xor(x) => a.bin(.W, x, .Xor),
+        .I32Shl(x) => a.bin(.W, x, .Shl),
+        .I32ShrS(x) => a.bin(.W, x, .ShrS),
+        .I32ShrU(x) => a.bin(.W, x, .ShrU),
+        .I32Rotl(x) => a.bin(.W, x, .Rotl),
+        .I32Rotr(x) => a.bin(.W, x, .Rotr),
+
+        // i64.
+        .I64Eqz(x) => a.eqz(.X, x),
+        .I64Eq(x) => a.cmp_op(.X, x, CC_E),
+        .I64Ne(x) => a.cmp_op(.X, x, CC_NE),
+        .I64LtS(x) => a.cmp_op(.X, x, CC_L),
+        .I64LtU(x) => a.cmp_op(.X, x, CC_B),
+        .I64GtS(x) => a.cmp_op(.X, x, CC_G),
+        .I64GtU(x) => a.cmp_op(.X, x, CC_A),
+        .I64LeS(x) => a.cmp_op(.X, x, CC_LE),
+        .I64LeU(x) => a.cmp_op(.X, x, CC_BE),
+        .I64GeS(x) => a.cmp_op(.X, x, CC_GE),
+        .I64GeU(x) => a.cmp_op(.X, x, CC_AE),
+        .I64Clz(x) => a.clz_op(.X, x),
+        .I64Ctz(x) => a.ctz_op(.X, x),
+        .I64Popcnt(x) => a.popcnt_op(.X, x),
+        .I64Add(x) => a.bin(.X, x, .Add),
+        .I64Sub(x) => a.bin(.X, x, .Sub),
+        .I64Mul(x) => a.bin(.X, x, .Mul),
+        .I64DivS(x) => a.bin(.X, x, .DivS),
+        .I64DivU(x) => a.bin(.X, x, .DivU),
+        .I64RemS(x) => a.bin(.X, x, .RemS),
+        .I64RemU(x) => a.bin(.X, x, .RemU),
+        .I64And(x) => a.bin(.X, x, .And),
+        .I64Or(x) => a.bin(.X, x, .Or),
+        .I64Xor(x) => a.bin(.X, x, .Xor),
+        .I64Shl(x) => a.bin(.X, x, .Shl),
+        .I64ShrS(x) => a.bin(.X, x, .ShrS),
+        .I64ShrU(x) => a.bin(.X, x, .ShrU),
+        .I64Rotl(x) => a.bin(.X, x, .Rotl),
+        .I64Rotr(x) => a.bin(.X, x, .Rotr),
+
+        // Integer conversions.
+        .I32WrapI64(x) => a.extend(x, .W, 0),
+        .I64ExtendI32U(x) => a.extend(x, .W, 0),
+        .I64ExtendI32S(x) => a.extend(x, .X, 32),
+        .I32Extend8S(x) => a.extend(x, .W, 8),
+        .I32Extend16S(x) => a.extend(x, .W, 16),
+        .I64Extend8S(x) => a.extend(x, .X, 8),
+        .I64Extend16S(x) => a.extend(x, .X, 16),
+        .I64Extend32S(x) => a.extend(x, .X, 32),
+
+        // f32. min and max differ from minss/maxss on NaN and zeros: stepped.
+        .F32Eq(x) => a.fcmp_op(.W, x, .Eq),
+        .F32Ne(x) => a.fcmp_op(.W, x, .Ne),
+        .F32Lt(x) => a.fcmp_op(.W, x, .Lt),
+        .F32Gt(x) => a.fcmp_op(.W, x, .Gt),
+        .F32Le(x) => a.fcmp_op(.W, x, .Le),
+        .F32Ge(x) => a.fcmp_op(.W, x, .Ge),
+        .F32Abs(x) => a.fsign(.W, x, EXT_AND),
+        .F32Neg(x) => a.fsign(.W, x, EXT_XOR),
+        .F32Ceil(x) => a.fround(.W, x, ROUND_CEIL),
+        .F32Floor(x) => a.fround(.W, x, ROUND_FLOOR),
+        .F32Trunc(x) => a.fround(.W, x, ROUND_TRUNC),
+        .F32Nearest(x) => a.fround(.W, x, ROUND_NEAREST),
+        .F32Sqrt(x) => a.fun(SSE_SQRT, .W, x),
+        .F32Add(x) => a.fbin(SSE_ADD, .W, x, .Add),
+        .F32Sub(x) => a.fbin(SSE_SUB, .W, x, .Sub),
+        .F32Mul(x) => a.fbin(SSE_MUL, .W, x, .Add),
+        .F32Div(x) => a.fbin(SSE_DIV, .W, x, .Sub),
+        .F32Copysign(x) => a.copysign(.W, x),
+
+        // f64.
+        .F64Eq(x) => a.fcmp_op(.X, x, .Eq),
+        .F64Ne(x) => a.fcmp_op(.X, x, .Ne),
+        .F64Lt(x) => a.fcmp_op(.X, x, .Lt),
+        .F64Gt(x) => a.fcmp_op(.X, x, .Gt),
+        .F64Le(x) => a.fcmp_op(.X, x, .Le),
+        .F64Ge(x) => a.fcmp_op(.X, x, .Ge),
+        .F64Abs(x) => a.fsign(.X, x, EXT_AND),
+        .F64Neg(x) => a.fsign(.X, x, EXT_XOR),
+        .F64Ceil(x) => a.fround(.X, x, ROUND_CEIL),
+        .F64Floor(x) => a.fround(.X, x, ROUND_FLOOR),
+        .F64Trunc(x) => a.fround(.X, x, ROUND_TRUNC),
+        .F64Nearest(x) => a.fround(.X, x, ROUND_NEAREST),
+        .F64Sqrt(x) => a.fun(SSE_SQRT, .X, x),
+        .F64Add(x) => a.fbin(SSE_ADD, .X, x, .Add),
+        .F64Sub(x) => a.fbin(SSE_SUB, .X, x, .Sub),
+        .F64Mul(x) => a.fbin(SSE_MUL, .X, x, .Add),
+        .F64Div(x) => a.fbin(SSE_DIV, .X, x, .Sub),
+        .F64Copysign(x) => a.copysign(.X, x),
+
+        // Float conversions.
+        .F32DemoteF64(x) => {
+            let ra = a.fsrc(x.a, XV0)
+            a.sse(PF2, SSE_CVT, a.fdst(x.d, .W), ra)
+        }
+        .F64PromoteF32(x) => {
+            let ra = a.fsrc(x.a, XV0)
+            a.sse(PF3, SSE_CVT, a.fdst(x.d, .X), ra)
+        }
+        .F32ConvertI32S(x) => a.from_int(.W, .W, x, .Signed),
+        .F32ConvertI32U(x) => a.from_int(.W, .W, x, .Unsigned),
+        .F32ConvertI64S(x) => a.from_int(.X, .W, x, .Signed),
+        .F32ConvertI64U(x) => a.from_int(.X, .W, x, .Unsigned),
+        .F64ConvertI32S(x) => a.from_int(.W, .X, x, .Signed),
+        .F64ConvertI32U(x) => a.from_int(.W, .X, x, .Unsigned),
+        .F64ConvertI64S(x) => a.from_int(.X, .X, x, .Signed),
+        .F64ConvertI64U(x) => a.from_int(.X, .X, x, .Unsigned),
+        .I32TruncSatF32S(x) => a.to_int(.W, .W, x, F32_I32_S, .Signed, .Saturate),
+        .I32TruncSatF32U(x) => a.to_int(.W, .W, x, F32_I32_U, .Unsigned, .Saturate),
+        .I32TruncSatF64S(x) => a.to_int(.W, .X, x, F64_I32_S, .Signed, .Saturate),
+        .I32TruncSatF64U(x) => a.to_int(.W, .X, x, F64_I32_U, .Unsigned, .Saturate),
+        .I64TruncSatF32S(x) => a.to_int(.X, .W, x, F32_I64_S, .Signed, .Saturate),
+        .I64TruncSatF32U(x) => a.to_int(.X, .W, x, F32_I64_U, .Unsigned, .Saturate),
+        .I64TruncSatF64S(x) => a.to_int(.X, .X, x, F64_I64_S, .Signed, .Saturate),
+        .I64TruncSatF64U(x) => a.to_int(.X, .X, x, F64_I64_U, .Unsigned, .Saturate),
+        .I32TruncF32S(x) => a.to_int(.W, .W, x, F32_I32_S, .Signed, .Trap),
+        .I32TruncF32U(x) => a.to_int(.W, .W, x, F32_I32_U, .Unsigned, .Trap),
+        .I32TruncF64S(x) => a.to_int(.W, .X, x, F64_I32_S, .Signed, .Trap),
+        .I32TruncF64U(x) => a.to_int(.W, .X, x, F64_I32_U, .Unsigned, .Trap),
+        .I64TruncF32S(x) => a.to_int(.X, .W, x, F32_I64_S, .Signed, .Trap),
+        .I64TruncF32U(x) => a.to_int(.X, .W, x, F32_I64_U, .Unsigned, .Trap),
+        .I64TruncF64S(x) => a.to_int(.X, .X, x, F64_I64_S, .Signed, .Trap),
+        .I64TruncF64U(x) => a.to_int(.X, .X, x, F64_I64_U, .Unsigned, .Trap),
+
+        _ => a.step(pc),
+    }
+    1
+}
+
+// ── Register cache ──────────────────────────────────────────────────────
+//
+// As on arm64 (see arm64.blood): results stay in registers within straight-
+// line code, flushed before branches, calls and exits, forgotten at branch
+// targets and after calls and exits.
+//
+//   cache entry:  0 .. XG_N        general registers   XG_REGS
+//                 XG_N .. +XF_N    xmm registers       XF_REGS
+//
+// i32 values in general registers are zero-extended: every 32-bit x86
+// op clears the high half. An f32 in an xmm may not be (`half`).
+
+const XG_REGS: [u32; 6] = [RSI, RDI, R8, R9, RBP, R13]
+const XF_REGS: [u32; 13] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+const XG_N: u64 = 6
+const XF_N: u64 = 13
+
+priv fn xclass(i: u64) -> Class { if i < XG_N { .Gp } else { .Fp } }
+
+priv fn xreg(i: u64) -> u32 { if i < XG_N { XG_REGS[i] } else { XF_REGS[i - XG_N] } }
+
+/// Loads a slot into `rt` and pops it.
+priv fn X64.load_slot(mut a: X64, sf: Sf, rt: u32, slot: u32) {
+    a.read(sf, rt, slot)
+    a.popped(slot)
+}
+
+/// Reads a slot into general register `rt` without popping it.
+priv fn X64.read(mut a: X64, sf: Sf, rt: u32, slot: u32) {
+    if a.const_of(slot) is .Some(v) {
+        if v <= 0xffff_ffff {
+            a.mov_imm(rt, v)
+            return
+        }
+        a.const_to_reg(slot, v)
+    }
+    let i = a.cached(slot) ?? {
+        let j = a.claim(slot, .Gp)
+        a.load(.X, xreg(j), XFRAME, slot_at(slot))
+        j
+    }
+    if xclass(i) == .Fp {
+        a.xmm_to_gp(i, rt)
+        return
+    }
+    a.mov(sf, rt, xreg(i))
+}
+
+// An xmm entry's bits into `rt`, zero-extended for an f32.
+priv fn X64.xmm_to_gp(mut a: X64, i: u64, rt: u32) {
+    let sf: Sf = if a.half[i] { .W } else { .X }
+    a.from_xmm(sf, rt, xreg(i))
+}
+
+priv fn X64.popped(mut a: X64, slot: u32) {
+    if slot < a.stack {
+        return
+    }
+    a.uncache(slot)
+}
+
+priv fn X64.uncache(mut a: X64, slot: u32) {
+    a.drop_const(slot)
+    if a.cached(slot) is .Some(i) {
+        a.held[i] = NO_SLOT
+        a.dirty[i] = false
+    }
+}
+
+/// Stores general register `rt` to a slot, in its cache register.
+priv fn X64.store_reg(mut a: X64, rt: u32, slot: u32) {
+    let rd = a.dst(slot)
+    a.mov(.X, rd, rt)
+}
+
+priv fn X64.cached(a: X64, slot: u32) -> Option<u64> {
+    for i in 0..a.held.len() {
+        if a.held[i] == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn X64.claim(mut a: X64, slot: u32, c: Class) -> u64 {
+    let free = a.free_reg(c) ?? {
+        let v = a.victim_reg(c)
+        if a.dirty[v] {
+            a.write_back(v)
+        }
+        v
+    }
+    a.held[free] = slot
+    a.dirty[free] = false
+    a.half[free] = false
+    free
+}
+
+// An f32 in an xmm stores its low half and a zero high half.
+priv fn X64.write_back(mut a: X64, i: u64) {
+    let at = slot_at(a.held[i])
+    if xclass(i) == .Gp {
+        a.store(.X, XFRAME, at, xreg(i))
+        return
+    }
+    if !a.half[i] {
+        a.rm(P66, .W, 0x0fd6, xreg(i), XFRAME, at, .IfNeeded)
+        return
+    }
+    a.rm(P66, .W, 0x0f7e, xreg(i), XFRAME, at, .IfNeeded)
+    a.store_imm(.W, XFRAME, at + 4, 0)
+}
+
+priv fn xrange(c: Class) -> (u64, u64) {
+    match c {
+        .Gp => (0, XG_N),
+        .Fp => (XG_N, XG_N + XF_N),
+    }
+}
+
+priv fn X64.free_reg(a: X64, c: Class) -> Option<u64> {
+    let (lo, hi) = xrange(c)
+    for i in lo..hi {
+        if a.held[i] == NO_SLOT && !a.busy[i] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// The next register of class `c`, round-robin, that the current op doesn't
+// read. An op pins at most 3, so one is always found.
+priv fn X64.victim_reg(mut a: X64, c: Class) -> u64 {
+    let (lo, hi) = xrange(c)
+    let v = if c == .Gp { a.victim } else { a.fvictim }
+    while a.busy[v] {
+        v = if v + 1 == hi { lo } else { v + 1 }
+    }
+    let next = if v + 1 == hi { lo } else { v + 1 }
+    if c == .Gp {
+        a.victim = next
+    } else {
+        a.fvictim = next
+    }
+    v
+}
+
+priv fn X64.unpin(mut a: X64) {
+    for i in 0..a.busy.len() {
+        a.busy[i] = false
+    }
+}
+
+/// The general register holding a slot, pinned for this op, loaded if
+/// needed; a 32-bit constant, or a value in an xmm, goes to `scratch`.
+priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
+    if a.const_of(slot) is .Some(v) {
+        if v <= 0xffff_ffff {
+            a.mov_imm(scratch, v)
+            a.popped(slot)
+            return scratch
+        }
+        a.const_to_reg(slot, v)
+    }
+    let i = a.cached(slot) ?? {
+        let j = a.claim(slot, .Gp)
+        a.load(.X, xreg(j), XFRAME, slot_at(slot))
+        j
+    }
+    if xclass(i) == .Fp {
+        a.xmm_to_gp(i, scratch)
+        a.popped(slot)
+        return scratch
+    }
+    a.busy[i] = true
+    a.popped(slot)
+    xreg(i)
+}
+
+/// The xmm holding a slot's float, as `src` does; `scratch` takes a
+/// constant or a value in a general register.
+priv fn X64.fsrc(mut a: X64, slot: u32, scratch: u32) -> u32 {
+    if a.const_of(slot) is .Some(v) {
+        a.mov_imm(XLINK, v)
+        a.to_xmm(.X, scratch, XLINK)
+        a.popped(slot)
+        return scratch
+    }
+    let i = a.cached(slot) ?? {
+        let j = a.claim(slot, .Fp)
+        a.rm(PF3, .W, 0x0f7e, xreg(j), XFRAME, slot_at(slot), .IfNeeded)
+        j
+    }
+    a.popped(slot)
+    if xclass(i) == .Gp {
+        a.to_xmm(.X, scratch, xreg(i))
+        return scratch
+    }
+    a.busy[i] = true
+    xreg(i)
+}
+
+/// The general register to compute a slot's new value in.
+priv fn X64.dst(mut a: X64, slot: u32) -> u32 { a.dst_in(slot, .Gp, .X) }
+
+/// The xmm to compute a slot's new float in; an f32 leaves the high half.
+priv fn X64.fdst(mut a: X64, slot: u32, sf: Sf) -> u32 { a.dst_in(slot, .Fp, sf) }
+
+priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
+    a.drop_const(slot)
+    let i = match a.cached(slot) {
+        .Some(j) if xclass(j) == c => j,
+        .Some(j) => {
+            a.held[j] = NO_SLOT
+            a.dirty[j] = false
+            a.claim(slot, c)
+        }
+        .None => a.claim(slot, c),
+    }
+    a.dirty[i] = true
+    a.busy[i] = true
+    a.half[i] = c == .Fp && sf == .W
+    xreg(i)
+}
+
+/// Writes dirty registers and constants back; they stay cached. Leaves
+/// flags and every scratch register but r10 alone.
+priv fn X64.flush(mut a: X64) {
+    for i in 0..a.held.len() {
+        if a.dirty[i] {
+            a.write_back(i)
+            a.dirty[i] = false
+        }
+    }
+    for i in 0..a.consts.len() {
+        let k = a.consts[i]
+        if !k.dirty {
+            continue
+        }
+        if k.v < 0x8000_0000 {
+            a.store_imm(.X, XFRAME, slot_at(k.slot), k.v.to_u32())
+        } else {
+            a.mov_imm(XLINK, k.v)
+            a.store(.X, XFRAME, slot_at(k.slot), XLINK)
+        }
+        a.consts[i] = Known { dirty: false, ..k }
+    }
+}
+
+priv fn X64.forget(mut a: X64) {
+    for i in 0..a.held.len() {
+        a.held[i] = NO_SLOT
+        a.dirty[i] = false
+    }
+    a.consts = []
+}
+
+priv fn X64.const_of(a: X64, slot: u32) -> Option<u64> {
+    for k in a.consts {
+        if k.slot == slot {
+            return .Some(k.v)
+        }
+    }
+    .None
+}
+
+priv fn X64.set_const(mut a: X64, slot: u32, v: u64) {
+    a.uncache(slot)
+    a.consts.push(Known { slot, v, dirty: true })
+}
+
+priv fn X64.const_to_reg(mut a: X64, slot: u32, v: u64) {
+    let dirty = a.consts_dirty(slot)
+    a.drop_const(slot)
+    let i = a.claim(slot, .Gp)
+    a.mov_imm(xreg(i), v)
+    a.dirty[i] = dirty
+}
+
+priv fn X64.consts_dirty(a: X64, slot: u32) -> bool {
+    for k in a.consts {
+        if k.slot == slot {
+            return k.dirty
+        }
+    }
+    false
+}
+
+priv fn X64.drop_const(mut a: X64, slot: u32) {
+    let kept: Vec<Known> = []
+    for k in a.consts {
+        if k.slot != slot {
+            kept.push(k)
+        }
+    }
+    a.consts = kept
+}
+
+priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
+    if from == to {
+        return
+    }
+    for k in 0..n {
+        if a.const_of(from + k) is .Some(v) {
+            a.set_const(to + k, v)
+            continue
+        }
+        if a.cached(from + k) is .Some(i) && xclass(i) == .Fp {
+            a.busy[i] = true
+            let wide: Sf = if a.half[i] { .W } else { .X }
+            a.movaps(a.fdst(to + k, wide), xreg(i))
+        } else {
+            a.read(.X, XT0, from + k)
+            a.store_reg(XT0, to + k)
+        }
+        a.unpin()
+    }
+}
+
+priv fn X64.global_get(mut a: X64, d: u32, g: u32) {
+    let rd = a.dst(d)
+    a.load(.X, XTMP, XCTX, ctx_at(CTX_GLOBALS))
+    a.load(.X, rd, XTMP, slot_at(g))
+}
+
+priv fn X64.global_set(mut a: X64, g: u32, s: u32) {
+    let v = a.src(s, XT0)
+    a.load(.X, XTMP, XCTX, ctx_at(CTX_GLOBALS))
+    a.store(.X, XTMP, slot_at(g), v)
+}
+
+// ── Control ─────────────────────────────────────────────────────────────
+
+// A known condition folds to a jump, or to nothing. Flushing keeps flags.
+priv fn X64.br_if(mut a: X64, cond: u32, target: u32, when: When) {
+    if a.const_of(cond) is .Some(v) {
+        a.popped(cond)
+        let taken = ((v & 0xffff_ffff) != 0) == (when == .NonZero)
+        if taken {
+            a.flush()
+            a.jmp(.Op(target.to_u64()))
+        }
+        return
+    }
+    let r = a.src(cond, XT0)
+    a.test(.W, r, r)
+    a.flush()
+    let cc = if when == .NonZero { CC_NE } else { CC_E }
+    a.jcc(cc, .Op(target.to_u64()))
+}
+
+// Clamps the index, then jumps into a table of 5-byte `jmp`s:
+//   lea rcx, table; lea rax, [rax + rax*4]; add rcx, rax; jmp rcx
+priv fn X64.br_table(mut a: X64, pc: u64, idx: u32, count: u32) {
+    a.load_slot(.W, XT0, idx)
+    a.flush()
+    a.mov_imm(XT1, count.to_u64())
+    a.alu(ALU_CMP, .W, XT0, XT1)
+    a.cmov(CC_A, .W, XT0, XT1)
+    let table = a.lea_ahead(XT1)
+    // lea rax, [rax + rax*4]
+    a.byte(0x48)
+    a.byte(0x8d)
+    a.byte(0x04)
+    a.byte(0x80)
+    a.alu(ALU_ADD, .X, XT1, XT0)
+    a.jmp_reg(XT1)
+    a.bind(table)
+    for i in 0..count.to_u64() + 1 {
+        a.jmp(.Op(pc + 1 + i))
+    }
+}
+
+// Calls a function in this batch: pushes the return address on the shadow
+// stack and moves the frame to slot `base`; its `Return` jumps back here.
+priv fn X64.call(mut a: X64, func: u32, base: u32, mut calls: Vec<CallSite>) {
+    a.flush()
+    a.forget()
+    let ret = a.push_return()
+    a.frame_by(base, .Add)
+    a.byte(0xe9)
+    calls.push(CallSite { at: a.here(), callee: func })
+    a.imm32(0)
+    a.bind(ret)
+    a.frame_by(base, .Sub)
+}
+
+// lea r10, ret; mov [r14], r10; add r14, 8. Returns the label to bind.
+priv fn X64.push_return(mut a: X64) -> u64 {
+    let ret = a.lea_ahead(XLINK)
+    a.store(.X, XSHADOW, 0, XLINK)
+    a.alu_imm(EXT_ADD, .X, XSHADOW, 8)
+    ret
+}
+
+// A call Blood resolves: it performs it, or names a native entry in
+// `JIT_CTX_TARGET` for this code to call.
+priv fn X64.call_out(mut a: X64, pc: u64, base: u32) {
+    a.exit(wasm.JIT_CALL, pc)
+    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+    a.test(.X, XT0, XT0)
+    let skip = a.jcc_ahead(CC_E)
+    let ret = a.push_return()
+    a.frame_by(base, .Add)
+    a.jmp_reg(XT0)
+    a.bind(ret)
+    a.frame_by(base, .Sub)
+    a.bind(skip)
+}
+
+priv fn X64.frame_by(mut a: X64, base: u32, m: Move) {
+    let ext = if m == .Add { EXT_ADD } else { EXT_SUB }
+    a.alu_imm(ext, .X, XFRAME, base * 8)
+}
+
+// Exits with `code` about op `pc`; Blood resumes right after.
+priv fn X64.exit(mut a: X64, code: u32, pc: u64) {
+    a.flush()
+    a.forget()
+    a.mov_imm(XT0, pc)
+    a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_PC), XT0)
+    let resume = a.lea_ahead(XLINK)
+    a.mov_imm(RAX, code.to_u64())
+    a.jmp(.Leave)
+    a.bind(resume)
+}
+
+priv fn X64.step(mut a: X64, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
+
+// ── Memory ──────────────────────────────────────────────────────────────
+
+/// rax = effective address of an access of `size` bytes, bounds-checked.
+// The address is an i32: the 32-bit move zero-extends it.
+priv fn X64.ea(mut a: X64, addr: u32, off: u32, size: u32) {
+    let ra = a.src(addr, XT0)
+    a.mov(.W, XT0, ra)
+    if off != 0 {
+        a.mov_imm(XT1, off.to_u64())
+        a.alu(ALU_ADD, .X, XT0, XT1)
+    }
+    a.lea(XT1, XT0, size.to_i64())
+    a.cmp_mem(XT1, XCTX, ctx_at(CTX_MEM_LEN))
+    a.jcc(CC_A, .Trap(wasm.JIT_MEMORY))
+}
+
+priv fn X64.ld(mut a: X64, x: wasm.Ld, acc: Access, size: u32) {
+    a.ea(x.a, x.off, size)
+    let rd = a.dst(x.d)
+    match acc {
+        .U8 => a.rx(NO_PRE, .W, 0x0fb6, rd, XMEM, XT0, .IfNeeded),
+        .S8W => a.rx(NO_PRE, .W, 0x0fbe, rd, XMEM, XT0, .IfNeeded),
+        .S8X => a.rx(NO_PRE, .X, 0x0fbe, rd, XMEM, XT0, .IfNeeded),
+        .U16 => a.rx(NO_PRE, .W, 0x0fb7, rd, XMEM, XT0, .IfNeeded),
+        .S16W => a.rx(NO_PRE, .W, 0x0fbf, rd, XMEM, XT0, .IfNeeded),
+        .S16X => a.rx(NO_PRE, .X, 0x0fbf, rd, XMEM, XT0, .IfNeeded),
+        .U32 => a.rx(NO_PRE, .W, 0x8b, rd, XMEM, XT0, .IfNeeded),
+        .S32X => a.rx(NO_PRE, .X, 0x63, rd, XMEM, XT0, .IfNeeded),
+        .U64 => a.rx(NO_PRE, .X, 0x8b, rd, XMEM, XT0, .IfNeeded),
+    }
+}
+
+// A byte store from sil, dil or bpl needs a REX prefix.
+priv fn X64.st(mut a: X64, x: wasm.St, size: u32) {
+    a.ea(x.a, x.off, size)
+    let rv = a.src(x.v, XT1)
+    match size {
+        1 => a.rx(NO_PRE, .W, 0x88, rv, XMEM, XT0, .Always),
+        2 => a.rx(P66, .W, 0x89, rv, XMEM, XT0, .IfNeeded),
+        4 => a.rx(NO_PRE, .W, 0x89, rv, XMEM, XT0, .IfNeeded),
+        _ => a.rx(NO_PRE, .X, 0x89, rv, XMEM, XT0, .IfNeeded),
+    }
+}
+
+// ── Integers ────────────────────────────────────────────────────────────
+
+/// Whether `a op b` is `b op a`.
+@derive(Copy, Eq)
+priv enum Order {
+    Any
+    Fixed
+}
+
+// rd = ra op rb with a two-operand `op`; r11 holds rb if rd is rb's slot.
+priv fn X64.two(mut a: X64, op: u32, sf: Sf, rd: u32, ra: u32, rb: u32, order: Order) {
+    if rd == ra {
+        a.alu(op, sf, rd, rb)
+        return
+    }
+    if rd == rb && order == .Any {
+        a.alu(op, sf, rd, ra)
+        return
+    }
+    if rd == rb {
+        a.mov(.X, XTMP, rb)
+        a.mov(sf, rd, ra)
+        a.alu(op, sf, rd, XTMP)
+        return
+    }
+    a.mov(sf, rd, ra)
+    a.alu(op, sf, rd, rb)
+}
+
+priv fn X64.bin(mut a: X64, sf: Sf, x: wasm.Bin, k: IntOp) {
+    if a.const_of(x.b) is .Some(v) && a.bin_imm(sf, x, k, v) {
+        return
+    }
+    let ra = a.src(x.a, XT0)
+    let rb = a.src(x.b, XT1)
+    let rd = a.dst(x.d)
+    match k {
+        .Add => a.two(ALU_ADD, sf, rd, ra, rb, .Any),
+        .Sub => a.two(ALU_SUB, sf, rd, ra, rb, .Fixed),
+        .And => a.two(ALU_AND, sf, rd, ra, rb, .Any),
+        .Or => a.two(ALU_OR, sf, rd, ra, rb, .Any),
+        .Xor => a.two(ALU_XOR, sf, rd, ra, rb, .Any),
+        .Mul => {
+            if rd == rb {
+                a.imul(sf, rd, ra)
+            } else {
+                a.mov(sf, rd, ra)
+                a.imul(sf, rd, rb)
+            }
+        }
+        .Shl => a.shift(SH_SHL, sf, rd, ra, rb),
+        .ShrS => a.shift(SH_SAR, sf, rd, ra, rb),
+        .ShrU => a.shift(SH_SHR, sf, rd, ra, rb),
+        .Rotl => a.shift(SH_ROL, sf, rd, ra, rb),
+        .Rotr => a.shift(SH_ROR, sf, rd, ra, rb),
+        .DivS => a.div(sf, rd, ra, rb, .Signed, .Quotient),
+        .DivU => a.div(sf, rd, ra, rb, .Unsigned, .Quotient),
+        .RemS => a.div(sf, rd, ra, rb, .Signed, .Remainder),
+        .RemU => a.div(sf, rd, ra, rb, .Unsigned, .Remainder),
+    }
+}
+
+// The count goes to cl first: rd may be rb's slot. x86 masks it as Wasm does.
+priv fn X64.shift(mut a: X64, ext: u32, sf: Sf, rd: u32, ra: u32, rb: u32) {
+    a.mov(.W, RCX, rb)
+    a.mov(sf, rd, ra)
+    a.shift_cl(ext, sf, rd)
+}
+
+@derive(Copy, Eq)
+priv enum Sign {
+    Signed
+    Unsigned
+}
+
+@derive(Copy, Eq)
+priv enum DivPart {
+    Quotient
+    Remainder
+}
+
+// idiv/div of rdx:rax by rb. MIN / -1 traps; MIN % -1 is 0, where idiv
+// would fault.
+priv fn X64.div(mut a: X64, sf: Sf, rd: u32, ra: u32, rb: u32, s: Sign, part: DivPart) {
+    a.test(sf, rb, rb)
+    a.jcc(CC_E, .Trap(wasm.JIT_DIV_ZERO))
+    let minus_one = 0xffff_ffffu32
+    let done = if s == .Signed {
+        a.alu_imm(EXT_CMP, sf, rb, minus_one)
+        let ok = a.jcc_ahead(CC_NE)
+        let skip = if part == .Quotient {
+            a.mov(sf, XTMP, ra)
+            a.f7(F7_NEG, sf, XTMP)
+            a.jcc(CC_O, .Trap(wasm.JIT_OVERFLOW))
+            Option<u64>.None
+        } else {
+            a.mov_imm(RDX, 0)
+            Option<u64>.Some(a.jmp_ahead())
+        }
+        a.bind(ok)
+        skip
+    } else {
+        Option<u64>.None
+    }
+
+    a.mov(sf, RAX, ra)
+    if s == .Signed {
+        a.cqo(sf)
+        a.f7(F7_IDIV, sf, rb)
+    } else {
+        a.mov_imm(RDX, 0)
+        a.f7(F7_DIV, sf, rb)
+    }
+    if done is .Some(at) {
+        a.bind(at)
+    }
+    a.mov(sf, rd, if part == .Quotient { RAX } else { RDX })
+}
+
+priv fn X64.cmp_op(mut a: X64, sf: Sf, x: wasm.Bin, cc: u32) {
+    let ra = a.src(x.a, XT0)
+    a.cmp_with(sf, ra, x.b)
+    let rd = a.dst(x.d)
+    a.setcc(cc, RAX)
+    a.movzx8(rd, RAX)
+}
+
+priv fn X64.eqz(mut a: X64, sf: Sf, x: wasm.Un) {
+    let ra = a.src(x.a, XT0)
+    a.test(sf, ra, ra)
+    let rd = a.dst(x.d)
+    a.setcc(CC_E, RAX)
+    a.movzx8(rd, RAX)
+}
+
+// bsr finds the top bit; 0 has none: clz is the width.
+priv fn X64.clz_op(mut a: X64, sf: Sf, x: wasm.Un) {
+    let ra = a.src(x.a, XT0)
+    let rd = a.dst(x.d)
+    a.test(sf, ra, ra)
+    let zero = a.jcc_ahead(CC_E)
+    a.rr(NO_PRE, sf, 0x0fbd, rd, ra, .IfNeeded)
+    a.alu_imm(EXT_XOR, sf, rd, width(sf) - 1)
+    let done = a.jmp_ahead()
+    a.bind(zero)
+    a.mov_imm(rd, width(sf).to_u64())
+    a.bind(done)
+}
+
+priv fn X64.ctz_op(mut a: X64, sf: Sf, x: wasm.Un) {
+    let ra = a.src(x.a, XT0)
+    let rd = a.dst(x.d)
+    a.test(sf, ra, ra)
+    let zero = a.jcc_ahead(CC_E)
+    a.rr(NO_PRE, sf, 0x0fbc, rd, ra, .IfNeeded)
+    let done = a.jmp_ahead()
+    a.bind(zero)
+    a.mov_imm(rd, width(sf).to_u64())
+    a.bind(done)
+}
+
+priv fn X64.popcnt_op(mut a: X64, sf: Sf, x: wasm.Un) {
+    let ra = a.src(x.a, XT0)
+    a.rr(PF3, sf, 0x0fb8, a.dst(x.d), ra, .IfNeeded)
+}
+
+// With `bits` 0, a `.W` move zero-extends: i32.wrap_i64, i64.extend_i32_u.
+priv fn X64.extend(mut a: X64, x: wasm.Un, sf: Sf, bits: u32) {
+    let ra = a.src(x.a, XT0)
+    let rd = a.dst(x.d)
+    match bits {
+        0 => a.mov(sf, rd, ra),
+        8 => a.rr(NO_PRE, sf, 0x0fbe, rd, ra, .Always),
+        16 => a.rr(NO_PRE, sf, 0x0fbf, rd, ra, .IfNeeded),
+        _ => a.rr(NO_PRE, .X, 0x63, rd, ra, .IfNeeded),
+    }
+}
+
+// ── Floats ──────────────────────────────────────────────────────────────
+
+// rd = ra op rb; xmm15 holds rb if rd is rb's slot and `op` doesn't commute.
+priv fn X64.fbin(mut a: X64, op: u32, sf: Sf, x: wasm.Bin, k: IntOp) {
+    let ra = a.fsrc(x.a, XV0)
+    let rb = a.fsrc(x.b, XV1)
+    let rd = a.fdst(x.d, sf)
+    let p = fpre(sf)
+    if rd == ra {
+        a.sse(p, op, rd, rb)
+        return
+    }
+    if rd == rb && k == .Add {
+        a.sse(p, op, rd, ra)
+        return
+    }
+    if rd == rb {
+        a.movaps(XV2, rb)
+        a.movaps(rd, ra)
+        a.sse(p, op, rd, XV2)
+        return
+    }
+    a.movaps(rd, ra)
+    a.sse(p, op, rd, rb)
+}
+
+priv fn X64.fun(mut a: X64, op: u32, sf: Sf, x: wasm.Un) {
+    let ra = a.fsrc(x.a, XV0)
+    a.sse(fpre(sf), op, a.fdst(x.d, sf), ra)
+}
+
+// roundss / roundsd (SSE4.1)
+priv fn X64.fround(mut a: X64, sf: Sf, x: wasm.Un, mode: u32) {
+    let ra = a.fsrc(x.a, XV0)
+    let op: u32 = if sf == .W { 0x0f3a0a } else { 0x0f3a0b }
+    a.rr(P66, .W, op, a.fdst(x.d, sf), ra, .IfNeeded)
+    a.byte(mode)
+}
+
+// abs and neg on the bits, so NaN payloads pass through.
+priv fn X64.fsign(mut a: X64, sf: Sf, x: wasm.Un, ext: u32) {
+    let sign: u64 = if sf == .W { 1 << 31 } else { 1 << 63 }
+    let mask = if ext == EXT_AND { sign - 1 } else { sign }
+    let ra = a.src(x.a, XT0)
+    let rd = a.dst(x.d)
+    a.mov_imm(XTMP, mask)
+    a.mov(sf, rd, ra)
+    let op = if ext == EXT_AND { ALU_AND } else { ALU_XOR }
+    a.alu(op, sf, rd, XTMP)
+}
+
+// (a & !sign) | (b & sign), in rax and rdx.
+priv fn X64.copysign(mut a: X64, sf: Sf, x: wasm.Bin) {
+    let sign: u64 = if sf == .W { 1 << 31 } else { 1 << 63 }
+    a.load_slot(sf, RAX, x.a)
+    a.load_slot(sf, RDX, x.b)
+    a.mov_imm(XTMP, sign)
+    a.alu(ALU_AND, sf, RDX, XTMP)
+    a.f7(F7_NOT, sf, XTMP)
+    a.alu(ALU_AND, sf, RAX, XTMP)
+    a.alu(ALU_OR, sf, RAX, RDX)
+    a.store_reg(RAX, x.d)
+}
+
+// Unordered compares are false, except `ne`. `a < b` is `b > a`: seta is
+// false on unordered, setb is not.
+priv fn X64.fcmp_op(mut a: X64, sf: Sf, x: wasm.Bin, c: FCmp) {
+    let ra = a.fsrc(x.a, XV0)
+    let rb = a.fsrc(x.b, XV1)
+    let rd = a.dst(x.d)
+    match c {
+        .Eq => {
+            a.ucomi(sf, ra, rb)
+            a.setcc(CC_E, RAX)
+            a.setcc(CC_NP, RCX)
+            a.rr(NO_PRE, .W, 0x20, RCX, RAX, .IfNeeded)
+        }
+        .Ne => {
+            a.ucomi(sf, ra, rb)
+            a.setcc(CC_NE, RAX)
+            a.setcc(CC_P, RCX)
+            a.rr(NO_PRE, .W, 0x08, RCX, RAX, .IfNeeded)
+        }
+        .Gt => {
+            a.ucomi(sf, ra, rb)
+            a.setcc(CC_A, RAX)
+        }
+        .Ge => {
+            a.ucomi(sf, ra, rb)
+            a.setcc(CC_AE, RAX)
+        }
+        .Lt => {
+            a.ucomi(sf, rb, ra)
+            a.setcc(CC_A, RAX)
+        }
+        .Le => {
+            a.ucomi(sf, rb, ra)
+            a.setcc(CC_AE, RAX)
+        }
+    }
+    a.movzx8(rd, RAX)
+}
+
+// cvtsi2ss/sd from a signed integer. An unsigned i32 converts as an i64;
+// an unsigned i64 with the top bit set converts halved, then doubles:
+//   (v >> 1) | (v & 1), so the rounding is right.
+priv fn X64.from_int(mut a: X64, isf: Sf, fsf: Sf, x: wasm.Un, s: Sign) {
+    let rs = a.src(x.a, XT0)
+    let rd = a.fdst(x.d, fsf)
+    let p = fpre(fsf)
+    a.sse(NO_PRE, 0x0f57, rd, rd)
+    if s == .Signed || isf == .W {
+        let wide: Sf = if s == .Unsigned { .X } else { isf }
+        a.mov(isf, RAX, rs)
+        a.rr(p, wide, 0x0f2a, rd, RAX, .IfNeeded)
+        a.half_clear(x.d)
+        return
+    }
+    a.mov(.X, RAX, rs)
+    a.test(.X, RAX, RAX)
+    let big = a.jcc_ahead(0x8)
+    a.rr(p, .X, 0x0f2a, rd, RAX, .IfNeeded)
+    let done = a.jmp_ahead()
+    a.bind(big)
+    a.mov(.X, RCX, RAX)
+    a.alu_imm(EXT_AND, .W, RCX, 1)
+    a.shift_imm(SH_SHR, .X, RAX, 1)
+    a.alu(ALU_OR, .X, RAX, RCX)
+    a.rr(p, .X, 0x0f2a, rd, RAX, .IfNeeded)
+    a.sse(p, SSE_ADD, rd, rd)
+    a.bind(done)
+    a.half_clear(x.d)
+}
+
+// xorps zeroed the register first: an f32 result's high half is zero.
+priv fn X64.half_clear(mut a: X64, slot: u32) {
+    if a.cached(slot) is .Some(i) {
+        a.half[i] = false
+    }
+}
+
+/// What a float-to-int conversion does out of range.
+@derive(Copy, Eq)
+priv enum OutOfRange {
+    Trap
+    Saturate
+}
+
+// Range checks against `r`, then cvttss2si/cvttsd2si. An unsigned i32
+// converts as an i64; an unsigned i64 at or above 2^63 converts less 2^63,
+// then sets the top bit.
+priv fn X64.to_int(mut a: X64, isf: Sf, fsf: Sf, x: wasm.Un, r: Range, s: Sign, how: OutOfRange) {
+    let rv = a.fsrc(x.a, XV0)
+    let rd = a.dst(x.d)
+    let p = fpre(fsf)
+    let low_cc = if r.lo_fails == MI { CC_B } else { CC_BE }
+
+    a.ucomi(fsf, rv, rv)
+    let nan = a.jcc_ahead(CC_P)
+    a.mov_imm(XTMP, r.lo)
+    a.to_xmm(.X, XV1, XTMP)
+    a.ucomi(fsf, rv, XV1)
+    let low = a.jcc_ahead(low_cc)
+    a.mov_imm(XTMP, r.hi)
+    a.to_xmm(.X, XV1, XTMP)
+    a.ucomi(fsf, rv, XV1)
+    let high = a.jcc_ahead(CC_AE)
+
+    if s == .Signed {
+        a.rr(p, isf, 0x0f2c, rd, rv, .IfNeeded)
+    } else if isf == .W {
+        a.rr(p, .X, 0x0f2c, RAX, rv, .IfNeeded)
+        a.mov(.W, rd, RAX)
+    } else {
+        // 2^63 as a float.
+        let two63: u64 = if fsf == .W { 0x5f00_0000 } else { 0x43e0_0000_0000_0000 }
+        a.mov_imm(XTMP, two63)
+        a.to_xmm(.X, XV1, XTMP)
+        a.ucomi(fsf, rv, XV1)
+        let big = a.jcc_ahead(CC_AE)
+        a.rr(p, .X, 0x0f2c, RAX, rv, .IfNeeded)
+        let done = a.jmp_ahead()
+        a.bind(big)
+        a.movaps(XV2, rv)
+        a.sse(p, SSE_SUB, XV2, XV1)
+        a.rr(p, .X, 0x0f2c, RAX, XV2, .IfNeeded)
+        a.mov_imm(XTMP, 1 << 63)
+        a.alu(ALU_XOR, .X, RAX, XTMP)
+        a.bind(done)
+        a.mov(.X, rd, RAX)
+    }
+    let end = a.jmp_ahead()
+
+    // Out of range.
+    let (min, max) = int_bounds(isf, s)
+    a.bind(nan)
+    if how == .Trap {
+        a.jmp(.Trap(wasm.JIT_CONVERSION))
+    } else {
+        a.mov_imm(rd, 0)
+    }
+    let after_nan = a.jmp_ahead()
+    a.bind(low)
+    if how == .Trap {
+        a.jmp(.Trap(wasm.JIT_OVERFLOW))
+    } else {
+        a.mov_imm(rd, min)
+    }
+    let after_low = a.jmp_ahead()
+    a.bind(high)
+    if how == .Trap {
+        a.jmp(.Trap(wasm.JIT_OVERFLOW))
+    } else {
+        a.mov_imm(rd, max)
+    }
+    a.bind(end)
+    a.bind(after_nan)
+    a.bind(after_low)
+}
+
+/// The smallest and largest values of an integer type, zero-extended bits.
+priv fn int_bounds(isf: Sf, s: Sign) -> (u64, u64) {
+    match (isf, s) {
+        (.W, .Signed) => (0x8000_0000, 0x7fff_ffff),
+        (.W, .Unsigned) => (0, 0xffff_ffff),
+        (.X, .Signed) => (1 << 63, (1 << 63) - 1),
+        (.X, .Unsigned) => (0, 0xffff_ffff_ffff_ffff),
+    }
+}
+
+// ── Immediates ──────────────────────────────────────────────────────────
+
+/// Whether `v` fits an instruction's imm32 at width `sf`: any 32 bits for
+/// `.W`, a sign-extended 32 bits for `.X`.
+priv fn imm_fits(sf: Sf, v: u64) -> bool {
+    sf == .W || v < 0x8000_0000 || v >= 0xffff_ffff_8000_0000
+}
+
+// `a op v` with an immediate form; false if there is none.
+priv fn X64.bin_imm(mut a: X64, sf: Sf, x: wasm.Bin, k: IntOp, v: u64) -> bool {
+    let c = v & mask_of(sf)
+    let n = (c % width(sf).to_u64()).to_u32()
+    let shift = k == .Shl || k == .ShrS || k == .ShrU || k == .Rotr || k == .Rotl
+    let alu = k == .Add || k == .Sub || k == .And || k == .Or || k == .Xor || k == .Mul
+    if !(shift || (alu && imm_fits(sf, c))) {
+        return false
+    }
+
+    a.popped(x.b)
+    let ra = a.src(x.a, XT0)
+    let rd = a.dst(x.d)
+    let imm = (c & 0xffff_ffff).to_u32()
+    if k == .Mul {
+        a.rr(NO_PRE, sf, 0x69, rd, ra, .IfNeeded)
+        a.imm32(imm)
+        return true
+    }
+    a.mov(sf, rd, ra)
+    match k {
+        .Add => a.alu_imm(EXT_ADD, sf, rd, imm),
+        .Sub => a.alu_imm(EXT_SUB, sf, rd, imm),
+        .And => a.alu_imm(EXT_AND, sf, rd, imm),
+        .Or => a.alu_imm(EXT_OR, sf, rd, imm),
+        .Xor => a.alu_imm(EXT_XOR, sf, rd, imm),
+        .Shl => a.shift_imm(SH_SHL, sf, rd, n),
+        .ShrU => a.shift_imm(SH_SHR, sf, rd, n),
+        .ShrS => a.shift_imm(SH_SAR, sf, rd, n),
+        .Rotr => a.shift_imm(SH_ROR, sf, rd, n),
+        .Rotl => a.shift_imm(SH_ROL, sf, rd, n),
+        _ => {}
+    }
+    true
+}
+
+// cmp rn, slot: with an imm32 when the slot holds a constant that fits.
+priv fn X64.cmp_with(mut a: X64, sf: Sf, rn: u32, slot: u32) {
+    if a.const_of(slot) is .Some(v) {
+        let c = v & mask_of(sf)
+        if imm_fits(sf, c) {
+            a.popped(slot)
+            a.alu_imm(EXT_CMP, sf, rn, (c & 0xffff_ffff).to_u32())
+            return
+        }
+    }
+    let rm = a.src(slot, XT1)
+    a.alu(ALU_CMP, sf, rn, rm)
+}

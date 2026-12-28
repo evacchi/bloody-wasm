@@ -2,6 +2,9 @@ namespace jit
 
 extern service Rt {
     fn supported() -> u32 = "bw_jit_supported"
+    /// `ARCH_*`: which backend this machine runs.
+    fn arch() -> u32 = "bw_jit_arch"
     fn install(words: [u32]) -> u64 = "bw_jit_install"
+    fn install_bytes(code: [u8]) -> u64 = "bw_jit_install_bytes"
     fn run(at: u64, start: u32, mut slots: [u64], mut mem: [u8], @ptr mut globals: [u64], mut shadow: [u64], @ptr mut ctx: [u64]) -> u32 = "bw_jit_run"
 }

@@ -1,6 +1,6 @@
 namespace jit
 
-// The arm64 backend behind `wasm.Jit`.
+// The native backends behind `wasm.Jit`: arm64, and x86-64 in amd64.blood.
 //
 //   compile: lower each function ─▶ lay them out, patch calls ─▶ install
 //   run:     enter or resume native code until it exits
@@ -8,6 +8,10 @@ namespace jit
 // Every function compiles: ops the backend lacks exit to the interpreter.
 //
 // On other architectures it compiles nothing.
+
+// Architectures `Rt.arch` reports.
+const ARCH_ARM64: u32 = 1
+const ARCH_X64: u32 = 2
 
 pub layer jit.Native: wasm.Jit needs { Rt } {
     fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> { compile(code, funcs) }
@@ -20,6 +24,9 @@ pub layer jit.Native: wasm.Jit needs { Rt } {
 priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
     if Rt.supported() == 0 || funcs.is_empty() {
         return []
+    }
+    if Rt.arch() == ARCH_X64 {
+        return compile_x64(code, funcs)
     }
 
     // Lower all; a function whose branches don't reach stays interpreted,

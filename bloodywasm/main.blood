@@ -1,8 +1,8 @@
-namespace bloody
+namespace bloodywasm
 
 // Runs a WASI preview1 program.
 //
-//   bloody [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]
+//   bloodywasm [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]
 //
 // The guest's argv[0] is FILE.wasm. Exits with the guest's `proc_exit` status.
 //
@@ -20,7 +20,7 @@ const DEV: str = "/dev"
 const EXIT_USAGE: u8 = 2
 const EXIT_FAILURE: u8 = 1
 const START: str = "_start"
-const USAGE: str = "usage: bloody [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]"
+const USAGE: str = "usage: bloodywasm [--env KEY=value]... [--mount HOST[:GUEST]]... FILE.wasm [ARGS...]"
 
 priv struct Mount {
     host: str
@@ -101,7 +101,7 @@ priv fn build_ns(mounts: Vec<Mount>) -> vfs.Namespace needs { vfs.HostIo } fails
 }
 
 priv fn fail_with(msg: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloody: $msg")
+    std.sys.Stdio.eprintln("bloodywasm: $msg")
     EXIT_FAILURE
 }
 

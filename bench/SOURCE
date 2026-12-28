@@ -1,0 +1,3 @@
+Shootout benchmarks from wasm-score (https://github.com/bytecodealliance/wasm-score),
+as patched to export "run" by https://github.com/reference runs
+(scripts/fetch_benchmarks.sh, commit 935c271).

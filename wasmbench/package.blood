@@ -1,14 +1,11 @@
 Package {
-    name: "bloody"
+    name: "wasmbench"
     version: "0.1.0"
-    entry: "bloody.main"
+    entry: "wasmbench.main"
     caps: [.Fs, .Stdio, .Env, .Clock, .Random]
     deps: [
         Dep { name: "wasm", caps: [] }
         Dep { name: "vfs", caps: [.Stdio] }
-        Dep { name: "hostfs", caps: [.Fs, .Stdio], allow_ffi: true }
         Dep { name: "wasip1", caps: [.Stdio, .Clock, .Random] }
     ]
-    // std.os.Libc, for hostfs mounts.
-    ffi: Ffi {}
 }

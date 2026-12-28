@@ -1,4 +1,4 @@
-namespace bloody
+namespace bloodywasm
 
 test "cat reads a ramfs file" {
     let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("testdata/wasi/zig-cc/cat.wasm")? }

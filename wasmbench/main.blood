@@ -1,0 +1,219 @@
+namespace wasmbench
+
+// Runs a Sightglass-protocol benchmark and prints its timings as JSON.
+//
+//   wasmbench FILE.wasm [ITERATIONS] [WARMUP]
+//
+//   _start once ─▶ run × WARMUP ─▶ run × ITERATIONS ─▶ {"median_ns": .., ..}
+//                  each run brackets its work with bench.start / bench.end
+//
+// Output matches the wrappers in reference runs.
+
+const RUNTIME: str = "bloodywasm"
+const BENCH_MODULE: str = "bench"
+const START_ID: u64 = 1000
+const END_ID: u64 = 1001
+const DEFAULT_ITERATIONS: u64 = 10
+const DEFAULT_WARMUP: u64 = 3
+const GUEST_OUT: str = "/out"
+const EXIT_FAILURE: u8 = 1
+const USAGE: str = "usage: wasmbench FILE.wasm [ITERATIONS] [WARMUP]"
+
+// ── Timing ──────────────────────────────────────────────────────────────
+
+/// Times the region between `bench.start` and `bench.end`.
+pub service Stopwatch {
+    fn start()
+    fn stop()
+    /// Nanoseconds of the last start..stop, 0 if none.
+    fn elapsed() -> u64
+}
+
+@derive(Copy)
+priv struct Times {
+    started: u64
+    elapsed: u64
+}
+
+priv fn new_times() -> std.sync.Shared<std.sync.Mutex<Times>> {
+    std.sync.Shared.new_mutex(Times { started: 0, elapsed: 0 })
+}
+
+pub layer Stopwatch.Clock: Stopwatch needs { std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<Times>> = new_times()
+
+    fn start() {
+        let now = std.sys.Clock.now()
+        st.with_mutex { t => t.started = now }
+    }
+    fn stop() {
+        let now = std.sys.Clock.now()
+        st.with_mutex { t => t.elapsed = now - t.started }
+    }
+    fn elapsed() -> u64 {
+        st.with_mutex { t => t.elapsed }
+    }
+}
+
+/// Serves `bench.*` imports; forwards the rest to the host below.
+pub layer wasmbench.Timed: wasm.Host needs { wasm.Host, Stopwatch } {
+    fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
+        if id == START_ID {
+            Stopwatch.start()
+            return
+        }
+        if id == END_ID {
+            Stopwatch.stop()
+            return
+        }
+        wasm.Host.call(id, args, mut results, mut mem)?
+    }
+}
+
+// ── Running ─────────────────────────────────────────────────────────────
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let argv = std.os.args()
+    if argv.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return EXIT_FAILURE
+    }
+    let path = argv[0].clone()
+    let iterations = arg_or(argv, 1, DEFAULT_ITERATIONS)
+    let warmup = arg_or(argv, 2, DEFAULT_WARMUP)
+
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return fail_with("cannot read $path"),
+    }
+    let c = try { wasm.load(bytes)? } catch {
+        wasm.DecodeError { why, .. } => return fail_with(why),
+        wasm.ValidateError { why, .. } => return fail_with(why),
+    }
+    let store = wasm.Store.new()
+    let imports = link(mut store, c) catch {
+        wasm.LinkError { why } => return fail_with(why),
+    }
+    let cfg = provide { vfs.HostIo.None } {
+        guest_config() catch {
+            vfs.Error { kind, path } => return fail_with("namespace $path: $kind"),
+        }
+    }
+
+    let samples = try {
+        provide { wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock, vfs.HostIo.None } {
+            measure(mut store, move c, imports, iterations, warmup)?
+        }
+    } catch {
+        vfs.Error { kind, path } => return fail_with("stdio $path: $kind"),
+        wasm.LinkError { why } => return fail_with(why),
+        wasm.Trap { why } => return fail_with("trap: $why"),
+    }
+    let line = report(name_of(path), iterations, warmup, samples)
+    std.sys.Stdio.write_out("$line\n") ?? ()
+    0
+}
+
+priv fn arg_or(argv: Vec<str>, i: u64, default: u64) -> u64 {
+    if i >= argv.len() {
+        return default
+    }
+    std.num.parse_u64(argv[i]) ?? default
+}
+
+priv fn fail_with(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("wasmbench: $msg")
+    EXIT_FAILURE
+}
+
+// "dir/shootout-fib2.wasm" is "shootout-fib2".
+priv fn name_of(path: str) -> str {
+    let parts = path.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if base.ends_with(".wasm") {
+        return base[0..base.len() - 5].clone()
+    }
+    base
+}
+
+// Guest output goes to a ramfs file, keeping stdout for the report.
+priv fn guest_config() -> wasip1.Config needs { vfs.HostIo } fails { vfs.Error } {
+    let ns = vfs.Namespace.new()
+    ns.bind(.Cons, "/dev")?
+    let h = ns.open(GUEST_OUT, vfs.OpenOptions { write: true, create: true })?
+    ns.close(h)?
+    wasip1.Config { args: [RUNTIME.clone()], env: [], ns, stdout: GUEST_OUT.clone(), preopens: [] }
+}
+
+priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails { wasm.LinkError } {
+    let wasi = wasip1.define(mut store)
+    let timer = wasm.FuncType { params: [], results: [] }
+    let start = store.add_host_func(timer, START_ID)
+    let end = store.add_host_func(timer, END_ID)
+    let imports: Vec<wasm.Extern> = []
+    for imp in c.module.imports {
+        let found: Option<wasm.Extern> = if imp.module == wasip1.MODULE {
+            wasi.lookup(imp.name.clone())
+        } else if imp.module == BENCH_MODULE && imp.name == "start" {
+            .Some(start)
+        } else if imp.module == BENCH_MODULE && imp.name == "end" {
+            .Some(end)
+        } else {
+            .None
+        }
+        let .Some(x) = found else {
+            fail wasm.LinkError { why: "unknown import ${imp.module}.${imp.name}" }
+        }
+        imports.push(x)
+    }
+    imports
+}
+
+// A clean exit (proc_exit 0) ends `_start` without being an error.
+priv fn call_ok(mut store: wasm.Store, f: u32) needs { wasm.Host } fails { wasm.Trap } {
+    let r = try store.invoke(f, [])
+    if r is .Err(t) {
+        let status = wasip1.exit_status(wasm.Trap { why: t.why.clone() })
+        if status != .Some(0) {
+            fail t
+        }
+    }
+}
+
+priv fn export_func(store: wasm.Store, inst: u32, name: str) -> u32 fails { wasm.LinkError } {
+    let .Some(.Func(f)) = store.export(inst, name) else {
+        fail wasm.LinkError { why: "no exported function $name" }
+    }
+    f
+}
+
+priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Host, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
+    let inst = store.instantiate(move c, imports)?
+    call_ok(mut store, export_func(store, inst, "_start")?)?
+    let run = export_func(store, inst, "run")?
+
+    for _ in 0..warmup {
+        call_ok(mut store, run)?
+    }
+    let samples: Vec<u64> = []
+    for _ in 0..iterations {
+        call_ok(mut store, run)?
+        let ns = Stopwatch.elapsed()
+        if ns > 0 {
+            samples.push(ns)
+        }
+    }
+    samples.sort()
+    samples
+}
+
+priv fn report(name: str, iterations: u64, warmup: u64, samples: Vec<u64>) -> str {
+    let median: u64 = if samples.is_empty() { 0 } else { samples[samples.len() / 2] }
+    let all = ""
+    for i in 0..samples.len() {
+        if i > 0 {
+            all.push(",")
+        }
+        all.push("${samples[i]}")
+    }
+    "{\"runtime\":\"$RUNTIME\",\"benchmark\":\"$name\",\"iterations\":$iterations,\"warmup\":$warmup,\"median_ns\":$median,\"all_samples_ns\":[$all]}"
+}

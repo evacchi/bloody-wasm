@@ -1,0 +1,56 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Measured runs per benchmark
+        default: "3"
+      warmup:
+        description: Unmeasured runs per benchmark
+        default: "0"
+
+permissions:
+  contents: write
+
+# One run at a time: results are appended to gh-pages.
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+
+      - name: Build
+        run: blood build wasmbench.main --release -o out/wasmbench
+
+      - name: Run
+        run: |
+          bench/run.sh ${{ inputs.iterations || '3' }} ${{ inputs.warmup || '0' }} 2> >(tee bench.log >&2)
+          sed -n '/^| benchmark/,$p' bench.log >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish history to gh-pages
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: bloodywasm interpreter
+          tool: customSmallerIsBetter
+          output-file-path: results/benchmark.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: bench
+          alert-threshold: "120%"
+          comment-on-alert: true
+          fail-on-alert: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/*.json

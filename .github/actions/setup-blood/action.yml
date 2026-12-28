@@ -1,0 +1,30 @@
+name: Set up Blood
+description: Installs the pinned Blood toolchain and caches its build cache.
+inputs:
+  version:
+    description: Blood version
+    default: "0.0.25"
+runs:
+  using: composite
+  steps:
+    - name: Cache toolchain and build cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.blood
+          ~/.cache/blood
+        key: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.blood') }}
+        restore-keys: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        if [ ! -x "$HOME/.blood/bin/blood" ]; then
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "${{ inputs.version }}"
+        fi
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Check Clang
+      shell: bash
+      run: clang --version | head -1

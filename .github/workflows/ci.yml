@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Unit tests
+        run: blood test
+
+      # SIMD is not implemented yet: run the scalar spec tests only.
+      - name: Spec tests (scalar)
+        run: |
+          blood build spectest.main --release -o out/spectest
+          out/spectest $(ls testdata/spectest/v2/*.json | grep -v '/simd_')

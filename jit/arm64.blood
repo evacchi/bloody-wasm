@@ -105,6 +105,27 @@ priv struct Asm {
     weight: u64
     /// Dry run: spills (calls, exits, returns) weighted by loop depth.
     spills: u64
+    /// Dry run: the ops reading each slot. Real run: what eviction asks.
+    reads: Reads
+    trace: Trace
+    /// The op being lowered, and the next branch target after it.
+    pc: u64
+    block_end: u64
+}
+
+// The ops reading each slot, in order, from the dry run; a cursor per slot
+// moves forward as lowering does.
+//   slot 7: [12, 15, 40]   at op 13: next read 15
+priv struct Reads {
+    at: Vec<Vec<u64>>
+    cursor: Vec<u64>
+}
+
+/// Whether the dry run records reads.
+@derive(Copy, Eq)
+priv enum Trace {
+    Off
+    Record
 }
 
 /// `local.get` into a stack slot, not yet copied: reads of `temp` read
@@ -144,7 +165,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: Reads { at: [], cursor: [] }, trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -681,10 +702,13 @@ priv enum IntOp {
 
 /// Lowers `f`; `.None` if a branch is out of range. `native[i]` says
 /// whether batch function `i` is native code, which calls can branch to.
+// Lowers twice: a dry run counts uses, for homes, and records reads, for
+// eviction; then the real run.
 priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
+    let dry = dry_run(code, f, batch, native)
     let a = Asm.new()
-    let homes = pick_homes(code, f, batch, native)
-    a.set_homes(homes)
+    a.set_homes(pick_homes(dry, code, f))
+    a.reads = dry.reads
     lower_in(code, f, batch, native, mut a)
 }
 
@@ -708,6 +732,7 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
     // Ops. Data ops after a `VShuffle` get no code but keep their index.
     // At a branch target, the cache starts empty: a branch flushes it first.
     let target = targets(code, f)
+    let ends = block_ends(target, f)
     let depth = loop_depth(code, f)
     let op_at: Vec<u64> = []
     let pc = f.entry
@@ -718,6 +743,8 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
         }
         let at = a.here()
         a.unpin()
+        a.pc = pc
+        a.block_end = ends[pc - f.entry]
         a.weight = weight_of(depth[pc - f.entry])
         let n = a.op(code, pc, batch, native, mut calls)
         for _ in 0..n {
@@ -1298,20 +1325,62 @@ priv fn Asm.free_reg(a: Asm, c: Class) -> Option<u64> {
     .None
 }
 
-// The least recently used register of class `c` that the current op
-// doesn't read and no home owns. An op pins at most 3, so one is found.
-priv fn Asm.victim_reg(a: Asm, c: Class) -> u64 {
+// A register of class `c` that the current op doesn't read and no home
+// owns: the one read again furthest ahead, or never in this block; among
+// those, a clean one, then the least recently used. An op pins at most 3,
+// so one is found.
+priv fn Asm.victim_reg(mut a: Asm, c: Class) -> u64 {
     let (lo, hi) = range_of(c)
     let v = NO_ENTRY
+    let v_next = 0u64
     for i in lo..hi {
         if a.busy[i] || a.home[i] {
             continue
         }
-        if v == NO_ENTRY || a.used[i] < a.used[v] {
+        let next = a.reads.next(a.held[i].to_u64(), a.pc, a.block_end)
+        if v == NO_ENTRY || next > v_next || (next == v_next && a.evicts_first(i, v)) {
             v = i
+            v_next = next
         }
     }
     v
+}
+
+// Between two registers read again equally far: clean first, then older.
+priv fn Asm.evicts_first(a: Asm, i: u64, than: u64) -> bool {
+    if a.dirty[i] != a.dirty[than] {
+        return !a.dirty[i]
+    }
+    a.used[i] < a.used[than]
+}
+
+priv fn Reads.record(mut r: Reads, slot: u64, pc: u64) {
+    while r.at.len() <= slot {
+        r.at.push([])
+        r.cursor.push(0)
+    }
+    let n = r.at[slot].len()
+    if n > 0 && r.at[slot][n - 1] == pc {
+        return
+    }
+    r.at[slot].push(pc)
+}
+
+// The first op at or after `pc` reading `slot`; `end` if none before it.
+priv fn Reads.next(mut r: Reads, slot: u64, pc: u64, end: u64) -> u64 {
+    if slot >= r.at.len() {
+        return end
+    }
+    let c = r.cursor[slot]
+    let n = r.at[slot].len()
+    while c < n && r.at[slot][c] < pc {
+        c += 1
+    }
+    r.cursor[slot] = c
+    if c == n || r.at[slot][c] >= end {
+        return end
+    }
+    r.at[slot][c]
 }
 
 // Ends an op: what it pinned was just used.
@@ -1522,6 +1591,25 @@ priv fn Asm.fmem_store(mut a: Asm, rt: u32, slot: u32) {
 }
 
 /// Which ops of `f` a branch can reach, by `pc - f.entry`.
+// Per op, the next branch target after it, or `f.end`: the cache empties
+// there, so reads past it don't keep a value.
+priv fn block_ends(target: [bool], f: wasm.JitFunc) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    for _ in f.entry..f.end {
+        ends.push(f.end)
+    }
+    let next = f.end
+    let i = f.end - f.entry
+    while i > 0 {
+        i -= 1
+        ends[i] = next
+        if target[i] {
+            next = f.entry + i
+        }
+    }
+    ends
+}
+
 priv fn targets(code: [wasm.Op], f: wasm.JitFunc) -> Vec<bool> {
     let t: Vec<bool> = []
     for _ in f.entry..f.end {
@@ -1810,19 +1898,23 @@ priv fn has_loop(depth: [u32]) -> bool {
 // Lowers once without homes, counting uses in loops; picks the most used
 // locals per class, by the class they are mostly used in. A home pays a
 // store and a load at each spill: it must be used more than that.
-priv fn pick_homes(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Vec<Home> {
+priv fn pick_homes(dry: Asm, code: [wasm.Op], f: wasm.JitFunc) -> Vec<Home> {
     let none: Vec<Home> = []
-    let depth = loop_depth(code, f)
-    if !has_loop(depth) {
+    if !has_loop(loop_depth(code, f)) {
         return none
     }
+    best_homes(dry.uses, dry.fuses, dry.spills, GP_HOMES, FP_HOMES)
+}
+
+priv fn dry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Asm {
     let a = Asm.new()
     for _ in 0..f.locals {
         a.uses.push(0)
         a.fuses.push(0)
     }
+    a.trace = .Record
     let _ = lower_in(code, f, batch, native, mut a)
-    best_homes(a.uses, a.fuses, a.spills, GP_HOMES, FP_HOMES)
+    a
 }
 
 /// The most used locals, at most `gp` and `fp` per class, by the class
@@ -1883,6 +1975,9 @@ priv fn Asm.set_homes(mut a: Asm, homes: [Home]) {
 
 priv fn Asm.count(mut a: Asm, slot: u32, c: Class) {
     let k = slot.to_u64()
+    if a.trace == .Record {
+        a.reads.record(k, a.pc)
+    }
     if k >= a.uses.len() {
         return
     }

@@ -6,8 +6,6 @@ namespace wasmbench
 //
 //   _start once ─▶ run × WARMUP ─▶ run × ITERATIONS ─▶ {"median_ns": .., ..}
 //                  each run brackets its work with bench.start / bench.end
-//
-// Output matches the wrappers in reference runs.
 
 const RUNTIME: str = "bloodywasm"
 const BENCH_MODULE: str = "bench"

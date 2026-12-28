@@ -3,8 +3,8 @@
 #
 #   bench/run.sh [ITERATIONS] [WARMUP]
 #
-# Writes results/<name>.json (one per benchmark, reference
-# format) and results/benchmark.json (github-action-benchmark format).
+# Writes results/<name>.json (one per benchmark) and
+# results/benchmark.json (github-action-benchmark format).
 set -euo pipefail
 
 ITERATIONS=${1:-3}

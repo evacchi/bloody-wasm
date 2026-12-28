@@ -110,6 +110,31 @@ priv fn text_at(mem: wasm.Memory, ptr: u32, len: u32) -> str fails { Fault, Errn
     }
 }
 
+// O_CREAT|O_EXCL never follows a link, so a dangling one is EEXIST.
+priv fn last_for_open(lookupflags: u64, oflags: u32) -> vfs.LastLink {
+    if oflags & OFLAGS_CREAT != 0 && oflags & OFLAGS_EXCL != 0 {
+        return .Keep
+    }
+    last_of(lookupflags)
+}
+
+// Whether `rel` names something removable: not "." (EINVAL) or ".."
+// (ENOTEMPTY), which would remove a directory by another name.
+priv fn removable(rel: str) -> u32 {
+    let end = rel.len()
+    while end > 0 && rel.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let leaf = rel[0..end]
+    if leaf == "." || leaf.ends_with("/.") {
+        return EINVAL
+    }
+    if leaf == ".." || leaf.ends_with("/..") {
+        return ENOTEMPTY
+    }
+    SUCCESS
+}
+
 priv fn last_of(lookupflags: u64) -> vfs.LastLink {
     if lookupflags.to_u32() & LOOKUP_SYMLINK_FOLLOW != 0 { .Follow } else { .Keep }
 }
@@ -289,8 +314,8 @@ priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32,
 // ── Paths ───────────────────────────────────────────────────────────────
 
 priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
-    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     let oflags = a[4].to_u32()
+    let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_for_open(a[1], oflags))?
     let rights = a[5]
     let fdflags = a[7].to_u32()
     let dir = oflags & OFLAGS_DIRECTORY != 0
@@ -322,6 +347,10 @@ priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std
 }
 
 priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+    let code = removable(text_at(mem, a[1].to_u32(), a[2].to_u32())?)
+    if code != SUCCESS {
+        return code
+    }
     let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     st.ns.remove(path, what)?
     SUCCESS

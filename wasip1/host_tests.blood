@@ -111,3 +111,19 @@ test "poll_oneoff sleeps on clocks and reports fds" {
         assert poll_oneoff(st, mut mem, SUBS, EVENTS, 0, NEVENTS)? == EINVAL
     }
 }
+
+// O_CREAT|O_EXCL never follows a link: a dangling one is EEXIST, not created through.
+test "exclusive create keeps the last link" {
+    assert last_for_open(LOOKUP_SYMLINK_FOLLOW.to_u64(), OFLAGS_CREAT | OFLAGS_EXCL) == .Keep
+    assert last_for_open(LOOKUP_SYMLINK_FOLLOW.to_u64(), OFLAGS_CREAT) == .Follow
+    assert last_for_open(0, 0) == .Keep
+}
+
+// Removing "." or ".." would remove a directory by a name that isn't its own.
+test "remove refuses dot names" {
+    assert removable("a/.") == EINVAL
+    assert removable(".") == EINVAL
+    assert removable("a/..") == ENOTEMPTY
+    assert removable("a/b") == SUCCESS
+    assert removable("a/b/") == SUCCESS
+}

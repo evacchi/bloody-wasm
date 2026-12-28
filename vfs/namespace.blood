@@ -24,6 +24,8 @@ pub enum Source {
 pub const CONS_STDIN: str = "stdin"
 pub const CONS_STDOUT: str = "stdout"
 pub const CONS_STDERR: str = "stderr"
+/// Reads end at once; writes are discarded.
+pub const CONS_NULL: str = "null"
 
 @derive(Copy, Eq)
 priv enum Backend {
@@ -45,6 +47,7 @@ priv enum Dev {
     Stdin
     Stdout
     Stderr
+    Null
 }
 
 const NO_RAW: i32 = -1
@@ -140,7 +143,7 @@ const CONS_DEV: u64 = 0
 
 priv fn cons_dev(rel: str) -> Dev {
     let c = clean(rel)
-    if c == "/$CONS_STDIN" { .Stdin } else if c == "/$CONS_STDOUT" { .Stdout } else if c == "/$CONS_STDERR" { .Stderr } else { .None }
+    if c == "/$CONS_STDIN" { .Stdin } else if c == "/$CONS_STDOUT" { .Stdout } else if c == "/$CONS_STDERR" { .Stderr } else if c == "/$CONS_NULL" { .Null } else { .None }
 }
 
 priv fn cons_stat(rel: str) -> Stat fails { Error } {
@@ -181,6 +184,7 @@ pub fn Namespace.read_dir(ns: Namespace, path: str) -> Vec<DirEntry> needs { Hos
                 DirEntry { name: CONS_STDIN.clone(), kind: .Device, ino: 2 },
                 DirEntry { name: CONS_STDOUT.clone(), kind: .Device, ino: 3 },
                 DirEntry { name: CONS_STDERR.clone(), kind: .Device, ino: 4 },
+                DirEntry { name: CONS_NULL.clone(), kind: .Device, ino: 5 },
             ]
         }
     }
@@ -258,6 +262,8 @@ const MAX_LINKS: u64 = 40
 /// reached so far, which must exist. A missing last component is allowed,
 /// so that callers can create it.
 pub fn Namespace.lookup(ns: Namespace, path: str, last: LastLink) -> str needs { HostIo } fails { Error } {
+    // "link/" names the link's target: a trailing slash wants a directory.
+    let follow = if path.ends_with("/") { LastLink.Follow } else { last }
     // Components left to walk, next one last.
     let todo = reversed(components_raw(path))
     let done: Vec<str> = []
@@ -286,7 +292,7 @@ pub fn Namespace.lookup(ns: Namespace, path: str, last: LastLink) -> str needs {
             .Err(Error { kind: .NotFound, .. }) if todo.is_empty() => .File,
             .Err(e) => fail e,
         }
-        if kind == .Symlink && (!todo.is_empty() || last == .Follow) {
+        if kind == .Symlink && (!todo.is_empty() || follow == .Follow) {
             links += 1
             if links > MAX_LINKS {
                 fail err(.Loop, path)
@@ -531,6 +537,9 @@ pub fn Namespace.pread(mut ns: Namespace, h: u32, at: u64, n: u64) -> Vec<u8> ne
         .Mem(i) => ns.mems[i].read_at(x.node, at, n),
         .Host(_) => HostIo.read_at(x.raw, at, n)?,
         .Cons => {
+            if x.dev == .Null {
+                return []
+            }
             if x.dev != .Stdin {
                 fail err(.Denied, x.path)
             }
@@ -560,6 +569,9 @@ pub fn Namespace.pwrite(mut ns: Namespace, h: u32, at: u64, bytes: [u8]) -> u64 
         }
         .Host(_) => HostIo.write_at(raw, at, bytes)?,
         .Cons => {
+            if dev == .Null {
+                return bytes.len()
+            }
             let r = if dev == .Stdout {
                 try std.sys.Stdio.write_out(bytes)
             } else if dev == .Stderr {
@@ -621,7 +633,7 @@ pub fn Namespace.is_tty(ns: Namespace, h: u32) -> bool needs { std.sys.Stdio } f
         .Stdin => STDIN_FD,
         .Stdout => STDOUT_FD,
         .Stderr => STDERR_FD,
-        .None => return false,
+        .None | .Null => return false,
     }
     std.sys.Stdio.is_tty(fd)
 }

@@ -122,7 +122,7 @@ test "cons maps to stdio" {
         std.sys.Stdio.Capture.feed_text("in")
         let ns = Namespace.new()
         ns.bind(.Cons, "/dev")?
-        assert names(ns.read_dir("/dev")?) == ["stderr", "stdin", "stdout"]
+        assert names(ns.read_dir("/dev")?) == ["null", "stderr", "stdin", "stdout"]
 
         let out = ns.open("/dev/stdout", OpenOptions { read: false, write: true })?
         let _ = ns.write(out, b"hi")?
@@ -231,5 +231,27 @@ test "ramfs stamps changes with the clock" {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
         ns.mkdir("/d")?
         assert ns.stat("/d")?.mtime_ns > t1
+    }
+}
+
+test "cons has a null device" {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Capture } {
+        let ns = Namespace.new()
+        ns.bind(.Cons, "/dev")?
+        let h = ns.open("/dev/null", OpenOptions { write: true })?
+        assert ns.write(h, b"gone")? == 4
+        assert ns.read(h, 10)?.is_empty()
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+// POSIX: a trailing slash makes the last component a directory, so a link there is followed.
+test "trailing slash follows a link" {
+    provide { std.sys.Clock.Fixed, HostIo.None, std.sys.Stdio.Null } {
+        let ns = Namespace.new()
+        ns.mkdir("/d")?
+        ns.symlink("/d", "/l")?
+        assert ns.lookup("/l/", .Keep)? == "/d"
+        assert ns.lookup("/l", .Keep)? == "/l"
     }
 }

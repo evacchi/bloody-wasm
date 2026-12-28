@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798490395639,
+  "lastUpdate": 1798492949095,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -1080,6 +1080,126 @@ window.BENCHMARK_DATA = {
             "value": 2.972,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 3.0, 3.0, 3.0"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "2af7af0a0d3611cf407e9734976cc73a5fb10b77",
+          "message": "Skip storing values dead after a flush\n\nA flush stored every dirty value. The dry run now solves liveness over\nthe function's blocks, backward to a fixpoint: a branch keeps what its\ntargets read, a return its results, any other flush (a call, an exit\nto the interpreter) everything. A flush stores only what stays live;\neviction drops a value the next flush would not keep.\n\nTwo orderings matter within an op: aliases are copied before the flush\nis recorded, as they read before it; a write counts after the op's\nflushes, as an exit's result is written after it. Functions whose bit\nsets would pass a budget skip liveness and store as before.\n\nfib2 790 -> 740 ms, gimli 1.26 -> 1.18 ms. Compiling the 2182 Go\nbinary: 3.3 -> 4.1 s.",
+          "timestamp": "2026-12-28T22:19:14+01:00",
+          "tree_id": "a882a2ffbc54efa0c74b06af4a278c35a4ea10ca",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/2af7af0a0d3611cf407e9734976cc73a5fb10b77"
+        },
+        "date": 1798492947952,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 206.962,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 206.5, 207.0, 214.2"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 508.503,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 508.5, 508.5, 509.0"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 9724.063,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 9718.8, 9724.1, 9745.6"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1704.723,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1704.6, 1704.7, 1742.3"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 2.781,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.8, 2.8, 2.8"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1425.063,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1424.5, 1425.1, 1427.1"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 10.906,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 10.9, 10.9, 10.9"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 305.473,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 304.5, 305.5, 306.3"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 22.815,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 22.8, 22.8, 22.8"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 924.805,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 923.9, 924.8, 942.1"
+          },
+          {
+            "name": "shootout-random",
+            "value": 184.944,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 184.9, 184.9, 185.1"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 5189.035,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5187.5, 5189.0, 5202.4"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 464.141,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 463.9, 464.1, 466.8"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 58.141,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 58.0, 58.1, 58.2"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.632,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.6"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 2.464,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.5, 2.5, 2.5"
           }
         ]
       }

@@ -115,8 +115,6 @@ priv struct Asm {
     /// The op being lowered, and the next branch target after it.
     pc: u64
     block_end: u64
-    /// Where the next flush happens, for `Reads`.
-    flush_at: FlushAt
 }
 
 /// `local.get` into a stack slot, not yet copied: reads of `temp` read
@@ -156,7 +154,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0, flush_at: .Op }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -732,9 +730,7 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
         a.pc = pc
         a.block_end = ends[pc - f.entry]
         if target[pc - f.entry] {
-            a.flush_at = .Entry
             a.flush()
-            a.flush_at = .Op
             a.forget()
         }
         let at = a.here()
@@ -1465,29 +1461,20 @@ priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
 
 /// Writes dirty registers and constants back; they stay cached.
 priv fn Asm.flush(mut a: Asm) {
+    if a.trace == .Record {
+        reads_flushed(mut a.reads, a.pc)
+    }
     a.settle()
     a.store_aliases()
-
-    // Recorded after the aliases' copies: they read before the flush.
-    if a.trace == .Record {
-        reads_flushed(mut a.reads, a.pc, a.flush_at)
-    }
-
-    // Dead values are dropped, not stored.
     for i in 0..a.held.len() {
-        if !a.dirty[i] || a.home[i] {
-            continue
-        }
-        if a.live_after(a.held[i]) {
+        if a.dirty[i] && !a.home[i] {
             a.write_back(i)
-        } else {
-            a.held[i] = NO_SLOT
+            a.dirty[i] = false
         }
-        a.dirty[i] = false
     }
     for i in 0..a.consts.len() {
         let k = a.consts[i]
-        if !k.dirty || !a.live_after(k.slot) {
+        if !k.dirty {
             continue
         }
         if k.v == 0 {
@@ -1501,14 +1488,6 @@ priv fn Asm.flush(mut a: Asm) {
 }
 
 /// Empties the cache. Flush first, unless memory is already current.
-// Whether a flush must store `slot`: the dry run's liveness says.
-priv fn Asm.live_after(mut a: Asm, slot: u32) -> bool {
-    if a.trace == .Record {
-        return true
-    }
-    reads_live(mut a.reads, slot.to_u64(), a.pc, a.flush_at)
-}
-
 priv fn Asm.forget(mut a: Asm) {
     a.bounds = []
     a.aliases = []
@@ -1906,7 +1885,6 @@ priv fn dry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) 
     }
     a.trace = .Record
     let _ = lower_in(code, f, batch, native, mut a)
-    reads_solve(mut a.reads, code, f, targets(code, f))
     a
 }
 
@@ -2584,9 +2562,6 @@ priv fn Asm.copy_aliases(mut a: Asm, local: u32) {
 priv fn Asm.store_aliases(mut a: Asm) {
     let all = a.aliases.clone()
     for x in all {
-        if !a.live_after(x.temp) {
-            continue
-        }
         a.store_slot(x.local, x.temp)
     }
 }

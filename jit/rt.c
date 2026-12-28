@@ -6,7 +6,7 @@
 // the hardware stack, so an exit loses nothing and a later run resumes it.
 //
 // arm64 pinned registers, loaded from the context by bw_jit_enter:
-//   x19 frame   x20 memory   x21 memory length   x22 globals
+//   x19 frame   x20 memory   x21 memory end   x22 globals
 //   x23 slot limit   x24 call depth left   x25 shadow stack top
 //   x26 exit address   x27 context
 //
@@ -59,6 +59,7 @@ __asm__(
     "    ldp x21, x22, [x27, #16]\n"
     "    ldp x23, x24, [x27, #32]\n"
     "    ldr x25, [x27, #48]\n"
+    "    add x21, x21, x20\n"
     "    adr x26, 1f\n"
     "    br x0\n"
     "1:\n"

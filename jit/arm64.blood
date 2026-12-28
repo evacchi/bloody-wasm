@@ -429,7 +429,12 @@ priv enum Access {
 
 /// ldr with a register offset: rt = mem[rn + rm]
 priv fn Asm.ldr_reg(mut a: Asm, acc: Access, rt: u32, rn: u32, rm: u32) {
-    let base: u32 = match acc {
+    a.put(ldr_base(acc) | (rm << 16) | (rn << 5) | rt)
+}
+
+/// The register-offset form of a load.
+priv fn ldr_base(acc: Access) -> u32 {
+    match acc {
         .U8 => 0x3860_6800,
         .S8W => 0x38e0_6800,
         .S8X => 0x38a0_6800,
@@ -440,18 +445,16 @@ priv fn Asm.ldr_reg(mut a: Asm, acc: Access, rt: u32, rn: u32, rm: u32) {
         .S32X => 0xb8a0_6800,
         .U64 => 0xf860_6800,
     }
-    a.put(base | (rm << 16) | (rn << 5) | rt)
 }
 
-/// str with a register offset: mem[rn + rm] = rt, `bytes` wide.
-priv fn Asm.str_reg(mut a: Asm, bytes: u64, rt: u32, rn: u32, rm: u32) {
-    let base: u32 = match bytes {
+/// The register-offset form of a store, `bytes` wide.
+priv fn str_base(bytes: u64) -> u32 {
+    match bytes {
         1 => 0x3820_6800,
         2 => 0x7820_6800,
         4 => 0xb820_6800,
         _ => 0xf820_6800,
     }
-    a.put(base | (rm << 16) | (rn << 5) | rt)
 }
 
 /// ldr xt, [xn, #words * 8]
@@ -485,7 +488,8 @@ priv fn Asm.pop8(mut a: Asm, rt: u32, rn: u32) { a.put(0xf85f_8c00 | (rn << 5) |
 // Pinned registers, loaded by `bw_jit_enter`.
 const FRAME: u32 = 19
 const MEM: u32 = 20
-const MEM_LEN: u32 = 21
+/// One past the last byte of memory: base + length.
+const MEM_END: u32 = 21
 const GLOBALS: u32 = 22
 const LIMIT: u32 = 23
 const DEPTH: u32 = 24
@@ -813,7 +817,8 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
 
         // Memory.
         .MemorySize(d) => {
-            a.lsr_imm(T0, MEM_LEN, PAGE_SHIFT)
+            a.sub(.X, T0, MEM_END, MEM)
+            a.lsr_imm(T0, T0, PAGE_SHIFT)
             a.store(T0, d)
         }
         .I32Load(x) => a.ld(x, .U32, 4),
@@ -1541,30 +1546,53 @@ priv fn Asm.step(mut a: Asm, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
 
 // ── Memory ──────────────────────────────────────────────────────────────
 
-/// T0 = effective address of an access of `size` bytes, bounds-checked.
-// The address is an i32: zero-extend it before adding the offset.
+/// T0 = memory base + address, with the access of `size` bytes at
+/// offset `off` bounds-checked; the offset itself is the access's to add.
+//   add x9, x20, w_addr, uxtw; add x10, x9, #(off + size); cmp x10, x21; b.hi
 priv fn Asm.ea(mut a: Asm, addr: u32, off: u32, size: u32) {
     let ra = a.src(addr, T0)
-    a.mov(.W, T0, ra)
-    if off != 0 {
-        a.mov_imm(T1, off.to_u64())
-        a.add(.X, T0, T0, T1)
+    a.add_uxtw(T0, MEM, ra, 0)
+    let end = off.to_u64() + size.to_u64()
+    if end <= IMM12_MAX.to_u64() {
+        a.add_imm(.X, T1, T0, end.to_u32())
+    } else {
+        a.mov_imm(T1, end)
+        a.add(.X, T1, T0, T1)
     }
-    a.add_imm(.X, T1, T0, size)
-    a.cmp(.X, T1, MEM_LEN)
+    a.cmp(.X, T1, MEM_END)
     a.b_cond(HI, .Trap(wasm.JIT_MEMORY))
 }
 
 priv fn Asm.ld(mut a: Asm, x: wasm.Ld, acc: Access, size: u32) {
     a.ea(x.a, x.off, size)
-    a.ldr_reg(acc, a.dst(x.d), MEM, T0)
+    let base = ldr_base(acc)
+    a.access(base, size, a.dst(x.d), x.off)
 }
 
 priv fn Asm.st(mut a: Asm, x: wasm.St, size: u32) {
     a.ea(x.a, x.off, size)
     let rv = a.src(x.v, T1)
-    a.str_reg(size.to_u64(), rv, MEM, T0)
+    a.access(str_base(size.to_u64()), size, rv, x.off)
 }
+
+// [T0 + off] through the register-offset form `base` of a load or store,
+// rewritten to its immediate forms: scaled imm12, else unscaled imm9.
+//   ldr x1, [x9, #16]   ldur w1, [x9, #3]   ldr x1, [x9, x10]
+priv fn Asm.access(mut a: Asm, base: u32, size: u32, rt: u32, off: u32) {
+    let form = base & 0xffc0_0000
+    if off % size == 0 && off / size <= IMM12_MAX {
+        a.put(form | 0x0100_0000 | ((off / size) << 10) | (T0 << 5) | rt)
+        return
+    }
+    if off <= IMM9_MAX {
+        a.put(form | (off << 12) | (T0 << 5) | rt)
+        return
+    }
+    a.mov_imm(LINK, off.to_u64())
+    a.put(base | (LINK << 16) | (T0 << 5) | rt)
+}
+
+const IMM9_MAX: u32 = 255
 
 // ── Integers ────────────────────────────────────────────────────────────
 

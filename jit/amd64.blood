@@ -224,13 +224,20 @@ priv fn X64.rm(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, base: u32, disp:
     }
 }
 
-/// op with a memory operand [base + index]; base is never rbp or r13.
-priv fn X64.rx(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, base: u32, index: u32, how: Rex) {
+/// op with a memory operand [base + index + disp]; base is never rbp
+/// or r13, whose no-displacement form means something else.
+priv fn X64.rx(mut a: X64, pre: u32, sf: Sf, op: u32, reg: u32, base: u32, index: u32, disp: u32, how: Rex) {
     a.pre(pre)
     a.rex(wbit(sf), reg, index, base, how)
     a.opc(op)
-    a.byte(((reg & 7) << 3) | 4)
+    let md: u32 = if disp == 0 { 0x00 } else if disp <= 127 { 0x40 } else { 0x80 }
+    a.byte(md | ((reg & 7) << 3) | 4)
     a.byte(((index & 7) << 3) | (base & 7))
+    if md == 0x40 {
+        a.byte(disp)
+    } else if md == 0x80 {
+        a.imm32(disp)
+    }
 }
 
 // ── General purpose ─────────────────────────────────────────────────────
@@ -1214,45 +1221,53 @@ priv fn X64.step(mut a: X64, pc: u64) { a.exit(wasm.JIT_STEP, pc) }
 
 // ── Memory ──────────────────────────────────────────────────────────────
 
-/// rax = effective address of an access of `size` bytes, bounds-checked.
+/// rax = the address of an access of `size` bytes, less its offset, with
+/// the access bounds-checked; returns the displacement left to the access.
 // The address is an i32: the 32-bit move zero-extends it.
-priv fn X64.ea(mut a: X64, addr: u32, off: u32, size: u32) {
+//   mov eax, addr; lea rcx, [rax + off + size]; cmp rcx, [len]; ja trap
+priv fn X64.ea(mut a: X64, addr: u32, off: u32, size: u32) -> u32 {
     let ra = a.src(addr, XT0)
     a.mov(.W, XT0, ra)
-    if off != 0 {
+    let end = off.to_u64() + size.to_u64()
+    let disp = if end < DISP_LIMIT { off } else { 0 }
+    if disp == 0 && off != 0 {
         a.mov_imm(XT1, off.to_u64())
         a.alu(ALU_ADD, .X, XT0, XT1)
     }
-    a.lea(XT1, XT0, size.to_i64())
+    a.lea(XT1, XT0, (disp + size).to_i64())
     a.cmp_mem(XT1, XCTX, ctx_at(CTX_MEM_LEN))
     a.jcc(CC_A, .Trap(wasm.JIT_MEMORY))
+    disp
 }
 
+/// Displacements are signed 32 bits.
+const DISP_LIMIT: u64 = 0x8000_0000
+
 priv fn X64.ld(mut a: X64, x: wasm.Ld, acc: Access, size: u32) {
-    a.ea(x.a, x.off, size)
+    let o = a.ea(x.a, x.off, size)
     let rd = a.dst(x.d)
     match acc {
-        .U8 => a.rx(NO_PRE, .W, 0x0fb6, rd, XMEM, XT0, .IfNeeded),
-        .S8W => a.rx(NO_PRE, .W, 0x0fbe, rd, XMEM, XT0, .IfNeeded),
-        .S8X => a.rx(NO_PRE, .X, 0x0fbe, rd, XMEM, XT0, .IfNeeded),
-        .U16 => a.rx(NO_PRE, .W, 0x0fb7, rd, XMEM, XT0, .IfNeeded),
-        .S16W => a.rx(NO_PRE, .W, 0x0fbf, rd, XMEM, XT0, .IfNeeded),
-        .S16X => a.rx(NO_PRE, .X, 0x0fbf, rd, XMEM, XT0, .IfNeeded),
-        .U32 => a.rx(NO_PRE, .W, 0x8b, rd, XMEM, XT0, .IfNeeded),
-        .S32X => a.rx(NO_PRE, .X, 0x63, rd, XMEM, XT0, .IfNeeded),
-        .U64 => a.rx(NO_PRE, .X, 0x8b, rd, XMEM, XT0, .IfNeeded),
+        .U8 => a.rx(NO_PRE, .W, 0x0fb6, rd, XMEM, XT0, o, .IfNeeded),
+        .S8W => a.rx(NO_PRE, .W, 0x0fbe, rd, XMEM, XT0, o, .IfNeeded),
+        .S8X => a.rx(NO_PRE, .X, 0x0fbe, rd, XMEM, XT0, o, .IfNeeded),
+        .U16 => a.rx(NO_PRE, .W, 0x0fb7, rd, XMEM, XT0, o, .IfNeeded),
+        .S16W => a.rx(NO_PRE, .W, 0x0fbf, rd, XMEM, XT0, o, .IfNeeded),
+        .S16X => a.rx(NO_PRE, .X, 0x0fbf, rd, XMEM, XT0, o, .IfNeeded),
+        .U32 => a.rx(NO_PRE, .W, 0x8b, rd, XMEM, XT0, o, .IfNeeded),
+        .S32X => a.rx(NO_PRE, .X, 0x63, rd, XMEM, XT0, o, .IfNeeded),
+        .U64 => a.rx(NO_PRE, .X, 0x8b, rd, XMEM, XT0, o, .IfNeeded),
     }
 }
 
 // A byte store from sil, dil or bpl needs a REX prefix.
 priv fn X64.st(mut a: X64, x: wasm.St, size: u32) {
-    a.ea(x.a, x.off, size)
+    let o = a.ea(x.a, x.off, size)
     let rv = a.src(x.v, XT1)
     match size {
-        1 => a.rx(NO_PRE, .W, 0x88, rv, XMEM, XT0, .Always),
-        2 => a.rx(P66, .W, 0x89, rv, XMEM, XT0, .IfNeeded),
-        4 => a.rx(NO_PRE, .W, 0x89, rv, XMEM, XT0, .IfNeeded),
-        _ => a.rx(NO_PRE, .X, 0x89, rv, XMEM, XT0, .IfNeeded),
+        1 => a.rx(NO_PRE, .W, 0x88, rv, XMEM, XT0, o, .Always),
+        2 => a.rx(P66, .W, 0x89, rv, XMEM, XT0, o, .IfNeeded),
+        4 => a.rx(NO_PRE, .W, 0x89, rv, XMEM, XT0, o, .IfNeeded),
+        _ => a.rx(NO_PRE, .X, 0x89, rv, XMEM, XT0, o, .IfNeeded),
     }
 }
 

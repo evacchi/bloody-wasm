@@ -93,6 +93,10 @@ priv struct Asm {
     stack: u32
     /// Registers the current op still reads: never evicted under it.
     busy: Vec<bool>
+    /// The registers `busy` marks, so `unpin` visits only those.
+    pinned: Vec<u64>
+    /// Home registers, so `home_of` visits only those.
+    homes_at: Vec<u64>
     /// Registers that hold one local for the whole function: see `Home`.
     home: Vec<bool>
     /// A temporary computing a home's new value in the other class, and
@@ -150,7 +154,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -1361,12 +1365,11 @@ priv fn Asm.evicts_first(a: Asm, i: u64, than: u64) -> bool {
 priv fn Asm.unpin(mut a: Asm) {
     a.settle()
     a.clock += 1
-    for i in 0..a.busy.len() {
-        if a.busy[i] {
-            a.used[i] = a.clock
-        }
+    for i in a.pinned {
+        a.used[i] = a.clock
         a.busy[i] = false
     }
+    a.pinned = []
 }
 
 /// The x register holding a slot's value, pinned for this op, loaded if
@@ -1394,7 +1397,7 @@ priv fn Asm.src(mut a: Asm, slot: u32, scratch: u32) -> u32 {
         a.fmov_from(.X, scratch, reg_of(i))
         return scratch
     }
-    a.busy[i] = true
+    a.pin(i)
     reg_of(i)
 }
 
@@ -1420,7 +1423,7 @@ priv fn Asm.fsrc(mut a: Asm, slot: u32, scratch: u32) -> u32 {
         a.fmov_to(.X, scratch, reg_of(i))
         return scratch
     }
-    a.busy[i] = true
+    a.pin(i)
     reg_of(i)
 }
 
@@ -1452,7 +1455,7 @@ priv fn Asm.dst_in(mut a: Asm, slot: u32, c: Class) -> u32 {
         .None => a.claim(slot, c),
     }
     a.dirty[i] = true
-    a.busy[i] = true
+    a.pin(i)
     reg_of(i)
 }
 
@@ -1635,7 +1638,7 @@ priv fn Asm.copy_slots(mut a: Asm, from: u32, to: u32, n: u32) {
             j
         }
         a.count(src, class_of(i))
-        a.busy[i] = true
+        a.pin(i)
         match class_of(i) {
             .Fp => a.fmov_d(a.fdst(to + k), reg_of(i)),
             .Gp => a.mov(.X, a.dst(to + k), reg_of(i)),
@@ -1837,9 +1840,19 @@ priv fn loop_depth(code: [wasm.Op], f: wasm.JitFunc) -> Vec<u32> {
         if to > pc {
             continue
         }
-        for k in to..pc + 1 {
-            d[k - f.entry] += 1
+
+        // A difference array: +1 at the loop head, -1 past the branch back.
+        // Summed below, each op gets the loops spanning it, in linear time.
+        // u32 wraps: a -1 entry is 0xffff_ffff until summed.
+        d[to - f.entry] = d[to - f.entry].wrapping_add(1)
+        if pc + 1 < f.end {
+            d[pc + 1 - f.entry] = d[pc + 1 - f.entry].wrapping_sub(1)
         }
+    }
+    let sum = 0u32
+    for i in 0..d.len() {
+        sum = sum.wrapping_add(d[i])
+        d[i] = sum
     }
     d
 }
@@ -1928,6 +1941,7 @@ priv fn Asm.set_homes(mut a: Asm, homes: [Home]) {
         }
         a.held[i] = h.slot
         a.home[i] = true
+        a.homes_at.push(i)
     }
 }
 
@@ -1958,19 +1972,28 @@ priv fn Asm.count(mut a: Asm, slot: u32, c: Class) {
 }
 
 priv fn Asm.home_of(a: Asm, slot: u32) -> Option<u64> {
-    for i in 0..a.held.len() {
-        if a.home[i] && a.held[i] == slot {
+    for i in a.homes_at {
+        if a.held[i] == slot {
             return .Some(i)
         }
     }
     .None
 }
 
+// Marks a register read by the current op: not evicted until `unpin`.
+priv fn Asm.pin(mut a: Asm, i: u64) {
+    if a.busy[i] {
+        return
+    }
+    a.busy[i] = true
+    a.pinned.push(i)
+}
+
 // The register for a home's new value: the home itself, or a temporary of
 // class `c` that `settle` moves into it after the op.
 priv fn Asm.home_dst(mut a: Asm, h: u64, c: Class) -> u32 {
     if class_of(h) == c {
-        a.busy[h] = true
+        a.pin(h)
         return reg_of(h)
     }
     let t = a.free_reg(c) ?? {
@@ -1983,7 +2006,7 @@ priv fn Asm.home_dst(mut a: Asm, h: u64, c: Class) -> u32 {
     a.drop_const(a.held[t])
     a.held[t] = NO_SLOT
     a.dirty[t] = false
-    a.busy[t] = true
+    a.pin(t)
     a.pending = t
     a.pend_home = h
     reg_of(t)

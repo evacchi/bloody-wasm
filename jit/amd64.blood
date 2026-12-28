@@ -135,6 +135,10 @@ priv struct X64 {
     stack: u32
     /// Registers the current op still reads.
     busy: Vec<bool>
+    /// The registers `busy` marks, so `unpin` visits only those.
+    pinned: Vec<u64>
+    /// Home registers, so `home_of` visits only those.
+    homes_at: Vec<u64>
     /// Registers holding one local for the whole function: see arm64.blood.
     home: Vec<bool>
     /// A temporary computing a home's value in the other class, and that
@@ -169,7 +173,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -1027,12 +1031,11 @@ priv fn X64.next_read(mut a: X64, slot: u64) -> u64 {
 priv fn X64.unpin(mut a: X64) {
     a.settle()
     a.clock += 1
-    for i in 0..a.busy.len() {
-        if a.busy[i] {
-            a.used[i] = a.clock
-        }
+    for i in a.pinned {
+        a.used[i] = a.clock
         a.busy[i] = false
     }
+    a.pinned = []
 }
 
 /// The general register holding a slot, pinned for this op, loaded if
@@ -1058,7 +1061,7 @@ priv fn X64.src(mut a: X64, slot: u32, scratch: u32) -> u32 {
         a.popped(slot)
         return scratch
     }
-    a.busy[i] = true
+    a.pin(i)
     a.popped(slot)
     xreg(i)
 }
@@ -1084,7 +1087,7 @@ priv fn X64.fsrc(mut a: X64, slot: u32, scratch: u32) -> u32 {
         a.to_xmm(.X, scratch, xreg(i))
         return scratch
     }
-    a.busy[i] = true
+    a.pin(i)
     xreg(i)
 }
 
@@ -1113,7 +1116,7 @@ priv fn X64.dst_in(mut a: X64, slot: u32, c: Class, sf: Sf) -> u32 {
         .None => a.claim(slot, c),
     }
     a.dirty[i] = true
-    a.busy[i] = true
+    a.pin(i)
     a.half[i] = c == .Fp && sf == .W
     xreg(i)
 }
@@ -1226,7 +1229,7 @@ priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
             j
         }
         a.count(src, xclass(i))
-        a.busy[i] = true
+        a.pin(i)
         if xclass(i) == .Fp {
             let wide: Sf = if a.half[i] { .W } else { .X }
             a.movaps(a.fdst(to + k, wide), xreg(i))
@@ -1395,6 +1398,7 @@ priv fn X64.set_homes(mut a: X64, homes: [Home]) {
         }
         a.held[i] = h.slot
         a.home[i] = true
+        a.homes_at.push(i)
     }
 }
 
@@ -1425,17 +1429,26 @@ priv fn X64.count(mut a: X64, slot: u32, c: Class) {
 }
 
 priv fn X64.home_of(a: X64, slot: u32) -> Option<u64> {
-    for i in 0..a.held.len() {
-        if a.home[i] && a.held[i] == slot {
+    for i in a.homes_at {
+        if a.held[i] == slot {
             return .Some(i)
         }
     }
     .None
 }
 
+// Marks a register read by the current op: not evicted until `unpin`.
+priv fn X64.pin(mut a: X64, i: u64) {
+    if a.busy[i] {
+        return
+    }
+    a.busy[i] = true
+    a.pinned.push(i)
+}
+
 priv fn X64.home_dst(mut a: X64, h: u64, c: Class, sf: Sf) -> u32 {
     if xclass(h) == c {
-        a.busy[h] = true
+        a.pin(h)
         a.half[h] = c == .Fp && sf == .W
         return xreg(h)
     }
@@ -1449,7 +1462,7 @@ priv fn X64.home_dst(mut a: X64, h: u64, c: Class, sf: Sf) -> u32 {
     a.drop_const(a.held[t])
     a.held[t] = NO_SLOT
     a.dirty[t] = false
-    a.busy[t] = true
+    a.pin(t)
     a.half[t] = c == .Fp && sf == .W
     a.pending = t
     a.pend_home = h

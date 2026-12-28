@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798482725735,
+  "lastUpdate": 1798482851954,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -1082,6 +1082,126 @@ window.BENCHMARK_DATA = {
             "value": 4.057,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 4.1, 4.1, 4.1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "0839493b6c0efbc99c71030d71d62f371fbd639b",
+          "message": "Fold memory offsets into loads and stores\n\narm64 pins the memory end instead of its length: one add with uxtw\nforms base + address, and the offset rides in the access's immediate.\nx86-64 uses a [r12 + rax + disp32] operand. Both drop the separate\noffset add.",
+          "timestamp": "2026-12-28T19:24:15+01:00",
+          "tree_id": "f0892bf4e23c663aed556432d3d4420f4b947f7a",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/0839493b6c0efbc99c71030d71d62f371fbd639b"
+        },
+        "date": 1798482850240,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 328.177,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 328.1, 328.2, 328.6"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 688.6,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 688.4, 688.6, 688.6"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 7385.571,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 7384.9, 7385.6, 7385.9"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1770.006,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1769.5, 1770.0, 1770.5"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 5.289,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5.3, 5.3, 5.3"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1607.957,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1607.9, 1608.0, 1608.5"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 17.691,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 17.7, 17.7, 17.7"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 395.585,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 395.4, 395.6, 395.6"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 19.416,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 19.4, 19.4, 19.4"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 1254.499,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1253.9, 1254.5, 1256.3"
+          },
+          {
+            "name": "shootout-random",
+            "value": 161.542,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 161.5, 161.5, 161.6"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 9054.894,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 9053.9, 9054.9, 9055.1"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 1678.861,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1678.5, 1678.9, 1679.4"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 70.827,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 70.8, 70.8, 70.9"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 2.805,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.8, 2.8, 2.8"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 3.882,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3.9, 3.9, 3.9"
           }
         ]
       }

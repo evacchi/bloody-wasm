@@ -85,7 +85,13 @@ const SSE_ADD: u32 = 0x0f58
 const SSE_MUL: u32 = 0x0f59
 const SSE_CVT: u32 = 0x0f5a
 const SSE_SUB: u32 = 0x0f5c
+const SSE_MIN: u32 = 0x0f5d
 const SSE_DIV: u32 = 0x0f5e
+const SSE_MAX: u32 = 0x0f5f
+
+// Packed bitwise ops (no prefix).
+const PS_AND: u32 = 0x0f54
+const PS_OR: u32 = 0x0f56
 
 // roundss/roundsd modes.
 const ROUND_NEAREST: u32 = 0
@@ -711,7 +717,7 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .I64Extend16S(x) => a.extend(x, .X, 16),
         .I64Extend32S(x) => a.extend(x, .X, 32),
 
-        // f32. min and max differ from minss/maxss on NaN and zeros: stepped.
+        // f32.
         .F32Eq(x) => a.fcmp_op(.W, x, .Eq),
         .F32Ne(x) => a.fcmp_op(.W, x, .Ne),
         .F32Lt(x) => a.fcmp_op(.W, x, .Lt),
@@ -729,6 +735,8 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .F32Sub(x) => a.fbin(SSE_SUB, .W, x, .Sub),
         .F32Mul(x) => a.fbin(SSE_MUL, .W, x, .Add),
         .F32Div(x) => a.fbin(SSE_DIV, .W, x, .Sub),
+        .F32Min(x) => a.fminmax(SSE_MIN, .W, x),
+        .F32Max(x) => a.fminmax(SSE_MAX, .W, x),
         .F32Copysign(x) => a.copysign(.W, x),
 
         // f64.
@@ -749,6 +757,8 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .F64Sub(x) => a.fbin(SSE_SUB, .X, x, .Sub),
         .F64Mul(x) => a.fbin(SSE_MUL, .X, x, .Add),
         .F64Div(x) => a.fbin(SSE_DIV, .X, x, .Sub),
+        .F64Min(x) => a.fminmax(SSE_MIN, .X, x),
+        .F64Max(x) => a.fminmax(SSE_MAX, .X, x),
         .F64Copysign(x) => a.copysign(.X, x),
 
         // Float conversions.
@@ -1473,6 +1483,37 @@ priv fn X64.fbin(mut a: X64, op: u32, sf: Sf, x: wasm.Bin, k: IntOp) {
     }
     a.movaps(rd, ra)
     a.sse(p, op, rd, rb)
+}
+
+// Wasm min/max in xmm15: NaN if either is NaN; on equal operands, or/and
+// the bits so min(-0, +0) = -0 and max(-0, +0) = +0. minss/maxss alone
+// return the second operand in both cases.
+priv fn X64.fminmax(mut a: X64, op: u32, sf: Sf, x: wasm.Bin) {
+    let ra = a.fsrc(x.a, XV0)
+    let rb = a.fsrc(x.b, XV1)
+    let rd = a.fdst(x.d, sf)
+    let p = fpre(sf)
+    let eq = if op == SSE_MIN { PS_OR } else { PS_AND }
+
+    // Ordered and unequal, unordered, or equal.
+    a.movaps(XV2, ra)
+    a.ucomi(sf, XV2, rb)
+    let ne = a.jcc_ahead(CC_NE)
+    let nan = a.jcc_ahead(CC_P)
+    a.sse(NO_PRE, eq, XV2, rb)
+    let eq_done = a.jmp_ahead()
+
+    // a + b yields a NaN when either is one.
+    a.bind(nan)
+    a.sse(p, SSE_ADD, XV2, rb)
+    let nan_done = a.jmp_ahead()
+
+    a.bind(ne)
+    a.sse(p, op, XV2, rb)
+
+    a.bind(eq_done)
+    a.bind(nan_done)
+    a.movaps(rd, XV2)
 }
 
 priv fn X64.fun(mut a: X64, op: u32, sf: Sf, x: wasm.Un) {

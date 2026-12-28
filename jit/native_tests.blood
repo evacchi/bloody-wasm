@@ -141,3 +141,56 @@ test "ops the backend lacks exit for one interpreter step" {
         assert s[0] == 7
     }
 }
+
+// Binary op `mk` with a constant right operand, natively vs `want`.
+priv fn folded(mk: fn(wasm.Bin) -> wasm.Op, want: fn(u64, u64) -> u64, a: u64, b: u64) -> bool needs { Rt } {
+    let code: Vec<wasm.Op> = [
+        .Const { d: 1, v: b },
+        mk(wasm.Bin { d: 0, a: 0, b: 1 }),
+        .Return { from: 0, n: 1 },
+    ]
+    let e = compile(code, [func(0, 0, code.len(), 1, 1, 2)])
+    let s = frame([a])
+    let mem: Vec<u8> = []
+    let shadow: Vec<u64> = [0, 0, 0, 0]
+    let ctx: Vec<u64> = []
+    start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK && s[0] == want(a, b)
+}
+
+test "constant operands fold into immediates" {
+    provide { Rt } {
+        if Rt.supported() == 0 {
+            return
+        }
+        let i32s: [u64] = [0, 1, 7, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1234_5678]
+        let i64s: [u64] = [0, 1, 7, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, 0x1234_5678_9abc_def0]
+        let ks: [u64] = [0, 1, 3, 31, 32, 33, 63, 64, 4095, 4096, 0xffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_f001]
+        for a in i32s {
+            for k in ks {
+                let b = k & 0xffff_ffff
+                assert folded(|x| .I32Add(x), wasm.i32_add, a, b)
+                assert folded(|x| .I32Sub(x), wasm.i32_sub, a, b)
+                assert folded(|x| .I32Shl(x), wasm.i32_shl, a, b)
+                assert folded(|x| .I32ShrS(x), wasm.i32_shr_s, a, b)
+                assert folded(|x| .I32ShrU(x), wasm.i32_shr_u, a, b)
+                assert folded(|x| .I32Rotl(x), wasm.i32_rotl, a, b)
+                assert folded(|x| .I32Rotr(x), wasm.i32_rotr, a, b)
+                assert folded(|x| .I32LtS(x), wasm.i32_lt_s, a, b)
+                assert folded(|x| .I32Eq(x), wasm.i32_eq, a, b)
+            }
+        }
+        for a in i64s {
+            for b in ks {
+                assert folded(|x| .I64Add(x), wasm.i64_add, a, b)
+                assert folded(|x| .I64Sub(x), wasm.i64_sub, a, b)
+                assert folded(|x| .I64Shl(x), wasm.i64_shl, a, b)
+                assert folded(|x| .I64ShrS(x), wasm.i64_shr_s, a, b)
+                assert folded(|x| .I64ShrU(x), wasm.i64_shr_u, a, b)
+                assert folded(|x| .I64Rotl(x), wasm.i64_rotl, a, b)
+                assert folded(|x| .I64Rotr(x), wasm.i64_rotr, a, b)
+                assert folded(|x| .I64GtU(x), wasm.i64_gt_u, a, b)
+                assert folded(|x| .I64Ne(x), wasm.i64_ne, a, b)
+            }
+        }
+    }
+}

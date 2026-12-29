@@ -638,6 +638,8 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             return 3
         }
         .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
+        .VUn { op, d, a: x } => a.vun(pc, op, d, x),
+        .VBitselect { d, a: x, b, c } => a.vbitselect(d, x, b, c),
         .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
         .VStore(x) => a.vstore(x),
 
@@ -2492,41 +2494,294 @@ priv fn X64.vsrc(mut a: X64, slot: u32, q: u32) {
 priv fn X64.vdst(mut a: X64, slot: u32, q: u32) {
     let lo = a.fdst(slot, .X)
     a.sse(PF3, MOVQ_XMM, lo, q)
+    // One home in the other class at a time: see `home_dst`.
+    a.settle()
     let hi = a.fdst(slot + 1, .X)
     a.sse(P66, PSHUFD, hi, q)
     a.byte(HIGH_TO_LOW)
 }
 
-/// The SSE2 op (after 66) computing `op` as q0 = q0 op q1, if it is one.
-priv fn sse_of(op: u32) -> Option<u32> {
+// ── SIMD: encodings ──
+//
+// Packed-integer ops come after 66; 0f38xx and 0f3axx take three bytes.
+
+const X_PUNPCKLBW: u32 = 0x0f60
+const X_PUNPCKLWD: u32 = 0x0f61
+const X_PACKSSWB: u32 = 0x0f63
+const X_PCMPGTB: u32 = 0x0f64
+const X_PCMPGTW: u32 = 0x0f65
+const X_PCMPGTD: u32 = 0x0f66
+const X_PACKUSWB: u32 = 0x0f67
+const X_PUNPCKHBW: u32 = 0x0f68
+const X_PUNPCKHWD: u32 = 0x0f69
+const X_PACKSSDW: u32 = 0x0f6b
+const X_PCMPEQB: u32 = 0x0f74
+const X_PCMPEQW: u32 = 0x0f75
+const X_PCMPEQD: u32 = 0x0f76
+const X_PADDQ: u32 = 0x0fd4
+const X_PMULLW: u32 = 0x0fd5
+const X_PSUBUSB: u32 = 0x0fd8
+const X_PSUBUSW: u32 = 0x0fd9
+const X_PMINUB: u32 = 0x0fda
+const X_PAND: u32 = 0x0fdb
+const X_PADDUSB: u32 = 0x0fdc
+const X_PADDUSW: u32 = 0x0fdd
+const X_PMAXUB: u32 = 0x0fde
+const X_PANDN: u32 = 0x0fdf
+const X_PAVGB: u32 = 0x0fe0
+const X_PAVGW: u32 = 0x0fe3
+const X_PSUBSB: u32 = 0x0fe8
+const X_PSUBSW: u32 = 0x0fe9
+const X_PMINSW: u32 = 0x0fea
+const X_POR: u32 = 0x0feb
+const X_PADDSB: u32 = 0x0fec
+const X_PADDSW: u32 = 0x0fed
+const X_PMAXSW: u32 = 0x0fee
+const X_PXOR: u32 = 0x0fef
+const X_PMULUDQ: u32 = 0x0ff4
+const X_PSUBB: u32 = 0x0ff8
+const X_PSUBW: u32 = 0x0ff9
+const X_PSUBD: u32 = 0x0ffa
+const X_PSUBQ: u32 = 0x0ffb
+const X_PADDB: u32 = 0x0ffc
+const X_PADDW: u32 = 0x0ffd
+const X_PADDD: u32 = 0x0ffe
+const X_PSHUFB: u32 = 0x0f3800
+const X_PMULHRSW: u32 = 0x0f380b
+const X_PABSB: u32 = 0x0f381c
+const X_PABSW: u32 = 0x0f381d
+const X_PABSD: u32 = 0x0f381e
+const X_PCMPEQQ: u32 = 0x0f3829
+const X_PMINSB: u32 = 0x0f3838
+const X_PMINSD: u32 = 0x0f3839
+const X_PMINUW: u32 = 0x0f383a
+const X_PMINUD: u32 = 0x0f383b
+const X_PMAXSB: u32 = 0x0f383c
+const X_PMAXSD: u32 = 0x0f383d
+const X_PMAXUW: u32 = 0x0f383e
+const X_PMAXUD: u32 = 0x0f383f
+const X_PMULLD: u32 = 0x0f3840
+
+/// Shifts by an immediate (after 66): groups by lane width, then /ext.
+const X_SHIFT_W: u32 = 0x0f71
+const X_SHIFT_D: u32 = 0x0f72
+const X_SHIFT_Q: u32 = 0x0f73
+const X_EXT_SRL: u32 = 2
+const X_EXT_SRA: u32 = 4
+const X_EXT_SLL: u32 = 6
+
+/// pshufd orders: each quadword's high dword twice; dwords swapped in
+/// each quadword.
+const X_ODD_DWORDS: u32 = 0xf5
+const X_SWAP_DWORDS: u32 = 0xb1
+
+const X_DWORD_BITS: u32 = 32
+const X_SIGN_SHIFT: u32 = 31
+
+// ── SIMD: lowering ──
+
+/// The operands' order in xmm0, xmm1: `Swap` puts the second first.
+@derive(Copy, Eq)
+priv enum XOrder {
+    Keep
+    Swap
+}
+
+/// How a binary vector op lowers.
+@derive(Copy)
+priv enum XBin {
+    /// One instruction: xmm0 = xmm0 op xmm1.
+    One { pre: u32, enc: u32, order: XOrder }
+    I64Mul
+    Step
+}
+
+priv fn xone(enc: u32) -> XBin { .One { pre: P66, enc, order: .Keep } }
+
+priv fn xbin_of(op: u32) -> XBin {
     match op {
-        wasm.V128_AND => .Some(0x0fdb),
-        wasm.V128_OR => .Some(0x0feb),
-        wasm.V128_XOR => .Some(0x0fef),
-        wasm.I8X16_ADD => .Some(0x0ffc),
-        wasm.I16X8_ADD => .Some(0x0ffd),
-        wasm.I32X4_ADD => .Some(0x0ffe),
-        wasm.I64X2_ADD => .Some(0x0fd4),
-        wasm.I8X16_SUB => .Some(0x0ff8),
-        wasm.I16X8_SUB => .Some(0x0ff9),
-        wasm.I32X4_SUB => .Some(0x0ffa),
-        wasm.I64X2_SUB => .Some(0x0ffb),
-        _ => .None,
+        wasm.V128_AND => xone(X_PAND),
+        wasm.V128_OR => xone(X_POR),
+        wasm.V128_XOR => xone(X_PXOR),
+        // pandn computes ~xmm0 & xmm1: b goes first.
+        wasm.V128_ANDNOT => .One { pre: P66, enc: X_PANDN, order: .Swap },
+
+        wasm.I8X16_ADD => xone(X_PADDB),
+        wasm.I16X8_ADD => xone(X_PADDW),
+        wasm.I32X4_ADD => xone(X_PADDD),
+        wasm.I64X2_ADD => xone(X_PADDQ),
+        wasm.I8X16_SUB => xone(X_PSUBB),
+        wasm.I16X8_SUB => xone(X_PSUBW),
+        wasm.I32X4_SUB => xone(X_PSUBD),
+        wasm.I64X2_SUB => xone(X_PSUBQ),
+        wasm.I8X16_ADD_SAT_S => xone(X_PADDSB),
+        wasm.I8X16_ADD_SAT_U => xone(X_PADDUSB),
+        wasm.I8X16_SUB_SAT_S => xone(X_PSUBSB),
+        wasm.I8X16_SUB_SAT_U => xone(X_PSUBUSB),
+        wasm.I16X8_ADD_SAT_S => xone(X_PADDSW),
+        wasm.I16X8_ADD_SAT_U => xone(X_PADDUSW),
+        wasm.I16X8_SUB_SAT_S => xone(X_PSUBSW),
+        wasm.I16X8_SUB_SAT_U => xone(X_PSUBUSW),
+        wasm.I8X16_MIN_S => xone(X_PMINSB),
+        wasm.I8X16_MIN_U => xone(X_PMINUB),
+        wasm.I8X16_MAX_S => xone(X_PMAXSB),
+        wasm.I8X16_MAX_U => xone(X_PMAXUB),
+        wasm.I16X8_MIN_S => xone(X_PMINSW),
+        wasm.I16X8_MIN_U => xone(X_PMINUW),
+        wasm.I16X8_MAX_S => xone(X_PMAXSW),
+        wasm.I16X8_MAX_U => xone(X_PMAXUW),
+        wasm.I32X4_MIN_S => xone(X_PMINSD),
+        wasm.I32X4_MIN_U => xone(X_PMINUD),
+        wasm.I32X4_MAX_S => xone(X_PMAXSD),
+        wasm.I32X4_MAX_U => xone(X_PMAXUD),
+        wasm.I8X16_AVGR_U => xone(X_PAVGB),
+        wasm.I16X8_AVGR_U => xone(X_PAVGW),
+        wasm.I16X8_MUL => xone(X_PMULLW),
+        wasm.I32X4_MUL => xone(X_PMULLD),
+        wasm.I64X2_MUL => .I64Mul,
+        _ => .Step,
     }
 }
 
 priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
-    let enc = match sse_of(op) {
-        .Some(e) => e,
-        .None => {
-            a.step(pc)
-            return
+    let k = xbin_of(op)
+    if k is .Step {
+        a.step(pc)
+        return
+    }
+    let swap = k is .One { order: .Swap, .. }
+    a.vsrc(if swap { y } else { x }, XQ0)
+    a.vsrc(if swap { x } else { y }, XQ1)
+    let r = match k {
+        .One { pre, enc, .. } => {
+            a.sse(pre, enc, XQ0, XQ1)
+            XQ0
         }
+        .I64Mul => a.vmul64(),
+        .Step => XQ0,
+    }
+    a.vdst(d, r)
+}
+
+// No pmullq before AVX-512. Per lane, with 32-bit halves a = a1:a0 and
+// b = b1:b0, a * b = a0 * b0 + ((a0 * b1 + a1 * b0) << 32):
+//   xmm15 = pshufd b, 0xb1; pmulld xmm15, a     cross products, 32 bits
+//   pmuludq a, b                                 a0 * b0, 64 bits
+//   b = xmm15; psrlq b, 32; paddd xmm15, b       their sum, low dword
+//   psllq xmm15, 32; paddq a, xmm15
+priv fn X64.vmul64(mut a: X64) -> u32 {
+    a.sse(P66, PSHUFD, XQ_HIGH, XQ1)
+    a.byte(X_SWAP_DWORDS)
+    a.sse(P66, X_PMULLD, XQ_HIGH, XQ0)
+    a.sse(P66, X_PMULUDQ, XQ0, XQ1)
+    a.movaps(XQ1, XQ_HIGH)
+    a.vshift_by(X_SHIFT_Q, X_EXT_SRL, XQ1, X_DWORD_BITS)
+    a.sse(P66, X_PADDD, XQ_HIGH, XQ1)
+    a.vshift_by(X_SHIFT_Q, X_EXT_SLL, XQ_HIGH, X_DWORD_BITS)
+    a.sse(P66, X_PADDQ, XQ0, XQ_HIGH)
+    XQ0
+}
+
+/// How a unary vector op lowers.
+@derive(Copy)
+priv enum XUn {
+    /// One instruction: xmm0 = op xmm0.
+    One { pre: u32, enc: u32 }
+    Not
+    /// 0 - x, with this subtraction.
+    Neg(u32)
+    I64Abs
+    Step
+}
+
+priv fn xun_of(op: u32) -> XUn {
+    match op {
+        wasm.V128_NOT => .Not,
+        wasm.I8X16_ABS => .One { pre: P66, enc: X_PABSB },
+        wasm.I16X8_ABS => .One { pre: P66, enc: X_PABSW },
+        wasm.I32X4_ABS => .One { pre: P66, enc: X_PABSD },
+        wasm.I64X2_ABS => .I64Abs,
+        wasm.I8X16_NEG => .Neg(X_PSUBB),
+        wasm.I16X8_NEG => .Neg(X_PSUBW),
+        wasm.I32X4_NEG => .Neg(X_PSUBD),
+        wasm.I64X2_NEG => .Neg(X_PSUBQ),
+        _ => .Step,
+    }
+}
+
+priv fn X64.vun(mut a: X64, pc: u64, op: u32, d: u32, x: u32) {
+    let k = xun_of(op)
+    if k is .Step {
+        a.step(pc)
+        return
     }
     a.vsrc(x, XQ0)
+    let r = match k {
+        .One { pre, enc } => {
+            a.sse(pre, enc, XQ0, XQ0)
+            XQ0
+        }
+        .Not => {
+            a.vnot(XQ0)
+            XQ0
+        }
+        .Neg(sub) => {
+            a.sse(P66, X_PXOR, XQ1, XQ1)
+            a.sse(P66, sub, XQ1, XQ0)
+            XQ1
+        }
+        .I64Abs => a.vabs64(),
+        .Step => XQ0,
+    }
+    a.vdst(d, r)
+}
+
+// No pabsq before AVX-512: m = each lane's sign spread, |x| = (x ^ m) - m.
+//   pshufd xmm15, x, 0xf5; psrad xmm15, 31; pxor x, xmm15; psubq x, xmm15
+priv fn X64.vabs64(mut a: X64) -> u32 {
+    a.sse(P66, PSHUFD, XQ_HIGH, XQ0)
+    a.byte(X_ODD_DWORDS)
+    a.vshift_by(X_SHIFT_D, X_EXT_SRA, XQ_HIGH, X_SIGN_SHIFT)
+    a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
+    a.sse(P66, X_PSUBQ, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// a & c | b & ~c is ((a ^ b) & c) ^ b. The mask needs a third register:
+// the operands already gathered free theirs, then one is borrowed.
+priv fn X64.vbitselect(mut a: X64, d: u32, x: u32, y: u32, c: u32) {
+    a.vsrc(x, XQ0)
     a.vsrc(y, XQ1)
-    a.sse(P66, enc, XQ0, XQ1)
+    a.unpin()
+    let t = a.vtemp()
+    a.vsrc(c, t)
+    a.sse(P66, X_PXOR, XQ0, XQ1)
+    a.sse(P66, X_PAND, XQ0, t)
+    a.sse(P66, X_PXOR, XQ0, XQ1)
+    a.unpin()
     a.vdst(d, XQ0)
+}
+
+// ── SIMD: helpers ──
+
+/// A float cache register as scratch for this op: its value is written
+/// back if needed, then it is pinned empty.
+priv fn X64.vtemp(mut a: X64) -> u32 {
+    let i = a.claim(NO_SLOT, .Fp)
+    a.pin(i)
+    xreg(i)
+}
+
+/// op q, n: a shift by an immediate.
+priv fn X64.vshift_by(mut a: X64, group: u32, ext: u32, q: u32, n: u32) {
+    a.rr(P66, .W, group, ext, q, .IfNeeded)
+    a.byte(n)
+}
+
+/// q = ~q, through xmm15.
+priv fn X64.vnot(mut a: X64, q: u32) {
+    a.sse(P66, X_PCMPEQD, XQ_HIGH, XQ_HIGH)
+    a.sse(P66, X_PXOR, q, XQ_HIGH)
 }
 
 priv fn X64.vload(mut a: X64, pc: u64, op: u32, d: u32, x: u32, off: u32) {

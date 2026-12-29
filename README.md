@@ -14,7 +14,7 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 
 - **Wasm 2.0, SIMD included:** every spec test in binary format passes.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles, unless a branch is out of arm64 range: integer, float, memory and control ops run natively; for other ops, host calls and `call_indirect`, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
+- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles. Integer, float, SIMD, memory and control ops run natively, as do calls and `call_indirect` through table 0; for table and reference ops, `memory.init`, `data.drop`, `memory.grow` and host calls, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
 
 ## How it works
 
@@ -49,7 +49,7 @@ Each layer only talks to the one below it:
 
 | Package | What | Needs |
 |---|---|---|
-| `wasm` | Decoder, validator, compiler, store, interpreter | nothing from the host |
+| `wasm` | Decoder, validator, compiler, store, interpreter, `Alloc` | nothing from the host |
 | `jit` | arm64 and x86-64 backends: provide `wasm.Jit` | FFI (`rt.c`) |
 | `vfs` | Namespace, ramfs, console, binds | `Stdio` |
 | `hostfs` | Host directories, confined to their root | `Fs`, FFI |
@@ -62,6 +62,8 @@ Code that keeps files in memory needs no FFI: only `hostfs` touches the host fil
 
 `wasm.Jit` defaults to `Jit.None`: nothing compiles. The CLI, `wasmbench` and `spectest` provide `jit.Native`.
 
+Linear memories are allocated, grown and accessed through `wasm.Alloc`. Its default, `Alloc.Owned`, gives a memory just its length, so growing may move it. `jit.Heap` takes each memory's max (4 GiB without one) zeroed up front: address space only, as pages are committed when touched. Growing then neither moves nor copies.
+
 ### The register IR
 
 Every Wasm value lives in a 64-bit frame slot: `[params | locals | operand stack]`. Validation assigns each stack position a fixed slot, so `i32.add` becomes `Bin{d, a, b}` over slots, with no pushes or pops. Calls overlap frames: the callee's frame starts at the caller's argument slots.
@@ -72,7 +74,7 @@ At instantiation, a module's ops are copied into the store's code array and patc
 
 `jit.Native` turns each op into a hand-encoded arm64 or x86-64 template, copy-and-patch style: slot offsets and branch targets are holes. No object files. Native frames use the interpreter's slot layout, so the interpreter can run any single op of a native frame.
 
-Pinned registers: x19 frame, x20 memory base, x21 memory length, x22 globals, x23 slot limit, x24 call depth left, x25 shadow-stack top, x26 exit address, x27 context.
+Pinned registers on arm64: x19 frame, x20 memory base, x21 memory end, x24 call depth left, x25 shadow-stack top, x26 exit address, x27 context; v8–v15 are SIMD scratch. On x86-64: rbx frame, r12 memory base, r14 shadow-stack top, r15 context; SIMD uses SSE4.1 at most. Everything else (memory length, globals, tables) is read from the context.
 
 Return addresses live in a shadow stack Blood owns, not on the hardware stack. Native code can exit at any op and resume, as in wazero's compiler.
 
@@ -84,7 +86,7 @@ Return addresses live in a shadow stack Blood owns, not on the hardware stack. N
                                              call; or a native entry to branch to
 ```
 
-`JIT_STEP` covers ops the backend lacks: SIMD, tables, bulk memory, `memory.grow` and others. Native calls within an instance are direct branches.
+`JIT_STEP` covers ops the backend lacks: tables, references, `memory.init`, `data.drop` and `memory.grow`. Native calls within an instance are direct branches; on arm64, callees beyond branch range go through veneers.
 
 ## Build
 
@@ -118,7 +120,7 @@ out/spectest                    # the whole Wasm 2.0 spec suite, with the JIT
 out/spectest --interp           # the same, interpreter only
 ```
 
-The spec suite in `testdata/spectest` comes from [wazero](https://github.com/wazero/wazero).
+`spectest` runs `testdata/spectest/v2`, the spec suite from [wazero](https://github.com/wazero/wazero), and `testdata/spectest/cases`: wazero's regression, engine and end-to-end cases (`tests/cases/SOURCE`), and SIMD lanes checked against a Python oracle (`tests/cases/simd_*.py`). Rebuild the cases with `tests/cases/build.sh`; it needs `wast2json`.
 
 The Go, TinyGo and Zig standard-library tests, set up as in wazero's stdlibs suite, run nightly on CI. Building them needs the three toolchains:
 
@@ -136,13 +138,19 @@ blood build wasmbench.main --release -o out/wasmbench
 bench/run.sh 3 0                # iterations, warmup; writes results/
 ```
 
-CI runs them on x86-64 and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
+CI runs them on x86-64 and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`, one history per runner CPU model: runners of one label differ up to 2x.
 
 Kernels alone mislead: to judge a change, compare two builds over 88 full [Sightglass](https://github.com/bytecodealliance/sightglass) programs (bz2, regex, sqlite3, SpiderMonkey, libsodium, ...). Runs alternate between the builds; programs too noisy to judge are flagged and left out of the geometric mean.
 
 ```sh
 bench/sightglass.sh                                     # fetches into out/sightglass
 bench/compare.sh out/wasmbench-before out/wasmbench 5   # A, B, runs each
+```
+
+Host calls have their own corpus: `bench/hostcalls` (identity, arithmetic, `call_indirect` to an import, mixed with memory and global traffic, guest memory written by the host, `memory.grow`). `wasmbench` provides their `bench` host functions; each program checks its own result.
+
+```sh
+CORPUS=bench/hostcalls bench/compare.sh out/wasmbench-before out/wasmbench 9
 ```
 
 ## License

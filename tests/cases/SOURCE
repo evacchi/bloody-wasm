@@ -2,7 +2,9 @@ wazero_*.wast: ported from wazero 403749ff39e0dfbbee107d16f784595c16dfcae2
 (https://github.com/wazero/wazero, Apache-2.0):
   wazero_<pr>.wast    internal/integration_test/fuzzcases
   wazero_e2e_*.wast   internal/engine/wazevo (e2e_test.go, testcases)
-Module text is wasm2wat of wazero's binaries; export fields were added
+  wazero_engine_*.wast internal/integration_test/engine
+Module text is wazero's .wat or wasm2wat of its binaries; exports were added
 where a test inspected globals or memory. Expected values come from
 wazero's tests, or from running wazero where a test only checked for
 no error or for interpreter/compiler agreement.
+failing/ holds ported cases bloody-wasm fails; build.sh skips them.

@@ -1,0 +1,15 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_four_gib_memory.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$local", "filename": "wazero_engine_four_gib_memory.0.wasm"}, 
+  {"type": "assert_return", "line": 9, "action": {"type": "invoke", "module": "$local", "field": "size", "args": []}, "expected": [{"type": "i32", "value": "65536"}]}, 
+  {"type": "assert_return", "line": 10, "action": {"type": "invoke", "module": "$local", "field": "store_load8", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "90"}]}, "expected": [{"type": "i32", "value": "90"}]}, 
+  {"type": "assert_return", "line": 11, "action": {"type": "invoke", "module": "$local", "field": "store_load8", "args": [{"type": "i32", "value": "2147483648"}, {"type": "i32", "value": "90"}]}, "expected": [{"type": "i32", "value": "90"}]}, 
+  {"type": "assert_return", "line": 12, "action": {"type": "invoke", "module": "$local", "field": "store_load8", "args": [{"type": "i32", "value": "4294967295"}, {"type": "i32", "value": "90"}]}, "expected": [{"type": "i32", "value": "90"}]}, 
+  {"type": "assert_return", "line": 13, "action": {"type": "invoke", "module": "$local", "field": "fill", "args": [{"type": "i32", "value": "4294967280"}, {"type": "i32", "value": "7"}, {"type": "i32", "value": "16"}]}, "expected": []}, 
+  {"type": "assert_return", "line": 14, "action": {"type": "invoke", "module": "$local", "field": "load32", "args": [{"type": "i32", "value": "4294967292"}]}, "expected": [{"type": "i32", "value": "117901063"}]}, 
+  {"type": "assert_return", "line": 15, "action": {"type": "invoke", "module": "$local", "field": "copy", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "4294967280"}, {"type": "i32", "value": "16"}]}, "expected": []}, 
+  {"type": "assert_return", "line": 16, "action": {"type": "invoke", "module": "$local", "field": "load32", "args": [{"type": "i32", "value": "12"}]}, "expected": [{"type": "i32", "value": "117901063"}]}, 
+  {"type": "assert_trap", "line": 17, "action": {"type": "invoke", "module": "$local", "field": "load32", "args": [{"type": "i32", "value": "4294967293"}]}, "text": "out of bounds memory access", "expected": [{"type": "i32"}]}, 
+  {"type": "assert_trap", "line": 18, "action": {"type": "invoke", "module": "$local", "field": "fill", "args": [{"type": "i32", "value": "4294967281"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "16"}]}, "text": "out of bounds memory access", "expected": []}, 
+  {"type": "assert_trap", "line": 19, "action": {"type": "invoke", "module": "$local", "field": "copy", "args": [{"type": "i32", "value": "4294967281"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "16"}]}, "text": "out of bounds memory access", "expected": []}, 
+  {"type": "assert_trap", "line": 20, "action": {"type": "invoke", "module": "$local", "field": "copy", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "4294967281"}, {"type": "i32", "value": "16"}]}, "text": "out of bounds memory access", "expected": []}]}

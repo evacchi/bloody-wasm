@@ -1,0 +1,9 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_urem_regalloc.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$repro", "filename": "wazero_engine_urem_regalloc.0.wasm"}, 
+  {"type": "register", "line": 3, "name": "$repro", "as": "repro"}, 
+  {"type": "module", "line": 4, "name": "$M", "filename": "wazero_engine_urem_regalloc.1.wasm"}, 
+  {"type": "register", "line": 683, "name": "$M", "as": "M"}, 
+  {"type": "module", "line": 684, "name": "$setup", "filename": "wazero_engine_urem_regalloc.2.wasm"}, 
+  {"type": "assert_return", "line": 693, "action": {"type": "invoke", "module": "$setup", "field": "run", "args": []}, "expected": []}, 
+  {"type": "assert_return", "line": 694, "action": {"type": "invoke", "module": "$M", "field": "fill_blocks", "args": [{"type": "i32", "value": "1048576"}, {"type": "i32", "value": "1179648"}, {"type": "i32", "value": "8"}, {"type": "i32", "value": "1048320"}]}, "expected": [{"type": "i32", "value": "18"}]}]}

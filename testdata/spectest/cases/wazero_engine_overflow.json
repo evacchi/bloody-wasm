@@ -1,0 +1,5 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_overflow.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_engine_overflow.0.wasm"}, 
+  {"type": "assert_return", "line": 20, "action": {"type": "invoke", "field": "i32", "args": []}, "expected": [{"type": "i32", "value": "1"}]}, 
+  {"type": "assert_return", "line": 21, "action": {"type": "invoke", "field": "i64", "args": []}, "expected": [{"type": "i32", "value": "1"}]}]}

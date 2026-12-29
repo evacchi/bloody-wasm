@@ -1,0 +1,4 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_global_extend.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_engine_global_extend.0.wasm"}, 
+  {"type": "assert_return", "line": 9, "action": {"type": "invoke", "field": "extend", "args": []}, "expected": [{"type": "i64", "value": "4294967295"}]}]}

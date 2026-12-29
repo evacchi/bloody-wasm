@@ -1,0 +1,8 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_imported_mutable_global.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$imported", "filename": "wazero_engine_imported_mutable_global.0.wasm"}, 
+  {"type": "register", "line": 3, "name": "$imported", "as": "imported"}, 
+  {"type": "module", "line": 4, "name": "$main", "filename": "wazero_engine_imported_mutable_global.1.wasm"}, 
+  {"type": "assert_return", "line": 8, "action": {"type": "invoke", "module": "$main", "field": "", "args": []}, "expected": [{"type": "i32", "value": "1"}]}, 
+  {"type": "assert_return", "line": 9, "action": {"type": "get", "module": "$imported", "field": "g"}, "expected": [{"type": "i32", "value": "2"}]}, 
+  {"type": "assert_return", "line": 10, "action": {"type": "get", "module": "$main", "field": "g"}, "expected": [{"type": "i32", "value": "2"}]}]}

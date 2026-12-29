@@ -2,11 +2,11 @@ namespace spectest
 
 // Runs wast2json spec test scripts against the `wasm` package.
 //
-//   spectest [FILE.json | DIR]...    (default: testdata/spectest/v2)
+//   spectest [FILE.json | DIR]...    (default: testdata/spectest/v2, testdata/spectest/cases)
 //
 // Prints each failing command, then one tally line per script and a total.
 
-const DEFAULT_DIR: str = "testdata/spectest/v2"
+const DEFAULT_DIRS: [str; 2] = ["testdata/spectest/v2", "testdata/spectest/cases"]
 const JSON_EXT: str = ".json"
 
 @derive(Copy)
@@ -40,7 +40,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
         }
     }
     if args.is_empty() {
-        args.push(DEFAULT_DIR.clone())
+        for d in DEFAULT_DIRS {
+            args.push(d.clone())
+        }
     }
 
     let total = if interp {

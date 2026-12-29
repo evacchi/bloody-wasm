@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Regenerates testdata/spectest/cases from tests/cases: each *.py
+# prints a wast script, each *.wast is one already; wast2json compiles
+# them for spectest, which runs testdata/spectest/cases by default.
+set -euo pipefail
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+OUT="$SRC/../../testdata/spectest/cases"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$OUT"
+
+rm -f "$OUT"/*.json "$OUT"/*.wasm
+for py in "$SRC"/*.py; do
+    python3 -I "$py" > "$TMP/$(basename "$py" .py).wast"
+done
+cp "$SRC"/*.wast "$TMP"/ 2>/dev/null || true
+
+for w in "$TMP"/*.wast; do
+    name="$(basename "$w" .wast)"
+    (cd "$OUT" && wast2json "$w" -o "$name.json")
+done

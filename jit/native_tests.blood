@@ -222,3 +222,42 @@ test "a tee's stack slot stays readable" {
         assert s[0] == 42
     }
 }
+
+// Ops in `huge_code`: each emits at least a word, so its body is past
+// the ±1 MB that arm64's conditional branches reach.
+const HUGE_OPS: u64 = 300_000
+
+// if c { return a }; a += a, HUGE_OPS times; return a
+//   slots: 0 c, 1 a
+priv fn huge_code() -> Vec<wasm.Op> {
+    let code: Vec<wasm.Op> = [.BrIf { cond: 0, target: (HUGE_OPS + 1).to_u32() }]
+    for _ in 0..HUGE_OPS {
+        code.push(.I64Add(wasm.Bin { d: 1, a: 1, b: 1 }))
+    }
+    code.push(.Return { from: 1, n: 1 })
+    code
+}
+
+test "a function past conditional branch reach compiles" {
+    provide { Rt } {
+        let code = huge_code()
+        let e = compile(code, [func(0, 0, code.len(), 2, 2, 2)])
+        if Rt.supported() == 0 {
+            return
+        }
+        assert e.len() == 1 && e[0] != 0
+
+        // Taken: the branch skips the body.
+        let s = frame([1, 5])
+        let mem: Vec<u8> = []
+        let ctx: Vec<u64> = []
+        let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
+        assert s[0] == 5
+
+        // Not taken: 5 doubled past 64 bits wraps to 0.
+        s = frame([0, 5])
+        assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
+        assert s[0] == 0
+    }
+}

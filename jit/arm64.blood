@@ -66,6 +66,24 @@ priv enum Reach {
     Imm19
 }
 
+/// How conditional branches are emitted. `Long` is for functions past
+/// their ±1 MB: the inverted condition hops over a `b`, which reaches
+/// ±128 MB.
+///   Short: b.eq target
+///   Long:  b.ne +2; b target
+@derive(Copy, Eq)
+priv enum BranchForm {
+    Short
+    Long
+}
+
+/// Words a long-form conditional branch hops: itself and the `b`.
+const HOP: u32 = 2
+
+/// cbz and cbnz differ in this bit; so do a condition and its inverse.
+const CBNZ_BIT: u32 = 1 << 24
+const COND_INVERT: u32 = 1
+
 @derive(Copy)
 priv struct Fix {
     at: u64
@@ -112,6 +130,7 @@ priv struct Asm {
     /// Dry run: the ops reading each slot. Real run: what eviction asks.
     reads: Reads
     trace: Trace
+    form: BranchForm
     /// The op being lowered, and the next branch target after it.
     pc: u64
     block_end: u64
@@ -154,7 +173,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, form: .Short, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -184,19 +203,22 @@ priv fn Asm.b(mut a: Asm, to: Target) {
     a.put(0x1400_0000)
 }
 
-priv fn Asm.b_cond(mut a: Asm, cond: u32, to: Target) {
-    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
-    a.put(0x5400_0000 | cond)
-}
+priv fn Asm.b_cond(mut a: Asm, cond: u32, to: Target) { a.cond_branch(0x5400_0000 | cond, COND_INVERT, to) }
 
-priv fn Asm.cbz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
-    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
-    a.put(0x3400_0000 | sf_bit(sf) | rt)
-}
+priv fn Asm.cbz(mut a: Asm, sf: Sf, rt: u32, to: Target) { a.cond_branch(0x3400_0000 | sf_bit(sf) | rt, CBNZ_BIT, to) }
 
-priv fn Asm.cbnz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
-    a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
-    a.put(0x3500_0000 | sf_bit(sf) | rt)
+priv fn Asm.cbnz(mut a: Asm, sf: Sf, rt: u32, to: Target) { a.cond_branch(0x3500_0000 | sf_bit(sf) | rt, CBNZ_BIT, to) }
+
+// A branch with a 19-bit offset, `word` with the offset 0; `invert`
+// flips its condition, for the long form.
+priv fn Asm.cond_branch(mut a: Asm, word: u32, invert: u32, to: Target) {
+    if a.form == .Short {
+        a.fixes.push(Fix { at: a.here(), reach: .Imm19, to })
+        a.put(word)
+        return
+    }
+    a.put((word ^ invert) | (HOP << 5))
+    a.b(to)
 }
 
 /// b with a zero offset: the caller records the site and patches it.
@@ -695,11 +717,25 @@ priv enum IntOp {
 // eviction; then the real run.
 priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
     let dry = dry_run(code, f, batch, native)
+    let homes = pick_homes(dry, code, f)
+    let short = asm_for(dry, homes, .Short)
+    if lower_in(code, f, batch, native, mut short) is .Some(l) {
+        return .Some(l)
+    }
+
+    // A conditional branch out of reach: again, all in the long form.
+    let long = asm_for(dry, homes, .Long)
+    lower_in(code, f, batch, native, mut long)
+}
+
+// An assembler for the real run, after dry run `dry`.
+priv fn asm_for(dry: Asm, homes: [Home], form: BranchForm) -> Asm {
     let a = Asm.new()
-    a.set_homes(pick_homes(dry, code, f))
-    a.reads = dry.reads
+    a.set_homes(homes)
+    a.reads = dry.reads.clone()
     reads_rewind(mut a.reads)
-    lower_in(code, f, batch, native, mut a)
+    a.form = form
+    a
 }
 
 // Lowers `f` with `a`'s homes; counts uses if `a.uses` is sized.

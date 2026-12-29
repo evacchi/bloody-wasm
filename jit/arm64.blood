@@ -978,7 +978,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             a.step(pc)
             return 3
         }
-        .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
+        .VBin { op, d, a: x, b } => a.vbin(op, d, x, b),
         .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
         .VStore(x) => a.vstore(x),
 
@@ -2952,6 +2952,158 @@ priv fn v3_of(op: u32) -> Option<u32> {
         wasm.I16X8_SUB => .Some(SUB_V | SIZE_16),
         wasm.I32X4_SUB => .Some(SUB_V | SIZE_32),
         wasm.I64X2_SUB => .Some(SUB_V | SIZE_64),
+        _ => if v3_int_of(op) is .Some(e) { .Some(e) } else { v3_float_of(op) },
+    }
+}
+
+/// Saturating, min/max, average, multiply and lane-wise integer ops.
+priv fn v3_int_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I8X16_ADD_SAT_S => .Some(SQADD_V | SIZE_8),
+        wasm.I8X16_ADD_SAT_U => .Some(UQADD_V | SIZE_8),
+        wasm.I8X16_SUB_SAT_S => .Some(SQSUB_V | SIZE_8),
+        wasm.I8X16_SUB_SAT_U => .Some(UQSUB_V | SIZE_8),
+        wasm.I8X16_MIN_S => .Some(SMIN_V | SIZE_8),
+        wasm.I8X16_MIN_U => .Some(UMIN_V | SIZE_8),
+        wasm.I8X16_MAX_S => .Some(SMAX_V | SIZE_8),
+        wasm.I8X16_MAX_U => .Some(UMAX_V | SIZE_8),
+        wasm.I8X16_AVGR_U => .Some(URHADD_V | SIZE_8),
+        wasm.I16X8_ADD_SAT_S => .Some(SQADD_V | SIZE_16),
+        wasm.I16X8_ADD_SAT_U => .Some(UQADD_V | SIZE_16),
+        wasm.I16X8_SUB_SAT_S => .Some(SQSUB_V | SIZE_16),
+        wasm.I16X8_SUB_SAT_U => .Some(UQSUB_V | SIZE_16),
+        wasm.I16X8_MIN_S => .Some(SMIN_V | SIZE_16),
+        wasm.I16X8_MIN_U => .Some(UMIN_V | SIZE_16),
+        wasm.I16X8_MAX_S => .Some(SMAX_V | SIZE_16),
+        wasm.I16X8_MAX_U => .Some(UMAX_V | SIZE_16),
+        wasm.I16X8_AVGR_U => .Some(URHADD_V | SIZE_16),
+        wasm.I16X8_MUL => .Some(MUL_V | SIZE_16),
+        wasm.I32X4_MIN_S => .Some(SMIN_V | SIZE_32),
+        wasm.I32X4_MIN_U => .Some(UMIN_V | SIZE_32),
+        wasm.I32X4_MAX_S => .Some(SMAX_V | SIZE_32),
+        wasm.I32X4_MAX_U => .Some(UMAX_V | SIZE_32),
+        wasm.I32X4_MUL => .Some(MUL_V | SIZE_32),
+
+        // (a * b * 2 + 2^15) >> 16, saturated: q15mulr exactly.
+        wasm.I16X8_Q15MULR_SAT_S => .Some(SQRDMULH_V | SIZE_16),
+
+        // Widening multiplies: the size is the source lane's.
+        wasm.I16X8_EXTMUL_LOW_I8X16_S => .Some(SMULL_V | SIZE_8),
+        wasm.I16X8_EXTMUL_HIGH_I8X16_S => .Some(SMULL2_V | SIZE_8),
+        wasm.I16X8_EXTMUL_LOW_I8X16_U => .Some(UMULL_V | SIZE_8),
+        wasm.I16X8_EXTMUL_HIGH_I8X16_U => .Some(UMULL2_V | SIZE_8),
+        wasm.I32X4_EXTMUL_LOW_I16X8_S => .Some(SMULL_V | SIZE_16),
+        wasm.I32X4_EXTMUL_HIGH_I16X8_S => .Some(SMULL2_V | SIZE_16),
+        wasm.I32X4_EXTMUL_LOW_I16X8_U => .Some(UMULL_V | SIZE_16),
+        wasm.I32X4_EXTMUL_HIGH_I16X8_U => .Some(UMULL2_V | SIZE_16),
+        wasm.I64X2_EXTMUL_LOW_I32X4_S => .Some(SMULL_V | SIZE_32),
+        wasm.I64X2_EXTMUL_HIGH_I32X4_S => .Some(SMULL2_V | SIZE_32),
+        wasm.I64X2_EXTMUL_LOW_I32X4_U => .Some(UMULL_V | SIZE_32),
+        wasm.I64X2_EXTMUL_HIGH_I32X4_U => .Some(UMULL2_V | SIZE_32),
+
+        // tbl yields 0 for an out-of-range index, as swizzle does.
+        wasm.I8X16_SWIZZLE => .Some(TBL1_V),
+        _ => v3_cmp_of(op),
+    }
+}
+
+/// Comparisons with an `a cmp b` form: eq, gt and ge.
+priv fn v3_cmp_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I8X16_EQ => .Some(CMEQ_V | SIZE_8),
+        wasm.I8X16_GT_S => .Some(CMGT_V | SIZE_8),
+        wasm.I8X16_GT_U => .Some(CMHI_V | SIZE_8),
+        wasm.I8X16_GE_S => .Some(CMGE_V | SIZE_8),
+        wasm.I8X16_GE_U => .Some(CMHS_V | SIZE_8),
+        wasm.I16X8_EQ => .Some(CMEQ_V | SIZE_16),
+        wasm.I16X8_GT_S => .Some(CMGT_V | SIZE_16),
+        wasm.I16X8_GT_U => .Some(CMHI_V | SIZE_16),
+        wasm.I16X8_GE_S => .Some(CMGE_V | SIZE_16),
+        wasm.I16X8_GE_U => .Some(CMHS_V | SIZE_16),
+        wasm.I32X4_EQ => .Some(CMEQ_V | SIZE_32),
+        wasm.I32X4_GT_S => .Some(CMGT_V | SIZE_32),
+        wasm.I32X4_GT_U => .Some(CMHI_V | SIZE_32),
+        wasm.I32X4_GE_S => .Some(CMGE_V | SIZE_32),
+        wasm.I32X4_GE_U => .Some(CMHS_V | SIZE_32),
+        wasm.I64X2_EQ => .Some(CMEQ_V | SIZE_64),
+        wasm.I64X2_GT_S => .Some(CMGT_V | SIZE_64),
+        wasm.I64X2_GE_S => .Some(CMGE_V | SIZE_64),
+        wasm.F32X4_EQ => .Some(FCMEQ_V | FSZ_32),
+        wasm.F32X4_GT => .Some(FCMGT_V | FSZ_32),
+        wasm.F32X4_GE => .Some(FCMGE_V | FSZ_32),
+        wasm.F64X2_EQ => .Some(FCMEQ_V | FSZ_64),
+        wasm.F64X2_GT => .Some(FCMGT_V | FSZ_64),
+        wasm.F64X2_GE => .Some(FCMGE_V | FSZ_64),
+        _ => .None,
+    }
+}
+
+/// Lane-wise float arithmetic. fmin and fmax propagate NaN and order -0
+/// below +0, as Wasm's min and max do.
+priv fn v3_float_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.F32X4_ADD => .Some(FADD_V | FSZ_32),
+        wasm.F32X4_SUB => .Some(FSUB_V | FSZ_32),
+        wasm.F32X4_MUL => .Some(FMUL_V | FSZ_32),
+        wasm.F32X4_DIV => .Some(FDIV_V | FSZ_32),
+        wasm.F32X4_MIN => .Some(FMIN_V | FSZ_32),
+        wasm.F32X4_MAX => .Some(FMAX_V | FSZ_32),
+        wasm.F64X2_ADD => .Some(FADD_V | FSZ_64),
+        wasm.F64X2_SUB => .Some(FSUB_V | FSZ_64),
+        wasm.F64X2_MUL => .Some(FMUL_V | FSZ_64),
+        wasm.F64X2_DIV => .Some(FDIV_V | FSZ_64),
+        wasm.F64X2_MIN => .Some(FMIN_V | FSZ_64),
+        wasm.F64X2_MAX => .Some(FMAX_V | FSZ_64),
+        _ => .None,
+    }
+}
+
+/// Comparisons with no `a cmp b` form: lt and le, as gt and ge on swapped
+/// operands.
+priv fn v3_swap_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I8X16_LT_S => .Some(CMGT_V | SIZE_8),
+        wasm.I8X16_LT_U => .Some(CMHI_V | SIZE_8),
+        wasm.I8X16_LE_S => .Some(CMGE_V | SIZE_8),
+        wasm.I8X16_LE_U => .Some(CMHS_V | SIZE_8),
+        wasm.I16X8_LT_S => .Some(CMGT_V | SIZE_16),
+        wasm.I16X8_LT_U => .Some(CMHI_V | SIZE_16),
+        wasm.I16X8_LE_S => .Some(CMGE_V | SIZE_16),
+        wasm.I16X8_LE_U => .Some(CMHS_V | SIZE_16),
+        wasm.I32X4_LT_S => .Some(CMGT_V | SIZE_32),
+        wasm.I32X4_LT_U => .Some(CMHI_V | SIZE_32),
+        wasm.I32X4_LE_S => .Some(CMGE_V | SIZE_32),
+        wasm.I32X4_LE_U => .Some(CMHS_V | SIZE_32),
+        wasm.I64X2_LT_S => .Some(CMGT_V | SIZE_64),
+        wasm.I64X2_LE_S => .Some(CMGE_V | SIZE_64),
+        wasm.F32X4_LT => .Some(FCMGT_V | FSZ_32),
+        wasm.F32X4_LE => .Some(FCMGE_V | FSZ_32),
+        wasm.F64X2_LT => .Some(FCMGT_V | FSZ_64),
+        wasm.F64X2_LE => .Some(FCMGE_V | FSZ_64),
+        _ => .None,
+    }
+}
+
+/// ne: eq, inverted. A NaN lane compares unequal, as Wasm wants.
+priv fn v3_ne_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I8X16_NE => .Some(CMEQ_V | SIZE_8),
+        wasm.I16X8_NE => .Some(CMEQ_V | SIZE_16),
+        wasm.I32X4_NE => .Some(CMEQ_V | SIZE_32),
+        wasm.I64X2_NE => .Some(CMEQ_V | SIZE_64),
+        wasm.F32X4_NE => .Some(FCMEQ_V | FSZ_32),
+        wasm.F64X2_NE => .Some(FCMEQ_V | FSZ_64),
+        _ => .None,
+    }
+}
+
+/// Saturating narrows: the low half from a, the high half from b.
+priv fn narrow_of(op: u32) -> Option<(u32, u32)> {
+    match op {
+        wasm.I8X16_NARROW_I16X8_S => .Some((SQXTN_V | SIZE_8, SQXTN2_V | SIZE_8)),
+        wasm.I8X16_NARROW_I16X8_U => .Some((SQXTUN_V | SIZE_8, SQXTUN2_V | SIZE_8)),
+        wasm.I16X8_NARROW_I32X4_S => .Some((SQXTN_V | SIZE_16, SQXTN2_V | SIZE_16)),
+        wasm.I16X8_NARROW_I32X4_U => .Some((SQXTUN_V | SIZE_16, SQXTUN2_V | SIZE_16)),
         _ => .None,
     }
 }
@@ -2963,19 +3115,160 @@ const SIZE_8: u32 = 0 << 22
 const SIZE_16: u32 = 1 << 22
 const SIZE_32: u32 = 2 << 22
 const SIZE_64: u32 = 3 << 22
+/// Lane size, bit 22 of float vector ops.
+const FSZ_32: u32 = 0
+const FSZ_64: u32 = 1 << 22
 
-priv fn Asm.vbin(mut a: Asm, pc: u64, op: u32, d: u32, x: u32, y: u32) {
-    let enc = match v3_of(op) {
-        .Some(e) => e,
-        .None => {
-            a.step(pc)
-            return
-        }
-    }
+// Three-register integer ops, `.16b`; or in a lane size.
+const SQADD_V: u32 = 0x4e20_0c00
+const UQADD_V: u32 = 0x6e20_0c00
+const SQSUB_V: u32 = 0x4e20_2c00
+const UQSUB_V: u32 = 0x6e20_2c00
+const SMIN_V: u32 = 0x4e20_6c00
+const UMIN_V: u32 = 0x6e20_6c00
+const SMAX_V: u32 = 0x4e20_6400
+const UMAX_V: u32 = 0x6e20_6400
+const URHADD_V: u32 = 0x6e20_1400
+const MUL_V: u32 = 0x4e20_9c00
+const SQRDMULH_V: u32 = 0x6e20_b400
+const CMEQ_V: u32 = 0x6e20_8c00
+const CMGT_V: u32 = 0x4e20_3400
+const CMGE_V: u32 = 0x4e20_3c00
+const CMHI_V: u32 = 0x6e20_3400
+const CMHS_V: u32 = 0x6e20_3c00
+const ADDP_V: u32 = 0x4e20_bc00
+
+/// Widening multiplies of the low (`.8b`) or high (`.16b`, "2") halves.
+const SMULL_V: u32 = 0x0e20_c000
+const SMULL2_V: u32 = 0x4e20_c000
+const UMULL_V: u32 = 0x2e20_c000
+const UMULL2_V: u32 = 0x6e20_c000
+
+/// tbl vd.16b, {vn.16b}, vm.16b and tbl vd.16b, {vn.16b, vn+1.16b}, vm.16b.
+const TBL1_V: u32 = 0x4e00_0000
+const TBL2_V: u32 = 0x4e00_2000
+
+// Three-register float ops, `.4s`; or in FSZ_64 for `.2d`.
+const FADD_V: u32 = 0x4e20_d400
+const FSUB_V: u32 = 0x4ea0_d400
+const FMUL_V: u32 = 0x6e20_dc00
+const FDIV_V: u32 = 0x6e20_fc00
+const FMIN_V: u32 = 0x4ea0_f400
+const FMAX_V: u32 = 0x4e20_f400
+const FCMEQ_V: u32 = 0x4e20_e400
+const FCMGT_V: u32 = 0x6ea0_e400
+const FCMGE_V: u32 = 0x6e20_e400
+
+/// bsl vd, vn, vm: vd = (vd & vn) | (~vd & vm)
+const BSL_V: u32 = 0x6e60_1c00
+
+// Two-register ops: vd = op vn.
+const NOT_V: u32 = 0x6e20_5800
+
+/// Saturating narrows into the low half (zeroing the high), or the high
+/// half (keeping the low); the size is the result lane's.
+const SQXTN_V: u32 = 0x0e21_4800
+const SQXTN2_V: u32 = 0x4e21_4800
+const SQXTUN_V: u32 = 0x2e21_2800
+const SQXTUN2_V: u32 = 0x6e21_2800
+
+/// A two-register vector op: vd = op vn.
+priv fn Asm.v2(mut a: Asm, enc: u32, rd: u32, rn: u32) { a.put(enc | (rn << 5) | rd) }
+
+priv fn Asm.vbin(mut a: Asm, op: u32, d: u32, x: u32, y: u32) {
     a.vsrc(x, Q0)
     a.vsrc(y, Q1)
-    a.v3(enc, Q0, Q0, Q1)
-    a.vdst(d, Q0)
+    let q = a.vbin_q(op)
+    a.vdst(d, q)
+}
+
+/// q0 op q1, into the register returned.
+priv fn Asm.vbin_q(mut a: Asm, op: u32) -> u32 {
+    if v3_of(op) is .Some(e) {
+        a.v3(e, Q0, Q0, Q1)
+        return Q0
+    }
+    if v3_swap_of(op) is .Some(e) {
+        a.v3(e, Q0, Q1, Q0)
+        return Q0
+    }
+    if v3_ne_of(op) is .Some(e) {
+        a.v3(e, Q0, Q0, Q1)
+        a.v2(NOT_V, Q0, Q0)
+        return Q0
+    }
+    if narrow_of(op) is .Some((lo, hi)) {
+        a.v2(lo, Q0, Q0)
+        a.v2(hi, Q0, Q1)
+        return Q0
+    }
+    match op {
+        wasm.F32X4_PMIN => a.pminmax(FCMGT_V | FSZ_32, Q0, Q1),
+        wasm.F32X4_PMAX => a.pminmax(FCMGT_V | FSZ_32, Q1, Q0),
+        wasm.F64X2_PMIN => a.pminmax(FCMGT_V | FSZ_64, Q0, Q1),
+        wasm.F64X2_PMAX => a.pminmax(FCMGT_V | FSZ_64, Q1, Q0),
+        wasm.I32X4_DOT_I16X8_S => a.dot_q(),
+        _ => a.mul64_q(),
+    }
+}
+
+// pmin is `b < a ? b : a`, pmax `a < b ? b : a`: b where `gt` holds, a
+// elsewhere, so a NaN lane keeps a.
+//   fcmgt v8, v0, v1 (pmin) or v8, v1, v0 (pmax); bsl v8.16b, v1.16b, v0.16b
+priv fn Asm.pminmax(mut a: Asm, gt: u32, l: u32, r: u32) -> u32 {
+    a.v3(gt, Q2, l, r)
+    a.v3(BSL_V, Q2, Q1, Q0)
+    Q2
+}
+
+// Products of 16-bit lanes, low and high halves, then adjacent pairs summed:
+//   smull v8.4s, v0.4h, v1.4h; smull2 v9.4s, v0.8h, v1.8h; addp v0.4s, v8.4s, v9.4s
+priv fn Asm.dot_q(mut a: Asm) -> u32 {
+    a.v3(SMULL_V | SIZE_16, Q2, Q0, Q1)
+    a.v3(SMULL2_V | SIZE_16, Q3, Q0, Q1)
+    a.v3(ADDP_V | SIZE_32, Q0, Q2, Q3)
+    Q0
+}
+
+// i64x2.mul: NEON has no 64-bit lane multiply; each half goes through x
+// registers.
+//   fmov x9, d0; fmov x10, d1; mul x9, x9, x10
+//   umov x10, v0.d[1]; umov x11, v1.d[1]; mul x10, x10, x11
+//   fmov d0, x9; mov v0.d[1], x10
+priv fn Asm.mul64_q(mut a: Asm) -> u32 {
+    a.fmov_from(.X, T0, Q0)
+    a.fmov_from(.X, T1, Q1)
+    a.mul(.X, T0, T0, T1)
+    a.umov(LANE_D, T1, Q0, 1)
+    a.umov(LANE_D, T2, Q1, 1)
+    a.mul(.X, T1, T1, T2)
+    a.fmov_to(.X, Q0, T0)
+    a.put(INS_GEN | lane_sel(LANE_D, 1) | (T1 << 5) | Q0)
+    Q0
+}
+
+// Lane moves; `lane_sel` picks the lane. umov of a d lane needs Q set,
+// which reads an x register.
+const UMOV_V: u32 = 0x0e00_3c00
+const UMOV_Q: u32 = 0x4000_0000
+const INS_GEN: u32 = 0x4e00_1c00
+
+/// Lane size as log2 of its bytes.
+const LANE_B: u32 = 0
+const LANE_H: u32 = 1
+const LANE_S: u32 = 2
+const LANE_D: u32 = 3
+
+/// umov rd, vn.<sz>[i], zero-extending.
+priv fn Asm.umov(mut a: Asm, sz: u32, rd: u32, rn: u32, i: u32) {
+    let q = if sz == LANE_D { UMOV_Q } else { 0 }
+    a.put(UMOV_V | q | lane_sel(sz, i) | (rn << 5) | rd)
+}
+
+/// The imm5 field picking lane `i` of size `sz`: i, then a 1, then sz zeros.
+priv fn lane_sel(sz: u32, i: u32) -> u32 {
+    let imm5 = ((i << 1) | 1) << sz
+    imm5 << 16
 }
 
 /// ldr qt or str qt, register offset: the forms `access` rewrites.

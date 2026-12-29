@@ -131,6 +131,13 @@ bench/run.sh 3 0                # iterations, warmup; writes results/
 
 CI runs them on x86-64 and on `ubuntu-24.04-arm` for every push to `main` and publishes the history to the `gh-pages` branch, under `bench/`.
 
+Kernels alone mislead: to judge a change, compare two builds over 88 full [Sightglass](https://github.com/bytecodealliance/sightglass) programs (bz2, regex, sqlite3, SpiderMonkey, libsodium, ...). Runs alternate between the builds; programs too noisy to judge are flagged and left out of the geometric mean.
+
+```sh
+bench/sightglass.sh                                     # fetches into out/sightglass
+bench/compare.sh out/wasmbench-before out/wasmbench 5   # A, B, runs each
+```
+
 ## License
 
 [Apache 2.0](LICENSE).

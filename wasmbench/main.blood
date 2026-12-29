@@ -2,10 +2,14 @@ namespace wasmbench
 
 // Runs a Sightglass-protocol benchmark and prints its timings as JSON.
 //
-//   wasmbench FILE.wasm [ITERATIONS] [WARMUP]
+//   wasmbench FILE.wasm [ITERATIONS] [WARMUP] [DIR]
 //
 //   _start once ─▶ run × WARMUP ─▶ run × ITERATIONS ─▶ {"median_ns": .., ..}
 //                  each run brackets its work with bench.start / bench.end
+//
+// A module without `run`, as most Sightglass programs, times its `_start`:
+// one sample per process. DIR, an absolute host path, is the guest's root
+// and working directory, for its input files.
 
 const RUNTIME: str = "bloodywasm"
 const BENCH_MODULE: str = "bench"
@@ -15,7 +19,9 @@ const DEFAULT_ITERATIONS: u64 = 10
 const DEFAULT_WARMUP: u64 = 3
 const GUEST_OUT: str = "/out"
 const EXIT_FAILURE: u8 = 1
-const USAGE: str = "usage: wasmbench FILE.wasm [ITERATIONS] [WARMUP]"
+const USAGE: str = "usage: wasmbench FILE.wasm [ITERATIONS] [WARMUP] [DIR]"
+const ROOT: str = "/"
+const GUEST_NULL: str = "/dev/null"
 
 // ── Timing ──────────────────────────────────────────────────────────────
 
@@ -79,6 +85,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     let path = argv[0].clone()
     let iterations = arg_or(argv, 1, DEFAULT_ITERATIONS)
     let warmup = arg_or(argv, 2, DEFAULT_WARMUP)
+    let dir: Option<str> = if argv.len() > 3 { .Some(argv[3].clone()) } else { .None }
 
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => return fail_with("cannot read $path"),
@@ -91,15 +98,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     let imports = link(mut store, c) catch {
         wasm.LinkError { why } => return fail_with(why),
     }
-    let cfg = provide { vfs.HostIo.None } {
-        guest_config() catch {
-            vfs.Error { kind, path } => return fail_with("namespace $path: $kind"),
-        }
-    }
-
     let samples = try {
-        provide { jit.Rt, jit.Native, wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock, vfs.HostIo.None } {
-            measure(mut store, move c, imports, iterations, warmup)?
+        provide { hostfs.Live } {
+            let cfg = guest_config(dir)?
+            provide { jit.Rt, jit.Native, wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock } {
+                measure(mut store, move c, imports, iterations, warmup)?
+            }
         }
     } catch {
         vfs.Error { kind, path } => return fail_with("stdio $path: $kind"),
@@ -133,9 +137,15 @@ priv fn name_of(path: str) -> str {
     base
 }
 
-// Guest output goes to a ramfs file, keeping stdout for the report.
-priv fn guest_config() -> wasip1.Config needs { std.sys.Clock, vfs.HostIo } fails { vfs.Error } {
+// Guest output goes to a ramfs file, keeping stdout for the report; with
+// a host directory at the root, to /dev/null.
+priv fn guest_config(dir: Option<str>) -> wasip1.Config needs { std.sys.Clock, vfs.HostIo } fails { vfs.Error } {
     let ns = vfs.Namespace.new()
+    if dir is .Some(d) {
+        ns.bind(.Host(d.clone()), ROOT)?
+        ns.bind(.Cons, "/dev")?
+        return wasip1.Config { args: [RUNTIME.clone()], env: [], ns, stdout: GUEST_NULL.clone(), preopens: [ROOT.clone()] }
+    }
     ns.bind(.Cons, "/dev")?
     let h = ns.open(GUEST_OUT, vfs.OpenOptions { write: true, create: true })?
     ns.close(h)?
@@ -187,6 +197,9 @@ priv fn export_func(store: wasm.Store, inst: u32, name: str) -> u32 fails { wasm
 priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Host, wasm.Jit, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
     let inst = store.instantiate(move c, imports)?
     call_ok(mut store, export_func(store, inst, "_start")?)?
+    if store.export(inst, "run").is_none() {
+        return [Stopwatch.elapsed()]
+    }
     let run = export_func(store, inst, "run")?
 
     for _ in 0..warmup {

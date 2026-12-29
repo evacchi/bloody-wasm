@@ -6,7 +6,10 @@ Package {
     deps: [
         Dep { name: "wasm", caps: [] }
         Dep { name: "vfs", caps: [.Stdio, .Clock] }
+        Dep { name: "hostfs", caps: [.Fs, .Stdio, .Clock], allow_ffi: true }
         Dep { name: "wasip1", caps: [.Stdio, .Clock, .Random] }
         Dep { name: "jit", allow_ffi: true }
     ]
+    // std.os.Libc, for the input directory.
+    ffi: Ffi {}
 }

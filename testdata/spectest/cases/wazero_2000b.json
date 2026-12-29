@@ -1,0 +1,4 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2000b.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2000b.0.wasm"}, 
+  {"type": "assert_trap", "line": 11, "action": {"type": "invoke", "module": "$M", "field": "", "args": []}, "text": "integer overflow", "expected": [{"type": "i32"}]}]}

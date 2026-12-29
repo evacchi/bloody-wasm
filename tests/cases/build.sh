@@ -19,4 +19,8 @@ cp "$SRC"/*.wast "$TMP"/ 2>/dev/null || true
 for w in "$TMP"/*.wast; do
     name="$(basename "$w" .wast)"
     (cd "$OUT" && wast2json "$w" -o "$name.json")
+
+    # wast2json drops the commas between result types of a trapping
+    # multi-value call: [{"type": "i32"}{"type": "i32"}].
+    perl -pi -e 's/\}\{/}, {/g' "$OUT/$name.json"
 done

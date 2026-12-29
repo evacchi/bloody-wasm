@@ -1,0 +1,3 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2112.wast",
+ "commands": [
+  {"type": "assert_malformed", "line": 2, "filename": "wazero_2112.0.wasm", "text": "illegal opcode", "module_type": "binary"}]}

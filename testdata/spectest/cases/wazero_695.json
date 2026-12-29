@@ -1,0 +1,5 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_695.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_695.0.wasm"}, 
+  {"type": "assert_trap", "line": 17, "action": {"type": "invoke", "module": "$M", "field": "i8x16s", "args": []}, "text": "out of bounds memory access", "expected": []}, 
+  {"type": "assert_trap", "line": 18, "action": {"type": "invoke", "module": "$M", "field": "i16x8s", "args": []}, "text": "out of bounds memory access", "expected": []}]}

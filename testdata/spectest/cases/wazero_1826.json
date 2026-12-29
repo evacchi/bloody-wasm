@@ -1,0 +1,5 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_1826.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_1826.0.wasm"}, 
+  {"type": "assert_return", "line": 355, "action": {"type": "invoke", "module": "$M", "field": "3", "args": [{"type": "funcref", "value": "null"}, {"type": "f64", "value": "0"}]}, "expected": []}, 
+  {"type": "assert_return", "line": 356, "action": {"type": "get", "module": "$M", "field": "7"}, "expected": [{"type": "i64", "value": "1608723901141126568"}]}]}

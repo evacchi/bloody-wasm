@@ -1,0 +1,9 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_1817.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_1817.0.wasm"}, 
+  {"type": "assert_return", "line": 16, "action": {"type": "invoke", "module": "$M", "field": "", "args": []}, "expected": []}, 
+  {"type": "assert_return", "line": 17, "action": {"type": "get", "module": "$M", "field": "__g0"}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372039002259456", "9223372039002259456"]}]}, 
+  {"type": "register", "line": 18, "name": "$M", "as": "M"}, 
+  {"type": "module", "line": 19, "name": "$peek", "filename": "wazero_1817.1.wasm"}, 
+  {"type": "assert_return", "line": 33, "action": {"type": "invoke", "module": "$peek", "field": "load64", "args": [{"type": "i32", "value": "15616"}]}, "expected": [{"type": "i64", "value": "2147483648"}]}, 
+  {"type": "assert_return", "line": 34, "action": {"type": "invoke", "module": "$peek", "field": "load64", "args": [{"type": "i32", "value": "15624"}]}, "expected": [{"type": "i64", "value": "0"}]}]}

@@ -1,0 +1,7 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_1949.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_1949.0.wasm"}, 
+  {"type": "assert_trap", "line": 14, "action": {"type": "invoke", "module": "$M", "field": "", "args": []}, "text": "out of bounds memory access", "expected": []}, 
+  {"type": "register", "line": 15, "name": "$M", "as": "M"}, 
+  {"type": "module", "line": 16, "name": "$peek", "filename": "wazero_1949.1.wasm"}, 
+  {"type": "assert_return", "line": 30, "action": {"type": "invoke", "module": "$peek", "field": "load64", "args": [{"type": "i32", "value": "65526"}]}, "expected": [{"type": "i64", "value": "3405695742"}]}]}

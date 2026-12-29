@@ -1,0 +1,8 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2084.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2084.0.wasm"}, 
+  {"type": "assert_return", "line": 22, "action": {"type": "invoke", "module": "$M", "field": "", "args": [{"type": "i32", "value": "0"}, {"type": "f64", "value": "0"}]}, "expected": []}, 
+  {"type": "register", "line": 23, "name": "$M", "as": "M"}, 
+  {"type": "module", "line": 24, "name": "$peek", "filename": "wazero_2084.1.wasm"}, 
+  {"type": "assert_return", "line": 38, "action": {"type": "invoke", "module": "$peek", "field": "pages", "args": []}, "expected": [{"type": "i32", "value": "6"}]}, 
+  {"type": "assert_return", "line": 39, "action": {"type": "invoke", "module": "$peek", "field": "hash", "args": []}, "expected": [{"type": "i64", "value": "7548049075649717029"}]}]}

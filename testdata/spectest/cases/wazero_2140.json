@@ -1,0 +1,5 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2140.wast",
+ "commands": [
+  {"type": "module", "line": 2, "filename": "wazero_2140.0.wasm"}, 
+  {"type": "register", "line": 3, "as": "hh"}, 
+  {"type": "module", "line": 4, "name": "$M", "filename": "wazero_2140.1.wasm"}]}

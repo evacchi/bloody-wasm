@@ -1,0 +1,5 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_888.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$host", "filename": "wazero_888.0.wasm"}, 
+  {"type": "register", "line": 5, "as": "host"}, 
+  {"type": "module", "line": 6, "name": "$M", "filename": "wazero_888.1.wasm"}]}

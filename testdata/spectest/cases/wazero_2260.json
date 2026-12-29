@@ -1,0 +1,7 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2260.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2260.0.wasm"}, 
+  {"type": "assert_return", "line": 24, "action": {"type": "invoke", "module": "$M", "field": "", "args": [{"type": "f64", "value": "0"}]}, "expected": []}, 
+  {"type": "assert_return", "line": 25, "action": {"type": "get", "module": "$M", "field": "__g0"}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372039002259456", "9223372041137523338"]}]}, 
+  {"type": "assert_return", "line": 26, "action": {"type": "get", "module": "$M", "field": "__g1"}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372039002259456", "9223372041137523338"]}]}, 
+  {"type": "assert_return", "line": 27, "action": {"type": "get", "module": "$M", "field": "__g2"}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223090564025483264", "9223090561878158282"]}]}]}

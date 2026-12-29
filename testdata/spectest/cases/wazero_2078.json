@@ -1,0 +1,4 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2078.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2078.0.wasm"}, 
+  {"type": "assert_return", "line": 12, "action": {"type": "invoke", "module": "$M", "field": "", "args": [{"type": "i64", "value": "0"}, {"type": "i64", "value": "0"}]}, "expected": []}]}

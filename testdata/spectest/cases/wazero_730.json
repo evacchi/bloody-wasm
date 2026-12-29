@@ -1,0 +1,9 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_730.wast",
+ "commands": [
+  {"type": "module", "line": 2, "name": "$M", "filename": "wazero_730.0.wasm"}, 
+  {"type": "assert_return", "line": 34, "action": {"type": "invoke", "module": "$M", "field": "f32x4.max", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372036854775808", "0"]}]}, 
+  {"type": "assert_return", "line": 35, "action": {"type": "invoke", "module": "$M", "field": "f32x4.min", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["2147483648", "9223372039002259456"]}]}, 
+  {"type": "assert_return", "line": 36, "action": {"type": "invoke", "module": "$M", "field": "f64x2.max", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["0", "0"]}]}, 
+  {"type": "assert_return", "line": 37, "action": {"type": "invoke", "module": "$M", "field": "f64x2.min", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372036854775808", "9223372036854775808"]}]}, 
+  {"type": "assert_return", "line": 38, "action": {"type": "invoke", "module": "$M", "field": "f64x2.max/mix", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["0", "9223372036854775808"]}]}, 
+  {"type": "assert_return", "line": 39, "action": {"type": "invoke", "module": "$M", "field": "f64x2.min/mix", "args": []}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["9223372036854775808", "0"]}]}]}

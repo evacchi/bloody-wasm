@@ -15,9 +15,9 @@ const ARCH_X64: u32 = 2
 
 pub layer jit.Native: wasm.Jit needs { Rt } {
     fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> { compile(code, funcs) }
-    fn run(at: u64, how: wasm.JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32 {
+    fn run(at: u64, how: wasm.JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 {
         let start: u32 = if how == .Start { 1 } else { 0 }
-        Rt.run(at, start, mut slots, mut mem, mut globals, mut shadow, mut ctx)
+        Rt.run(at, start, mut slots, mut mem, mut globals, mut shadow, table, funcs, mut ctx)
     }
 }
 

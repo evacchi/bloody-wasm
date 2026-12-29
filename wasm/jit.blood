@@ -57,20 +57,37 @@ pub const JIT_CTX_RESUME: u64 = 7
 pub const JIT_CTX_PC: u64 = 8
 /// A native entry for native code to call after `JIT_CALL`, or 0.
 pub const JIT_CTX_TARGET: u64 = 9
-pub const JIT_CTX_SIZE: u64 = 12
+/// `JIT_TABLE`'s references and their count, and the `funcs` words: set on entry.
+pub const JIT_CTX_TABLE: u64 = 10
+pub const JIT_CTX_TABLE_LEN: u64 = 11
+pub const JIT_CTX_FUNCS: u64 = 12
+pub const JIT_CTX_SIZE: u64 = 13
+
+// call_indirect without an exit: native code reads `JIT_TABLE` and the
+// `funcs` words `Jit.run` takes; anything else, a trap included, exits.
+//
+//   table[idx] = ref (func + 1, 0: null)
+//   funcs[ref * JIT_FUNC_WORDS]     the function's type; JIT_NO_TYPE for null
+//   funcs[ref * JIT_FUNC_WORDS + 1] its native entry, if native code may jump
+//                                   to it from this memory; else 0
+
+/// The table native code indexes; `call_indirect` on others exits.
+pub const JIT_TABLE: u32 = 0
+pub const JIT_FUNC_WORDS: u64 = 2
+pub const JIT_NO_TYPE: u64 = 0xffff_ffff_ffff_ffff
 
 pub service Jit default Jit.None {
     /// Compiles what it can of one instance's functions; returns an entry per function, 0 where it declined.
     fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64>
     /// Runs native code from `at`: a function entry, or `JIT_CTX_RESUME` after an exit.
-    /// Frames may use slots up to the end of `slots`. Returns a `JIT_*` code.
-    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32
+    /// Frames may use slots up to the end of `slots`. `table` is `JIT_TABLE`'s references, `funcs` the words its calls read. Returns a `JIT_*` code.
+    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32
 }
 
 /// No backend: everything is interpreted.
 pub layer Jit.None: Jit {
     fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64> { [] }
-    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], mut ctx: [u64]) -> u32 { JIT_UNREACHABLE }
+    fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 { JIT_UNREACHABLE }
 }
 
 priv fn jit_trap(code: u32) -> Trap {

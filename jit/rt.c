@@ -25,7 +25,7 @@
 
 // Context layout, in u64s; must match wasm.JIT_CTX_*.
 enum { CTX_FRAME = 0, CTX_MEM = 1, CTX_MEM_LEN = 2, CTX_GLOBALS = 3, CTX_LIMIT = 4,
-       CTX_DEPTH = 5, CTX_SHADOW = 6 };
+       CTX_DEPTH = 5, CTX_SHADOW = 6, CTX_TABLE = 10, CTX_TABLE_LEN = 11, CTX_FUNCS = 12 };
 
 #ifdef __APPLE__
 #define SYM(x) "_" #x
@@ -170,13 +170,17 @@ uint64_t bw_jit_install(const uint32_t *words, size_t n) {
 // stack top between indices (Blood's view) and addresses (native code's).
 uint32_t bw_jit_run(uint64_t at, uint32_t start, uint64_t *slots, size_t n_slots,
                     uint8_t *mem, size_t mem_len, uint64_t *globals,
-                    uint64_t *shadow, size_t n_shadow, uint64_t *ctx) {
+                    uint64_t *shadow, size_t n_shadow, const uint64_t *table,
+                    size_t n_table, const uint64_t *funcs, uint64_t *ctx) {
     ctx[CTX_FRAME] = (uint64_t)(slots + ctx[CTX_FRAME]);
     ctx[CTX_MEM] = (uint64_t)mem;
     ctx[CTX_MEM_LEN] = mem_len;
     ctx[CTX_GLOBALS] = (uint64_t)globals;
     ctx[CTX_LIMIT] = (uint64_t)(slots + n_slots);
     ctx[CTX_SHADOW] = (uint64_t)(shadow + ctx[CTX_SHADOW]);
+    ctx[CTX_TABLE] = (uint64_t)table;
+    ctx[CTX_TABLE_LEN] = n_table;
+    ctx[CTX_FUNCS] = (uint64_t)funcs;
     if (start) {
         *(uint64_t *)ctx[CTX_SHADOW] = (uint64_t)&bw_jit_done;
         ctx[CTX_SHADOW] += sizeof(uint64_t);

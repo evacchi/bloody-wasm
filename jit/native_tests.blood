@@ -15,13 +15,19 @@ priv fn frame(args: [u64]) -> Vec<u64> {
 
 // Starts native code at `entry`; returns its exit code.
 priv fn start(entry: u64, mut s: Vec<u64>, mut mem: Vec<u8>, mut shadow: Vec<u64>, mut ctx: Vec<u64>) -> u32 needs { Rt } {
+    let none: Vec<u64> = []
+    start_with(entry, mut s, mut mem, mut shadow, none, none, mut ctx)
+}
+
+// As `start`, with `call_indirect`'s table and function words.
+priv fn start_with(entry: u64, mut s: Vec<u64>, mut mem: Vec<u8>, mut shadow: Vec<u64>, table: [u64], funcs: [u64], mut ctx: Vec<u64>) -> u32 needs { Rt } {
     let globals: Vec<u64> = [0]
     ctx = []
     for _ in 0..wasm.JIT_CTX_SIZE {
         ctx.push(0)
     }
     ctx[wasm.JIT_CTX_DEPTH] = MAX_DEPTH
-    Rt.run(entry, 1, mut s, mut mem, mut globals, mut shadow, mut ctx)
+    Rt.run(entry, 1, mut s, mut mem, mut globals, mut shadow, table, funcs, mut ctx)
 }
 
 priv fn func(addr: u32, entry: u64, end: u64, params: u32, locals: u32, frame: u32) -> wasm.JitFunc {
@@ -137,7 +143,8 @@ test "ops the backend lacks exit for one interpreter step" {
 
         // Resuming runs the rest.
         let globals: Vec<u64> = [0]
-        assert Rt.run(ctx[wasm.JIT_CTX_RESUME], 0, mut s, mut mem, mut globals, mut shadow, mut ctx) == wasm.JIT_OK
+        let none: Vec<u64> = []
+        assert Rt.run(ctx[wasm.JIT_CTX_RESUME], 0, mut s, mut mem, mut globals, mut shadow, none, none, mut ctx) == wasm.JIT_OK
         assert s[0] == 7
     }
 }
@@ -259,5 +266,60 @@ test "a function past conditional branch reach compiles" {
         s = frame([0, 5])
         assert start(e[0], mut s, mut mem, mut shadow, mut ctx) == wasm.JIT_OK
         assert s[0] == 0
+    }
+}
+
+// Type id `indirect_code`'s call expects.
+const SUM_TYPE: u64 = 5
+
+// sum(n) at 0, then f(n, i) = table[i](n) with type SUM_TYPE.
+//   f's slots: 0 n, 1 i, 2.. the callee's frame
+priv fn indirect_code() -> (Vec<wasm.Op>, u64) {
+    let code = sum_code()
+    let f_at = code.len()
+    code.push(.Copy(wasm.Un { d: 2, a: 0 }))
+    code.push(.CallIndirect { ty: SUM_TYPE.to_u32(), table: wasm.JIT_TABLE, idx: 1, base: 2 })
+    code.push(.Return { from: 2, n: 1 })
+    (code, f_at)
+}
+
+// Runs f(n, i) against `table`, sum's type `ty`; returns the exit code
+// and f's result.
+priv fn run_indirect(i: u64, table: [u64], ty: u64) -> (u32, u64) needs { Rt } {
+    let (code, f_at) = indirect_code()
+    let e = compile(code, [func(7, 0, f_at, 1, 2, 3), func(8, f_at, code.len(), 2, 2, 5)])
+    let funcs: Vec<u64> = [wasm.JIT_NO_TYPE, 0, ty, e[0]]
+    let s = frame([10, i])
+    let mem: Vec<u8> = []
+    let ctx: Vec<u64> = []
+    let shadow: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let code_out = start_with(e[1], mut s, mut mem, mut shadow, table, funcs, mut ctx)
+    (code_out, s[0])
+}
+
+test "call_indirect calls a native function without an exit" {
+    provide { Rt } {
+        if Rt.supported() == 0 {
+            return
+        }
+        let table: Vec<u64> = [0, 1]
+        let (code, v) = run_indirect(1, table, SUM_TYPE)
+        assert code == wasm.JIT_OK
+        assert v == 55
+    }
+}
+
+test "call_indirect exits on a null, out of bounds or mismatched entry" {
+    provide { Rt } {
+        if Rt.supported() == 0 {
+            return
+        }
+        let table: Vec<u64> = [0, 1]
+        let (null, _) = run_indirect(0, table, SUM_TYPE)
+        assert null == wasm.JIT_CALL
+        let (outside, _) = run_indirect(2, table, SUM_TYPE)
+        assert outside == wasm.JIT_CALL
+        let (mismatch, _) = run_indirect(1, table, SUM_TYPE + 1)
+        assert mismatch == wasm.JIT_CALL
     }
 }

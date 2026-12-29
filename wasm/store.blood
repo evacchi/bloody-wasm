@@ -193,6 +193,10 @@ priv struct State {
     datas: Vec<Vec<u8>>
     /// Return addresses of native frames; see `Jit`.
     shadow: Vec<u64>
+    /// Per memory, the `funcs` words `Jit.run` takes (`JIT_FUNC_WORDS`),
+    /// built when first needed for `jit_funcs_n` functions.
+    jit_funcs: Vec<Vec<u64>>
+    jit_funcs_n: u64
 }
 
 pub struct Store {
@@ -205,7 +209,7 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [] },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [], jit_funcs: [], jit_funcs_n: 0 },
         slots: [],
         insts: [],
     }
@@ -511,8 +515,10 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
 
     let from = fi.native
     let how = JitEntry.Start
+    // `p` can't change while this runs: the words hold for every resume.
+    let funcs = jit_funcs_at(p, mut st, fi.mem)
     while true {
-        let code = jit_run(mut st, mut slots, fi.mem, from, how, mut ctx)
+        let code = jit_run(mut st, mut slots, fi.mem, funcs, from, how, mut ctx)
         if code == JIT_OK {
             return
         }
@@ -532,12 +538,54 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
     }
 }
 
-priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
-    if mem == NO_MEMORY {
-        let none: Vec<u8> = []
-        return Jit.run(from, how, mut slots, mut none, mut st.globals, mut st.shadow, mut ctx)
+// Enters native code; `k` is where `st.jit_funcs` keeps memory `mem`'s words.
+priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
+    // One call per case: this runs at every resume.
+    let has_table = st.tables.len() > JIT_TABLE.to_u64()
+    if mem != NO_MEMORY && has_table {
+        return Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
     }
-    Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, mut ctx)
+    let no_table: Vec<u64> = []
+    if mem != NO_MEMORY {
+        return Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
+    }
+    let no_mem: Vec<u8> = []
+    if has_table {
+        return Jit.run(from, how, mut slots, mut no_mem, mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
+    }
+    Jit.run(from, how, mut slots, mut no_mem, mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
+}
+
+// Where `st.jit_funcs` keeps memory `mem`'s words, built if missing;
+// all are dropped once the store has more functions.
+priv fn jit_funcs_at(p: Program, mut st: State, mem: u32) -> u64 {
+    if st.jit_funcs_n != p.funcs.len() {
+        st.jit_funcs = []
+        st.jit_funcs_n = p.funcs.len()
+    }
+    let k = if mem == NO_MEMORY { 0 } else { mem.to_u64() + 1 }
+    if st.jit_funcs.len() <= k {
+        st.jit_funcs.reserve(k + 1 - st.jit_funcs.len())
+        while st.jit_funcs.len() <= k {
+            st.jit_funcs.push([])
+        }
+    }
+    if st.jit_funcs[k].is_empty() {
+        st.jit_funcs[k] = jit_funcs(p, mem)
+    }
+    k
+}
+
+// The `funcs` words for code using memory `mem`: a native entry only
+// where `call_out` would hand it back to native code.
+priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
+    let w: Vec<u64> = [JIT_NO_TYPE, 0]
+    for f in p.funcs {
+        let direct = f.kind != .Host && f.native != 0 && f.mem == mem
+        w.push(f.ty.to_u64())
+        w.push(if direct { f.native } else { 0 })
+    }
+    w
 }
 
 // Serves a call native code can't make itself. Returns the callee's native

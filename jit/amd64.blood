@@ -632,7 +632,7 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
                 a.call_out(pc, base)
             }
         }
-        .CallIndirect { base, .. } => a.call_out(pc, base),
+        .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
         .VShuffle { .. } => {
             a.step(pc)
             return 3
@@ -1329,6 +1329,11 @@ priv fn X64.push_return(mut a: X64) -> u64 {
 priv fn X64.call_out(mut a: X64, pc: u64, base: u32) {
     a.exit(wasm.JIT_CALL, pc)
     a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+    a.call_rax(base)
+}
+
+// Calls native entry rax, if not 0, with its frame at `base`.
+priv fn X64.call_rax(mut a: X64, base: u32) {
     a.test(.X, XT0, XT0)
     let skip = a.jcc_ahead(CC_E)
     let ret = a.push_return()
@@ -1339,6 +1344,55 @@ priv fn X64.call_out(mut a: X64, pc: u64, base: u32) {
     a.bind(skip)
     a.reload()
 }
+
+// call_indirect through `wasm.JIT_TABLE`, as on arm64: the native
+// callee found inline, anything else resolved by Blood.
+//   mov eax, idx; cmp rax, len; jae slow
+//   mov rax, [table + rax]*; shl rax, 4; mov rcx, funcs; add rcx, rax
+//   cmp qword [rcx], ty; jne slow
+//   mov rax, [rcx + 8]; test rax, rax; jz slow; jmp call
+//   slow: exit JIT_CALL; mov rax, target
+//   call: (call_rax)
+//   * rax scaled by 8 first: shl rax, 3
+priv fn X64.call_indirect(mut a: X64, pc: u64, ty: u32, table: u32, idx: u32, base: u32) {
+    if table != wasm.JIT_TABLE {
+        a.call_out(pc, base)
+        return
+    }
+    a.flush()
+    a.spill()
+    a.forget()
+
+    let slow: Vec<u64> = []
+    a.load(.W, XT0, XFRAME, slot_at(idx))
+    a.cmp_mem(XT0, XCTX, ctx_at(wasm.JIT_CTX_TABLE_LEN))
+    slow.push(a.jcc_ahead(CC_AE))
+    a.load(.X, XT1, XCTX, ctx_at(wasm.JIT_CTX_TABLE))
+    a.shift_imm(SH_SHL, .X, XT0, REF_SHIFT)
+    a.rx(NO_PRE, .X, MOV_LOAD, XT0, XT1, XT0, 0, .IfNeeded)
+    a.shift_imm(SH_SHL, .X, XT0, FUNC_ENTRY_SHIFT)
+    a.load(.X, XT1, XCTX, ctx_at(wasm.JIT_CTX_FUNCS))
+    a.alu(ALU_ADD, .X, XT1, XT0)
+    a.load(.X, XT0, XT1, 0)
+    a.mov_imm(XT2, ty.to_u64())
+    a.alu(ALU_CMP, .X, XT0, XT2)
+    slow.push(a.jcc_ahead(CC_NE))
+    a.load(.X, XT0, XT1, 8)
+    a.test(.X, XT0, XT0)
+    slow.push(a.jcc_ahead(CC_E))
+    let found = a.jmp_ahead()
+
+    for at in slow {
+        a.bind(at)
+    }
+    a.exit(wasm.JIT_CALL, pc)
+    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+    a.bind(found)
+    a.call_rax(base)
+}
+
+/// A table reference is 8 bytes; a `funcs` entry, `wasm.JIT_FUNC_WORDS` (2) words.
+const REF_SHIFT: u32 = 3
 
 priv fn X64.frame_by(mut a: X64, base: u32, m: Move) {
     let ext = if m == .Add { EXT_ADD } else { EXT_SUB }

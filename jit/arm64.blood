@@ -972,7 +972,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
                 a.call_out(pc, base)
             }
         }
-        .CallIndirect { base, .. } => a.call_out(pc, base),
+        .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
         // The shuffle mask rides in the next two ops.
         .VShuffle { .. } => {
             a.step(pc)
@@ -1772,6 +1772,63 @@ priv fn Asm.call_out(mut a: Asm, pc: u64, base: u32) {
     a.cbz_ahead(T0, base)
     a.reload()
 }
+
+// call_indirect through `wasm.JIT_TABLE` finds its native callee here;
+// anything else exits for Blood to resolve, or to trap.
+//   x9 = idx; cmp x9, len; b.hs slow
+//   x9 = table[x9]; x10 = funcs + x9 * 16
+//   ldr x9, [x10]; cmp x9, ty; b.ne slow
+//   ldr x9, [x10, #8]; cbz x9, slow; b call
+//   slow: exit JIT_CALL; ldr x9, target
+//   call: cbz x9, done; call x9; done:
+priv fn Asm.call_indirect(mut a: Asm, pc: u64, ty: u32, table: u32, idx: u32, base: u32) {
+    if table != wasm.JIT_TABLE {
+        a.call_out(pc, base)
+        return
+    }
+    a.flush()
+    a.spill()
+    a.forget()
+
+    let slow: Vec<u64> = []
+    a.mem_load(.W, T0, idx)
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_TABLE_LEN.to_u32())
+    a.cmp(.X, T0, T1)
+    slow.push(a.here())
+    a.put(B_COND | HS)
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_TABLE.to_u32())
+    a.put(ldr_base(.U64) | LDR_SCALED | (T0 << 16) | (T1 << 5) | T0)
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_FUNCS.to_u32())
+    a.add_lsl(T1, T1, T0, FUNC_ENTRY_SHIFT)
+    a.ldr_x(T0, T1, 0)
+    a.mov_imm(T2, ty.to_u64())
+    a.cmp(.X, T0, T2)
+    slow.push(a.here())
+    a.put(B_COND | NE)
+    a.ldr_x(T0, T1, 1)
+    slow.push(a.here())
+    a.put(CBZ_X | T0)
+    let found = a.here()
+    a.put(B)
+
+    for at in slow {
+        let _ = a.patch(at, .Imm19, a.here())
+    }
+    a.exit(wasm.JIT_CALL, pc)
+    a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
+    let _ = a.patch(found, .Imm26, a.here())
+    a.cbz_ahead(T0, base)
+    a.reload()
+}
+
+// Raw branches patched in place, and the scaled register-offset load.
+const B: u32 = 0x1400_0000
+const B_COND: u32 = 0x5400_0000
+const CBZ_X: u32 = 0xb400_0000
+/// ldr xt, [xn, xm, lsl #3]: the S bit of the register-offset form.
+const LDR_SCALED: u32 = 1 << 12
+/// A `funcs` entry is `wasm.JIT_FUNC_WORDS` (2) words: 16 bytes.
+const FUNC_ENTRY_SHIFT: u32 = 4
 
 // Skips, if `target` is 0, a native call to `target` at frame `base`.
 priv fn Asm.cbz_ahead(mut a: Asm, target: u32, base: u32) {

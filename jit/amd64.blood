@@ -2,7 +2,7 @@ namespace jit
 
 // The x86-64 code generator: an encoder, then the lowering of IR ops.
 // It mirrors arm64.blood: same templates, register cache and exits; it
-// shares that file's free types and fns (Sf, Target, Known, IntOp, Range,
+// shares that file's free types and fns (Sf, Target, IntOp, Range,
 // targets), as Blood keeps private methods file-local.
 //
 //   prologue │ op │ op │ ... │ leave │ trap stubs
@@ -126,7 +126,7 @@ priv struct X64 {
     /// When each register was last used, in ops: the oldest is evicted.
     used: Vec<u64>
     clock: u64
-    consts: Vec<Known>
+    consts: Consts
     /// Address slots already bounds-checked in this block.
     bounds: Vec<Bound>
     /// Operand-stack slots that are copies of a local: see arm64.blood.
@@ -173,7 +173,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -1136,8 +1136,7 @@ priv fn X64.flush(mut a: X64) {
             a.dirty[i] = false
         }
     }
-    for i in 0..a.consts.len() {
-        let k = a.consts[i]
+    for k in a.consts.list {
         if !k.dirty {
             continue
         }
@@ -1147,8 +1146,8 @@ priv fn X64.flush(mut a: X64) {
             a.mov_imm(XLINK, k.v)
             a.store(.X, XFRAME, slot_at(k.slot), XLINK)
         }
-        a.consts[i] = Known { dirty: false, ..k }
     }
+    consts_clean(mut a.consts)
 }
 
 // The frame dies at a return, but for its results below `n`: what the
@@ -1159,13 +1158,7 @@ priv fn X64.drop_from(mut a: X64, n: u32) {
             a.dirty[i] = false
         }
     }
-    let kept: Vec<Known> = []
-    for k in a.consts {
-        if k.slot < n {
-            kept.push(k)
-        }
-    }
-    a.consts = kept
+    consts_drop_from(mut a.consts, n)
     let live: Vec<Alias> = []
     for x in a.aliases {
         if x.temp < n {
@@ -1185,14 +1178,12 @@ priv fn X64.forget(mut a: X64) {
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
-    a.consts = []
+    consts_clear(mut a.consts)
 }
 
 priv fn X64.const_of(a: X64, slot: u32) -> Option<u64> {
-    for k in a.consts {
-        if k.slot == slot {
-            return .Some(k.v)
-        }
+    if consts_get(a.consts, slot) is .Some(k) {
+        return .Some(k.v)
     }
     .None
 }
@@ -1206,7 +1197,7 @@ priv fn X64.set_const(mut a: X64, slot: u32, v: u64) {
         return
     }
     a.uncache(slot)
-    a.consts.push(Known { slot, v, dirty: true })
+    consts_set(mut a.consts, slot, v)
 }
 
 priv fn X64.const_to_reg(mut a: X64, slot: u32, v: u64) {
@@ -1218,23 +1209,13 @@ priv fn X64.const_to_reg(mut a: X64, slot: u32, v: u64) {
 }
 
 priv fn X64.consts_dirty(a: X64, slot: u32) -> bool {
-    for k in a.consts {
-        if k.slot == slot {
-            return k.dirty
-        }
+    if consts_get(a.consts, slot) is .Some(k) {
+        return k.dirty
     }
     false
 }
 
-priv fn X64.drop_const(mut a: X64, slot: u32) {
-    let kept: Vec<Known> = []
-    for k in a.consts {
-        if k.slot != slot {
-            kept.push(k)
-        }
-    }
-    a.consts = kept
-}
+priv fn X64.drop_const(mut a: X64, slot: u32) { consts_drop(mut a.consts, slot) }
 
 priv fn X64.copy_slots(mut a: X64, from: u32, to: u32, n: u32) {
     if from == to {

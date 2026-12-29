@@ -102,7 +102,7 @@ priv struct Asm {
     used: Vec<u64>
     clock: u64
     /// Slots known to hold a constant, instead of a register.
-    consts: Vec<Known>
+    consts: Consts
     /// Address slots already bounds-checked in this block.
     bounds: Vec<Bound>
     /// Operand-stack slots that are copies of a local: see `Alias`.
@@ -151,13 +151,6 @@ priv struct Bound {
     end: u64
 }
 
-/// A slot holding a constant; dirty until written to memory.
-@derive(Copy)
-priv struct Known {
-    slot: u32
-    v: u64
-    dirty: bool
-}
 
 priv fn Asm.new() -> Asm {
     let held: Vec<u32> = []
@@ -173,7 +166,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: [], bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, form: .Short, pc: 0, block_end: 0 }
+    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, form: .Short, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -1509,8 +1502,7 @@ priv fn Asm.flush(mut a: Asm) {
             a.dirty[i] = false
         }
     }
-    for i in 0..a.consts.len() {
-        let k = a.consts[i]
+    for k in a.consts.list {
         if !k.dirty {
             continue
         }
@@ -1520,8 +1512,8 @@ priv fn Asm.flush(mut a: Asm) {
             a.mov_imm(LINK, k.v)
             a.mem_store(LINK, k.slot)
         }
-        a.consts[i] = Known { dirty: false, ..k }
     }
+    consts_clean(mut a.consts)
 }
 
 /// Empties the cache. Flush first, unless memory is already current.
@@ -1533,13 +1525,7 @@ priv fn Asm.drop_from(mut a: Asm, n: u32) {
             a.dirty[i] = false
         }
     }
-    let kept: Vec<Known> = []
-    for k in a.consts {
-        if k.slot < n {
-            kept.push(k)
-        }
-    }
-    a.consts = kept
+    consts_drop_from(mut a.consts, n)
     let live: Vec<Alias> = []
     for x in a.aliases {
         if x.temp < n {
@@ -1559,14 +1545,12 @@ priv fn Asm.forget(mut a: Asm) {
         a.held[i] = NO_SLOT
         a.dirty[i] = false
     }
-    a.consts = []
+    consts_clear(mut a.consts)
 }
 
 priv fn Asm.const_of(a: Asm, slot: u32) -> Option<u64> {
-    for k in a.consts {
-        if k.slot == slot {
-            return .Some(k.v)
-        }
+    if consts_get(a.consts, slot) is .Some(k) {
+        return .Some(k.v)
     }
     .None
 }
@@ -1581,7 +1565,7 @@ priv fn Asm.set_const(mut a: Asm, slot: u32, v: u64) {
         return
     }
     a.uncache(slot)
-    a.consts.push(Known { slot, v, dirty: true })
+    consts_set(mut a.consts, slot, v)
 }
 
 // A constant wider than one movz is read from a register: built once, it
@@ -1595,23 +1579,13 @@ priv fn Asm.const_to_reg(mut a: Asm, slot: u32, v: u64) {
 }
 
 priv fn Asm.consts_dirty(a: Asm, slot: u32) -> bool {
-    for k in a.consts {
-        if k.slot == slot {
-            return k.dirty
-        }
+    if consts_get(a.consts, slot) is .Some(k) {
+        return k.dirty
     }
     false
 }
 
-priv fn Asm.drop_const(mut a: Asm, slot: u32) {
-    let kept: Vec<Known> = []
-    for k in a.consts {
-        if k.slot != slot {
-            kept.push(k)
-        }
-    }
-    a.consts = kept
-}
+priv fn Asm.drop_const(mut a: Asm, slot: u32) { consts_drop(mut a.consts, slot) }
 
 priv fn Asm.fmem_load(mut a: Asm, rt: u32, slot: u32) {
     if slot <= IMM12_MAX {

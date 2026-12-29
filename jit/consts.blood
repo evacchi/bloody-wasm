@@ -1,0 +1,88 @@
+namespace jit
+
+// Slots known to hold a constant in the current block, for both
+// backends' register cache. A list for flushing, and an index by slot so
+// that lookups and removals don't scan: one huge block can know
+// thousands (wazero issue 1522's payload).
+//
+//   list:  [ {slot 7, v 1}, {slot 3, v 0} ]
+//   index: slot 3 -> 1, slot 7 -> 0, others NO_ENTRY
+
+/// A slot holding a constant; dirty until written to memory.
+@derive(Copy)
+priv struct Known {
+    slot: u32
+    v: u64
+    dirty: bool
+}
+
+priv struct Consts {
+    list: Vec<Known>
+    /// Per slot, its entry in `list`, or `NO_ENTRY`.
+    index: Vec<u64>
+}
+
+priv fn no_consts() -> Consts { Consts { list: [], index: [] } }
+
+priv fn consts_get(c: Consts, slot: u32) -> Option<Known> {
+    let s = slot.to_u64()
+    if s >= c.index.len() || c.index[s] == NO_ENTRY {
+        return .None
+    }
+    .Some(c.list[c.index[s]])
+}
+
+/// Records a dirty `v` in `slot`, replacing what it knew.
+priv fn consts_set(mut c: Consts, slot: u32, v: u64) {
+    consts_drop(mut c, slot)
+    let s = slot.to_u64()
+    if c.index.len() <= s {
+        c.index.reserve(s + 1 - c.index.len())
+        while c.index.len() <= s {
+            c.index.push(NO_ENTRY)
+        }
+    }
+    c.index[s] = c.list.len()
+    c.list.push(Known { slot, v, dirty: true })
+}
+
+// Removes `slot`'s entry: the last one takes its place.
+priv fn consts_drop(mut c: Consts, slot: u32) {
+    let s = slot.to_u64()
+    if s >= c.index.len() || c.index[s] == NO_ENTRY {
+        return
+    }
+    let at = c.index[s]
+    let last = c.list[c.list.len() - 1]
+    c.list[at] = last
+    c.index[last.slot.to_u64()] = at
+    let _ = c.list.pop() ?? last
+    c.index[s] = NO_ENTRY
+}
+
+/// Forgets every slot from `n` up.
+priv fn consts_drop_from(mut c: Consts, n: u32) {
+    let doomed: Vec<u32> = []
+    for k in c.list {
+        if k.slot >= n {
+            doomed.push(k.slot)
+        }
+    }
+    for s in doomed {
+        consts_drop(mut c, s)
+    }
+}
+
+priv fn consts_clear(mut c: Consts) {
+    for k in c.list {
+        c.index[k.slot.to_u64()] = NO_ENTRY
+    }
+    c.list = []
+}
+
+/// After a flush: every entry matches memory.
+priv fn consts_clean(mut c: Consts) {
+    for i in 0..c.list.len() {
+        c.list[i] = Known { dirty: false, ..c.list[i] }
+    }
+}

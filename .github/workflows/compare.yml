@@ -1,0 +1,61 @@
+name: Compare
+
+# A/B of each push against its parent over the Sightglass programs, on
+# one runner per architecture: shared runners drift between jobs, so
+# only builds timed side by side in one job compare. Reports; never fails.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit to compare HEAD against
+        default: HEAD^
+      runs:
+        description: Runs per program and build
+        default: "3"
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86-64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
+
+      - name: Fetch Sightglass programs
+        uses: actions/cache@v4
+        with:
+          path: out/sightglass
+          key: sightglass-${{ hashFiles('bench/sightglass.sh') }}
+      - run: bench/sightglass.sh
+
+      # The base gets HEAD's harness: only the runtime under it differs.
+      - name: Build both
+        run: |
+          blood build wasmbench.main --release -o out/wasmbench
+          git worktree add -q ../base "${{ inputs.base || 'HEAD^' }}"
+          rm -rf ../base/wasmbench
+          cp -r wasmbench ../base/wasmbench
+          (cd ../base && blood build wasmbench.main --release -o out/wasmbench)
+
+      - name: Compare
+        run: |
+          bench/compare.sh ../base/out/wasmbench out/wasmbench ${{ inputs.runs || '3' }} | tee compare.txt
+          {
+            echo "### ${{ matrix.arch }}: HEAD / ${{ inputs.base || 'HEAD^' }}"
+            echo '```'
+            cat compare.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

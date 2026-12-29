@@ -986,7 +986,9 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .VTest { op, d, a: x } => a.vtest(op, d, x),
         .VExtract { op, d, a: x, lane } => a.vextract(op, d, x, lane),
         .VReplace { op, a: x, b, lane } => a.vreplace(op, x, b, lane),
-        .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
+        .VLoad { op, d, a: x, off } => a.vload(op, d, x, off),
+        .VLoadLane { op, a: x, v, off, lane } => a.vload_lane(op, x, v, off, lane),
+        .VStoreLane { op, a: x, v, off, lane } => a.vstore_lane(op, x, v, off, lane),
         .VStore(x) => a.vstore(x),
 
         // Slots.
@@ -3759,14 +3761,81 @@ const LDR_Q: u32 = 0x3ce0_6800
 const STR_Q: u32 = 0x3ca0_6800
 const V128_BYTES: u32 = 16
 
-priv fn Asm.vload(mut a: Asm, pc: u64, op: u32, d: u32, x: u32, off: u32) {
-    if op != wasm.V128_LOAD {
-        a.step(pc)
+/// ldr and str of bt, ht, st and dt, register offset, by LANE_*.
+const LDR_FP: [u32; 4] = [0x3c60_6800, 0x7c60_6800, 0xbc60_6800, 0xfc60_6800]
+const STR_FP: [u32; 4] = [0x3c20_6800, 0x7c20_6800, 0xbc20_6800, 0xfc20_6800]
+
+/// The extend widening a `load*x*` op's bytes.
+priv fn load_ext_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.V128_LOAD8X8_S => .Some(SXTL_V | XTL_8),
+        wasm.V128_LOAD8X8_U => .Some(UXTL_V | XTL_8),
+        wasm.V128_LOAD16X4_S => .Some(SXTL_V | XTL_16),
+        wasm.V128_LOAD16X4_U => .Some(UXTL_V | XTL_16),
+        wasm.V128_LOAD32X2_S => .Some(SXTL_V | XTL_32),
+        wasm.V128_LOAD32X2_U => .Some(UXTL_V | XTL_32),
+        _ => .None,
+    }
+}
+
+// A short load fills the low lane of q0 and zeroes the rest, as load*_zero
+// wants; then a widening or a splat:
+//   ldr d0, [x9, #off]; sxtl v0.8h, v0.8b    (load8x8_s)
+//   ldr h0, [x9, #off]; dup v0.8h, v0.h[0]   (load16_splat)
+priv fn Asm.vload(mut a: Asm, op: u32, d: u32, x: u32, off: u32) {
+    let size = wasm.load_size(op).to_u32()
+    a.ea(x, off, size)
+    if size == V128_BYTES {
+        a.access(LDR_Q, V128_BYTES, Q0, off)
+        a.vdst(d, Q0)
         return
     }
-    a.ea(x, off, V128_BYTES)
-    a.access(LDR_Q, V128_BYTES, Q0, off)
+
+    let sz = lane_sz(size.to_u64() * BYTE_BITS.to_u64())
+    a.access(LDR_FP[sz.to_u64()], size, Q0, off)
+    if load_ext_of(op) is .Some(e) {
+        a.v2(e, Q0, Q0)
+    }
+    if op >= wasm.V128_LOAD8_SPLAT && op <= wasm.V128_LOAD64_SPLAT {
+        a.put(DUP_ELEM | lane_sel(sz, 0) | (Q0 << 5) | Q0)
+    }
     a.vdst(d, Q0)
+}
+
+// The lane loads into q1, then moves into the vector, which replaces the
+// address slot:
+//   ldr h1, [x9, #off]; mov v0.h[lane], v1.h[0]
+priv fn Asm.vload_lane(mut a: Asm, op: u32, x: u32, v: u32, off: u32, lane: u32) {
+    let bits = wasm.lane_bits(op)
+    let sz = lane_sz(bits)
+    let size = (bits / BYTE_BITS.to_u64()).to_u32()
+    a.ea(x, off, size)
+    a.vsrc(v, Q0)
+    a.access(LDR_FP[sz.to_u64()], size, Q1, off)
+    a.put(INS_ELEM | lane_sel(sz, lane) | (Q1 << 5) | Q0)
+    a.vdst(x, Q0)
+}
+
+// Only the slot holding the lane is read; a lane past its first moves to
+// q1 to be stored:
+//   mov h1, v_half.h[i]; str h1, [x9, #off]
+priv fn Asm.vstore_lane(mut a: Asm, op: u32, x: u32, v: u32, off: u32, lane: u32) {
+    let bits = wasm.lane_bits(op)
+    let sz = lane_sz(bits)
+    let size = (bits / BYTE_BITS.to_u64()).to_u32()
+    let per = HALF_BYTES >> sz
+    let half = lane / per
+    let i = lane % per
+    let h = a.fsrc(v + half, Q0)
+    a.popped(v + 1 - half)
+    a.ea(x, off, size)
+
+    let r = h
+    if i != 0 {
+        a.put(DUP_SCALAR | lane_sel(sz, i) | (h << 5) | Q1)
+        r = Q1
+    }
+    a.access(STR_FP[sz.to_u64()], size, r, off)
 }
 
 priv fn Asm.vstore(mut a: Asm, x: wasm.St) {

@@ -1,0 +1,14 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_basic.wast",
+ "commands": [
+  {"type": "module", "line": 4, "name": "$empty", "filename": "wazero_e2e_basic.0.wasm"}, 
+  {"type": "assert_return", "line": 8, "action": {"type": "invoke", "module": "$empty", "field": "f", "args": []}, "expected": []}, 
+  {"type": "module", "line": 11, "name": "$only_return", "filename": "wazero_e2e_basic.1.wasm"}, 
+  {"type": "assert_return", "line": 16, "action": {"type": "invoke", "module": "$only_return", "field": "f", "args": []}, "expected": []}, 
+  {"type": "module", "line": 19, "name": "$selects", "filename": "wazero_e2e_basic.2.wasm"}, 
+  {"type": "assert_return", "line": 45, "action": {"type": "invoke", "module": "$selects", "field": "f", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "1"}, {"type": "i64", "value": "200"}, {"type": "i64", "value": "100"}, {"type": "f32", "value": "1077936128"}, {"type": "f32", "value": "1092616192"}, {"type": "f64", "value": "13861755956823169434"}, {"type": "f64", "value": "13979912523730649088"}]}, "expected": [{"type": "i32", "value": "1"}, {"type": "i64", "value": "200"}, {"type": "f32", "value": "1077936128"}, {"type": "f64", "value": "13861755956823169434"}]}, 
+  {"type": "module", "line": 48, "name": "$swap", "filename": "wazero_e2e_basic.3.wasm"}, 
+  {"type": "assert_return", "line": 54, "action": {"type": "invoke", "module": "$swap", "field": "f", "args": [{"type": "i32", "value": "4294967295"}, {"type": "i32", "value": "2147483647"}]}, "expected": [{"type": "i32", "value": "2147483647"}, {"type": "i32", "value": "4294967295"}]}, 
+  {"type": "module", "line": 57, "name": "$consts", "filename": "wazero_e2e_basic.4.wasm"}, 
+  {"type": "assert_return", "line": 65, "action": {"type": "invoke", "module": "$consts", "field": "f", "args": []}, "expected": [{"type": "i32", "value": "1"}, {"type": "i64", "value": "2"}, {"type": "f32", "value": "1107296256"}, {"type": "f64", "value": "4634204016564240384"}]}, 
+  {"type": "module", "line": 68, "name": "$unreachable", "filename": "wazero_e2e_basic.5.wasm"}, 
+  {"type": "assert_trap", "line": 73, "action": {"type": "invoke", "module": "$unreachable", "field": "f", "args": []}, "text": "unreachable", "expected": []}]}

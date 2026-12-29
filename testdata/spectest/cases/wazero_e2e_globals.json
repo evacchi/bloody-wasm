@@ -1,0 +1,8 @@
+{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_globals.wast",
+ "commands": [
+  {"type": "module", "line": 4, "name": "$globals_get", "filename": "wazero_e2e_globals.0.wasm"}, 
+  {"type": "assert_return", "line": 18, "action": {"type": "invoke", "module": "$globals_get", "field": "f", "args": []}, "expected": [{"type": "i32", "value": "2147483648"}, {"type": "i64", "value": "9223372036854775808"}, {"type": "f32", "value": "2139095039"}, {"type": "f64", "value": "9218868437227405311"}, {"type": "v128", "lane_type": "i64", "value": ["1234", "5678"]}]}, 
+  {"type": "module", "line": 21, "name": "$globals_set", "filename": "wazero_e2e_globals.1.wasm"}, 
+  {"type": "assert_return", "line": 45, "action": {"type": "invoke", "module": "$globals_set", "field": "f", "args": []}, "expected": [{"type": "i32", "value": "1"}, {"type": "i64", "value": "2"}, {"type": "f32", "value": "1077936128"}, {"type": "f64", "value": "4616189618054758400"}, {"type": "v128", "lane_type": "i64", "value": ["10", "20"]}]}, 
+  {"type": "module", "line": 48, "name": "$globals_mutable", "filename": "wazero_e2e_globals.2.wasm"}, 
+  {"type": "assert_return", "line": 76, "action": {"type": "invoke", "module": "$globals_mutable", "field": "f", "args": []}, "expected": [{"type": "i32", "value": "100"}, {"type": "i64", "value": "200"}, {"type": "f32", "value": "1133903872"}, {"type": "f64", "value": "4645744490609377280"}, {"type": "i32", "value": "1"}, {"type": "i64", "value": "2"}, {"type": "f32", "value": "1077936128"}, {"type": "f64", "value": "4616189618054758400"}]}]}

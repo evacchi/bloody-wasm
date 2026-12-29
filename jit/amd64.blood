@@ -2578,6 +2578,30 @@ const X_SWAP_DWORDS: u32 = 0xb1
 const X_DWORD_BITS: u32 = 32
 const X_SIGN_SHIFT: u32 = 31
 
+// Packed float ops: no prefix for f32 lanes, 66 for f64 lanes.
+const X_ANDNP: u32 = 0x0f55
+const X_XORP: u32 = 0x0f57
+const X_CMPP: u32 = 0x0fc2
+const X_ROUNDPS: u32 = 0x0f3a08
+const X_ROUNDPD: u32 = 0x0f3a09
+
+/// cmpps / cmppd predicates; NEQ is true on unordered, as Wasm's ne.
+const X_CMP_EQ: u32 = 0
+const X_CMP_LT: u32 = 1
+const X_CMP_LE: u32 = 2
+const X_CMP_UNORD: u32 = 3
+const X_CMP_NEQ: u32 = 4
+
+/// A NaN mask shifted right this far keeps sign, exponent and quiet bit
+/// clear: and-not with it leaves a canonical NaN.
+const X_NAN_SHIFT_F32: u32 = 10
+const X_NAN_SHIFT_F64: u32 = 13
+const X_SIGN_SHIFT_F64: u32 = 63
+
+/// Integer compares: per lane width from i8x16.eq, ten opcodes in
+/// `xcmp_at` order.
+const X_ICMPS: u32 = 10
+
 // ── SIMD: lowering ──
 
 /// The operands' order in xmm0, xmm1: `Swap` puts the second first.
@@ -2587,14 +2611,61 @@ priv enum XOrder {
     Swap
 }
 
+/// Integer lane widths.
+@derive(Copy, Eq)
+priv enum XLane {
+    B
+    W
+    D
+    Q
+}
+
+@derive(Copy, Eq)
+priv enum XCmp {
+    Eq
+    Ne
+    LtS
+    LtU
+    GtS
+    GtU
+    LeS
+    LeU
+    GeS
+    GeU
+}
+
+/// Whether a compare's mask is negated last.
+@derive(Copy, Eq)
+priv enum XPolarity {
+    Same
+    Inverted
+}
+
 /// How a binary vector op lowers.
 @derive(Copy)
 priv enum XBin {
     /// One instruction: xmm0 = xmm0 op xmm1.
     One { pre: u32, enc: u32, order: XOrder }
     I64Mul
+    ICmp { lane: XLane, kind: XCmp }
+    /// cmpps / cmppd.
+    FCmp { sf: Sf, pred: u32, order: XOrder }
+    FMin(Sf)
+    FMax(Sf)
     Step
 }
+
+/// The packed-float prefix: none for f32 lanes, 66 for f64.
+priv fn xpk(sf: Sf) -> u32 {
+    match sf {
+        .W => NO_PRE,
+        .X => P66,
+    }
+}
+
+priv fn xfp(sf: Sf, enc: u32) -> XBin { .One { pre: xpk(sf), enc, order: .Keep } }
+
+priv fn xfcmp(sf: Sf, pred: u32, order: XOrder) -> XBin { .FCmp { sf, pred, order } }
 
 priv fn xone(enc: u32) -> XBin { .One { pre: P66, enc, order: .Keep } }
 
@@ -2639,7 +2710,73 @@ priv fn xbin_of(op: u32) -> XBin {
         wasm.I16X8_MUL => xone(X_PMULLW),
         wasm.I32X4_MUL => xone(X_PMULLD),
         wasm.I64X2_MUL => .I64Mul,
-        _ => .Step,
+
+        wasm.I64X2_EQ => .ICmp { lane: .Q, kind: .Eq },
+        wasm.I64X2_NE => .ICmp { lane: .Q, kind: .Ne },
+        wasm.I64X2_LT_S => .ICmp { lane: .Q, kind: .LtS },
+        wasm.I64X2_GT_S => .ICmp { lane: .Q, kind: .GtS },
+        wasm.I64X2_LE_S => .ICmp { lane: .Q, kind: .LeS },
+        wasm.I64X2_GE_S => .ICmp { lane: .Q, kind: .GeS },
+
+        // a > b is b < a; pmin and pmax pick the first on NaN or equal.
+        wasm.F32X4_EQ => xfcmp(.W, X_CMP_EQ, .Keep),
+        wasm.F32X4_NE => xfcmp(.W, X_CMP_NEQ, .Keep),
+        wasm.F32X4_LT => xfcmp(.W, X_CMP_LT, .Keep),
+        wasm.F32X4_GT => xfcmp(.W, X_CMP_LT, .Swap),
+        wasm.F32X4_LE => xfcmp(.W, X_CMP_LE, .Keep),
+        wasm.F32X4_GE => xfcmp(.W, X_CMP_LE, .Swap),
+        wasm.F64X2_EQ => xfcmp(.X, X_CMP_EQ, .Keep),
+        wasm.F64X2_NE => xfcmp(.X, X_CMP_NEQ, .Keep),
+        wasm.F64X2_LT => xfcmp(.X, X_CMP_LT, .Keep),
+        wasm.F64X2_GT => xfcmp(.X, X_CMP_LT, .Swap),
+        wasm.F64X2_LE => xfcmp(.X, X_CMP_LE, .Keep),
+        wasm.F64X2_GE => xfcmp(.X, X_CMP_LE, .Swap),
+        wasm.F32X4_ADD => xfp(.W, SSE_ADD),
+        wasm.F32X4_SUB => xfp(.W, SSE_SUB),
+        wasm.F32X4_MUL => xfp(.W, SSE_MUL),
+        wasm.F32X4_DIV => xfp(.W, SSE_DIV),
+        wasm.F32X4_MIN => .FMin(.W),
+        wasm.F32X4_MAX => .FMax(.W),
+        wasm.F32X4_PMIN => .One { pre: NO_PRE, enc: SSE_MIN, order: .Swap },
+        wasm.F32X4_PMAX => .One { pre: NO_PRE, enc: SSE_MAX, order: .Swap },
+        wasm.F64X2_ADD => xfp(.X, SSE_ADD),
+        wasm.F64X2_SUB => xfp(.X, SSE_SUB),
+        wasm.F64X2_MUL => xfp(.X, SSE_MUL),
+        wasm.F64X2_DIV => xfp(.X, SSE_DIV),
+        wasm.F64X2_MIN => .FMin(.X),
+        wasm.F64X2_MAX => .FMax(.X),
+        wasm.F64X2_PMIN => .One { pre: P66, enc: SSE_MIN, order: .Swap },
+        wasm.F64X2_PMAX => .One { pre: P66, enc: SSE_MAX, order: .Swap },
+        _ => xicmp_of(op),
+    }
+}
+
+// i8x16 to i32x4 compares: a lane width, then the compare.
+priv fn xicmp_of(op: u32) -> XBin {
+    if op < wasm.I8X16_EQ || op > wasm.I32X4_GE_U {
+        return .Step
+    }
+    let i = op - wasm.I8X16_EQ
+    let lane: XLane = match i / X_ICMPS {
+        0 => .B,
+        1 => .W,
+        _ => .D,
+    }
+    .ICmp { lane, kind: xcmp_at(i % X_ICMPS) }
+}
+
+priv fn xcmp_at(i: u32) -> XCmp {
+    match i {
+        0 => .Eq,
+        1 => .Ne,
+        2 => .LtS,
+        3 => .LtU,
+        4 => .GtS,
+        5 => .GtU,
+        6 => .LeS,
+        7 => .LeU,
+        8 => .GeS,
+        _ => .GeU,
     }
 }
 
@@ -2649,7 +2786,7 @@ priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
         a.step(pc)
         return
     }
-    let swap = k is .One { order: .Swap, .. }
+    let swap = k is .One { order: .Swap, .. } || k is .FCmp { order: .Swap, .. }
     a.vsrc(if swap { y } else { x }, XQ0)
     a.vsrc(if swap { x } else { y }, XQ1)
     let r = match k {
@@ -2658,9 +2795,188 @@ priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
             XQ0
         }
         .I64Mul => a.vmul64(),
+        .ICmp { lane, kind } => a.vicmp(lane, kind),
+        .FCmp { sf, pred, .. } => {
+            a.sse(xpk(sf), X_CMPP, XQ0, XQ1)
+            a.byte(pred)
+            XQ0
+        }
+        .FMin(sf) => a.vfmin(sf),
+        .FMax(sf) => a.vfmax(sf),
         .Step => XQ0,
     }
     a.vdst(d, r)
+}
+
+// Compares of xmm0, xmm1; returns the register holding the mask. SSE has
+// only eq and signed gt: a >= b is a == max(a, b), a <= b a == min(a, b),
+// and the rest their negations.
+priv fn X64.vicmp(mut a: X64, l: XLane, k: XCmp) -> u32 {
+    if l == .Q {
+        return a.vicmp64(k)
+    }
+    let eq = xeq(l)
+    match k {
+        .Eq => a.vcmp_eq(eq, .Same),
+        .Ne => a.vcmp_eq(eq, .Inverted),
+        .GtS => {
+            a.sse(P66, xgt(l), XQ0, XQ1)
+            XQ0
+        }
+        .LtS => {
+            a.sse(P66, xgt(l), XQ1, XQ0)
+            XQ1
+        }
+        .GeS => a.vcmp_bound(xmax(l, .Signed), eq, .Same),
+        .LeS => a.vcmp_bound(xmin(l, .Signed), eq, .Same),
+        .GeU => a.vcmp_bound(xmax(l, .Unsigned), eq, .Same),
+        .LeU => a.vcmp_bound(xmin(l, .Unsigned), eq, .Same),
+        .GtU => a.vcmp_bound(xmin(l, .Unsigned), eq, .Inverted),
+        .LtU => a.vcmp_bound(xmax(l, .Unsigned), eq, .Inverted),
+    }
+}
+
+priv fn X64.vcmp_eq(mut a: X64, eq: u32, p: XPolarity) -> u32 {
+    a.sse(P66, eq, XQ0, XQ1)
+    if p == .Inverted {
+        a.vnot(XQ0)
+    }
+    XQ0
+}
+
+// xmm0 == bound(xmm0, xmm1), bound a min or max:
+//   pmaxsb xmm1, xmm0; pcmpeqb xmm0, xmm1
+priv fn X64.vcmp_bound(mut a: X64, bound: u32, eq: u32, p: XPolarity) -> u32 {
+    a.sse(P66, bound, XQ1, XQ0)
+    a.vcmp_eq(eq, p)
+}
+
+priv fn X64.vicmp64(mut a: X64, k: XCmp) -> u32 {
+    match k {
+        .Eq => a.vcmp_eq(X_PCMPEQQ, .Same),
+        .Ne => a.vcmp_eq(X_PCMPEQQ, .Inverted),
+        .GtS => a.vgt64(XQ0, XQ1),
+        .LtS => a.vgt64(XQ1, XQ0),
+        .LeS => {
+            let r = a.vgt64(XQ0, XQ1)
+            a.vnot(r)
+            r
+        }
+        _ => {
+            let r = a.vgt64(XQ1, XQ0)
+            a.vnot(r)
+            r
+        }
+    }
+}
+
+// pcmpgtq is SSE4.2. x > y is the sign of y - x, unless that overflows
+// (Hacker's Delight 2-12): d = y - x; s = d ^ ((x ^ y) & (d ^ y)).
+//   xmm15 = y; psubq xmm15, x; pxor x, y; pxor y, xmm15; pand x, y
+//   pxor x, xmm15; pshufd x, x, 0xf5; psrad x, 31
+// Returns x, which holds the mask; y is clobbered.
+priv fn X64.vgt64(mut a: X64, x: u32, y: u32) -> u32 {
+    a.movaps(XQ_HIGH, y)
+    a.sse(P66, X_PSUBQ, XQ_HIGH, x)
+    a.sse(P66, X_PXOR, x, y)
+    a.sse(P66, X_PXOR, y, XQ_HIGH)
+    a.sse(P66, X_PAND, x, y)
+    a.sse(P66, X_PXOR, x, XQ_HIGH)
+    a.sse(P66, PSHUFD, x, x)
+    a.byte(X_ODD_DWORDS)
+    a.vshift_by(X_SHIFT_D, X_EXT_SRA, x, X_SIGN_SHIFT)
+    x
+}
+
+priv fn xeq(l: XLane) -> u32 {
+    match l {
+        .B => X_PCMPEQB,
+        .W => X_PCMPEQW,
+        .D => X_PCMPEQD,
+        .Q => X_PCMPEQQ,
+    }
+}
+
+priv fn xgt(l: XLane) -> u32 {
+    match l {
+        .B => X_PCMPGTB,
+        .W => X_PCMPGTW,
+        _ => X_PCMPGTD,
+    }
+}
+
+priv fn xmin(l: XLane, s: Sign) -> u32 {
+    let signed = s == .Signed
+    match l {
+        .B => if signed { X_PMINSB } else { X_PMINUB },
+        .W => if signed { X_PMINSW } else { X_PMINUW },
+        _ => if signed { X_PMINSD } else { X_PMINUD },
+    }
+}
+
+priv fn xmax(l: XLane, s: Sign) -> u32 {
+    let signed = s == .Signed
+    match l {
+        .B => if signed { X_PMAXSB } else { X_PMAXUB },
+        .W => if signed { X_PMAXSW } else { X_PMAXUW },
+        _ => if signed { X_PMAXSD } else { X_PMAXUD },
+    }
+}
+
+/// The shift-by-immediate group for a float lane's width.
+priv fn xshift_group(sf: Sf) -> u32 {
+    match sf {
+        .W => X_SHIFT_D,
+        .X => X_SHIFT_Q,
+    }
+}
+
+priv fn xnan_shift(sf: Sf) -> u32 {
+    match sf {
+        .W => X_NAN_SHIFT_F32,
+        .X => X_NAN_SHIFT_F64,
+    }
+}
+
+// Wasm min: NaN if either is, and min(-0, +0) = -0. minps returns its
+// second operand on NaN or equal, so both orders are or-ed (wazero):
+//   xmm15 = y; minps xmm15, x; minps x, y; y = x; orps x, xmm15
+//   cmpunordps y, xmm15; orps x, y; psrld y, 10; andnps y, x
+priv fn X64.vfmin(mut a: X64, sf: Sf) -> u32 {
+    let p = xpk(sf)
+    a.movaps(XQ_HIGH, XQ1)
+    a.sse(p, SSE_MIN, XQ_HIGH, XQ0)
+    a.sse(p, SSE_MIN, XQ0, XQ1)
+    a.movaps(XQ1, XQ0)
+    a.sse(p, PS_OR, XQ0, XQ_HIGH)
+    a.sse(p, X_CMPP, XQ1, XQ_HIGH)
+    a.byte(X_CMP_UNORD)
+    a.sse(p, PS_OR, XQ0, XQ1)
+    a.vshift_by(xshift_group(sf), X_EXT_SRL, XQ1, xnan_shift(sf))
+    a.sse(p, X_ANDNP, XQ1, XQ0)
+    XQ1
+}
+
+// Wasm max: as min, but max(-0, +0) = +0; the difference of both orders
+// fixes the sign (wazero):
+//   xmm15 = y; maxps xmm15, x; maxps x, y; y = x; xorps y, xmm15
+//   orps x, y; xmm15 = x; subps xmm15, y; cmpunordps x, x
+//   psrld x, 10; andnps x, xmm15
+priv fn X64.vfmax(mut a: X64, sf: Sf) -> u32 {
+    let p = xpk(sf)
+    a.movaps(XQ_HIGH, XQ1)
+    a.sse(p, SSE_MAX, XQ_HIGH, XQ0)
+    a.sse(p, SSE_MAX, XQ0, XQ1)
+    a.movaps(XQ1, XQ0)
+    a.sse(p, X_XORP, XQ1, XQ_HIGH)
+    a.sse(p, PS_OR, XQ0, XQ1)
+    a.movaps(XQ_HIGH, XQ0)
+    a.sse(p, SSE_SUB, XQ_HIGH, XQ1)
+    a.sse(p, X_CMPP, XQ0, XQ0)
+    a.byte(X_CMP_UNORD)
+    a.vshift_by(xshift_group(sf), X_EXT_SRL, XQ0, xnan_shift(sf))
+    a.sse(p, X_ANDNP, XQ0, XQ_HIGH)
+    XQ0
 }
 
 // No pmullq before AVX-512. Per lane, with 32-bit halves a = a1:a0 and
@@ -2691,6 +3007,11 @@ priv enum XUn {
     /// 0 - x, with this subtraction.
     Neg(u32)
     I64Abs
+    /// Clears or flips the sign bits.
+    FAbs(Sf)
+    FNeg(Sf)
+    /// roundps / roundpd with this mode.
+    Round { sf: Sf, mode: u32 }
     Step
 }
 
@@ -2705,6 +3026,21 @@ priv fn xun_of(op: u32) -> XUn {
         wasm.I16X8_NEG => .Neg(X_PSUBW),
         wasm.I32X4_NEG => .Neg(X_PSUBD),
         wasm.I64X2_NEG => .Neg(X_PSUBQ),
+
+        wasm.F32X4_ABS => .FAbs(.W),
+        wasm.F32X4_NEG => .FNeg(.W),
+        wasm.F32X4_SQRT => .One { pre: NO_PRE, enc: SSE_SQRT },
+        wasm.F32X4_CEIL => .Round { sf: .W, mode: ROUND_CEIL },
+        wasm.F32X4_FLOOR => .Round { sf: .W, mode: ROUND_FLOOR },
+        wasm.F32X4_TRUNC => .Round { sf: .W, mode: ROUND_TRUNC },
+        wasm.F32X4_NEAREST => .Round { sf: .W, mode: ROUND_NEAREST },
+        wasm.F64X2_ABS => .FAbs(.X),
+        wasm.F64X2_NEG => .FNeg(.X),
+        wasm.F64X2_SQRT => .One { pre: P66, enc: SSE_SQRT },
+        wasm.F64X2_CEIL => .Round { sf: .X, mode: ROUND_CEIL },
+        wasm.F64X2_FLOOR => .Round { sf: .X, mode: ROUND_FLOOR },
+        wasm.F64X2_TRUNC => .Round { sf: .X, mode: ROUND_TRUNC },
+        wasm.F64X2_NEAREST => .Round { sf: .X, mode: ROUND_NEAREST },
         _ => .Step,
     }
 }
@@ -2731,6 +3067,14 @@ priv fn X64.vun(mut a: X64, pc: u64, op: u32, d: u32, x: u32) {
             XQ1
         }
         .I64Abs => a.vabs64(),
+        .FAbs(sf) => a.vfsign(sf, .Abs),
+        .FNeg(sf) => a.vfsign(sf, .Neg),
+        .Round { sf, mode } => {
+            let enc = if sf == .W { X_ROUNDPS } else { X_ROUNDPD }
+            a.sse(P66, enc, XQ0, XQ0)
+            a.byte(mode)
+            XQ0
+        }
         .Step => XQ0,
     }
     a.vdst(d, r)
@@ -2744,6 +3088,30 @@ priv fn X64.vabs64(mut a: X64) -> u32 {
     a.vshift_by(X_SHIFT_D, X_EXT_SRA, XQ_HIGH, X_SIGN_SHIFT)
     a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
     a.sse(P66, X_PSUBQ, XQ0, XQ_HIGH)
+    XQ0
+}
+
+/// What a float sign op does to the sign bits.
+@derive(Copy, Eq)
+priv enum XSignOp {
+    Abs
+    Neg
+}
+
+// On the bits, so NaN payloads pass through: a mask from all ones,
+//   abs: pcmpeqd xmm1, xmm1; psrld xmm1, 1; andps xmm0, xmm1
+//   neg: pcmpeqd xmm1, xmm1; pslld xmm1, 31; xorps xmm0, xmm1
+priv fn X64.vfsign(mut a: X64, sf: Sf, k: XSignOp) -> u32 {
+    let g = xshift_group(sf)
+    a.sse(P66, X_PCMPEQD, XQ1, XQ1)
+    if k == .Abs {
+        a.vshift_by(g, X_EXT_SRL, XQ1, 1)
+        a.sse(xpk(sf), PS_AND, XQ0, XQ1)
+        return XQ0
+    }
+    let sign = if sf == .W { X_SIGN_SHIFT } else { X_SIGN_SHIFT_F64 }
+    a.vshift_by(g, X_EXT_SLL, XQ1, sign)
+    a.sse(xpk(sf), X_XORP, XQ0, XQ1)
     XQ0
 }
 

@@ -50,17 +50,19 @@ pub layer Host.None: Host {
 pub struct Memory {
     priv bytes: Vec<u8>
     priv max_pages: u64
+    /// The max as declared: `max_pages` can't tell 65536 from none.
+    priv declared_max: Option<u32>
 }
 
 pub fn Memory.new(l: Limits) -> Memory {
     let bytes: Vec<u8> = []
     bytes.resize_u8(l.min.to_u64() * PAGE_SIZE, 0)
     let max = if l.max is .Some(m) { m.to_u64() } else { MAX_PAGES_U64 }
-    Memory { bytes, max_pages: max }
+    Memory { bytes, max_pages: max, declared_max: l.max }
 }
 
 pub fn Memory.empty() -> Memory {
-    Memory { bytes: [], max_pages: 0 }
+    Memory { bytes: [], max_pages: 0, declared_max: .Some(0) }
 }
 
 pub fn Memory.pages(m: Memory) -> u64 { m.bytes.len() / PAGE_SIZE }
@@ -294,8 +296,7 @@ pub fn Store.table_type(s: Store, t: u32) -> TableType {
 
 pub fn Store.memory_limits(s: Store, m: u32) -> Limits {
     let mem = s.st.mems[m]
-    let max: Option<u32> = if mem.max_pages == MAX_PAGES_U64 { .None } else { .Some(mem.max_pages.to_u32()) }
-    Limits { min: mem.pages().to_u32(), max }
+    Limits { min: mem.pages().to_u32(), max: mem.declared_max }
 }
 
 pub fn Store.memory(s: Store, m: u32) -> view Memory { s.st.mems[m] }

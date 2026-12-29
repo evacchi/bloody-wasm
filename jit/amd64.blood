@@ -633,8 +633,8 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             }
         }
         .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
-        .VShuffle { .. } => {
-            a.step(pc)
+        .VShuffle { d, a: x, b } => {
+            a.vshuffle(code, pc, d, x, b)
             return 3
         }
         .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
@@ -2476,7 +2476,8 @@ priv fn X64.mem_fill(mut a: X64, base: u32) {
 //   gather  x:  movq q, xmm(x); punpcklqdq q, xmm(x+1)
 //   scatter d:  movq xmm(d), q; pshufd xmm(d+1), q, 0xee
 //
-// Opcodes not lowered yet run in the interpreter, one `step` each.
+// The baseline is SSE4.1. Lane ops touch only the half holding the lane.
+// An unknown opcode runs in the interpreter, one `step`.
 
 // Vector scratch: xmm0, xmm1; xmm15 carries a high half while gathering.
 const XQ0: u32 = XV0
@@ -2569,6 +2570,12 @@ const X_PMAXUW: u32 = 0x0f383e
 const X_PMAXUD: u32 = 0x0f383f
 const X_PMULLD: u32 = 0x0f3840
 const X_PMOVSXBW: u32 = 0x0f3820
+const X_PACKUSDW: u32 = 0x0f382b
+const X_PMADDWD: u32 = 0x0ff5
+const X_PMADDUBSW: u32 = 0x0f3804
+const X_PMULHW: u32 = 0x0fe5
+const X_PMULHUW: u32 = 0x0fe4
+const X_PMULDQ: u32 = 0x0f3828
 const X_PMOVSXWD: u32 = 0x0f3823
 const X_PMOVSXDQ: u32 = 0x0f3825
 const X_PMOVZXBW: u32 = 0x0f3830
@@ -2615,6 +2622,11 @@ const X_EXT_SLL: u32 = 6
 /// each quadword.
 const X_ODD_DWORDS: u32 = 0xf5
 const X_SWAP_DWORDS: u32 = 0xb1
+/// pshufd: dwords 0, 0, 1, 1 and 2, 2, 3, 3, so pmuldq sees each one.
+const X_LOW_PAIR: u32 = 0x50
+const X_HIGH_PAIR: u32 = 0xfa
+/// shufps: dwords 0 and 2 of the first operand, then of the second.
+const X_EVEN_DWORDS: u32 = 0x88
 
 /// pshufd orders: dword 0 everywhere; quadword 0 twice.
 const X_DWORD0: u32 = 0x00
@@ -2628,6 +2640,12 @@ const X_SIGN_SHIFT: u32 = 31
 
 // Packed float ops: no prefix for f32 lanes, 66 for f64 lanes.
 const X_MOVMSK: u32 = 0x0f50
+const X_UNPCKLPS: u32 = 0x0f14
+/// cvtdq2ps; cvttps2dq after F3.
+const X_CVT_DQ_PS: u32 = 0x0f5b
+/// cvttpd2dq after 66; cvtdq2pd after F3.
+const X_CVT_DQ_PD: u32 = 0x0fe6
+const X_SHUFPS: u32 = 0x0fc6
 const X_ANDNP: u32 = 0x0f55
 const X_XORP: u32 = 0x0f57
 const X_CMPP: u32 = 0x0fc2
@@ -2651,6 +2669,28 @@ const X_SIGN_SHIFT_F64: u32 = 63
 const X_SIGN64: u64 = 0x8000_0000_0000_0000
 /// A byte's bits: shifted, it masks what an 8-bit lane keeps.
 const X_BYTE_MASK: u64 = 0xff
+
+// Splatted lane constants, one quadword's worth.
+const X_NIBBLES: u64 = 0x0f0f_0f0f_0f0f_0f0f
+const X_NIBBLE_BITS: u32 = 4
+/// The bits set in nibbles 0..7 and 8..15, a pshufb table.
+const X_POPCNT_LO: u64 = 0x0302_0201_0201_0100
+const X_POPCNT_HI: u64 = 0x0403_0302_0302_0201
+const X_WORD_ONES: u64 = 0x0001_0001_0001_0001
+const X_WORD_SIGNS: u64 = 0x8000_8000_8000_8000
+const X_DWORD_65536: u64 = 0x0001_0000_0001_0000
+/// Added with saturation, it pushes swizzle indexes past 15 to 0x80 and up.
+const X_SWIZZLE_BIAS: u64 = 0x7070_7070_7070_7070
+/// pshufb zeroes a byte whose index has the top bit.
+const X_PICK_ZERO: u64 = 0x80
+const X_LANES8: u64 = 16
+
+// f64 constants: 2^31 - 1, 2^32 - 1, 2^52; and 2^52's high dword in
+// each quadword, to build a double from a low dword.
+const X_F64_I32_MAX: u64 = 0x41df_ffff_ffc0_0000
+const X_F64_U32_MAX: u64 = 0x41ef_ffff_ffe0_0000
+const X_F64_2P52: u64 = 0x4330_0000_0000_0000
+const X_F64_2P52_HIGHS: u64 = 0x4330_0000_4330_0000
 
 /// Integer compares: per lane width from i8x16.eq, ten opcodes in
 /// `xcmp_at` order.
@@ -2706,8 +2746,21 @@ priv enum XBin {
     FCmp { sf: Sf, pred: u32, order: XOrder }
     FMin(Sf)
     FMax(Sf)
+    Q15
+    Swizzle
+    /// Widening multiplies, by source lane width.
+    ExtMul { lane: XLane, half: XHalf, sign: Sign }
     Step
 }
+
+/// Which half of the lanes a widening op takes.
+@derive(Copy, Eq)
+priv enum XHalf {
+    Low
+    High
+}
+
+priv fn xextmul(lane: XLane, half: XHalf, sign: Sign) -> XBin { .ExtMul { lane, half, sign } }
 
 /// The packed-float prefix: none for f32 lanes, 66 for f64.
 priv fn xpk(sf: Sf) -> u32 {
@@ -2764,6 +2817,25 @@ priv fn xbin_of(op: u32) -> XBin {
         wasm.I16X8_MUL => xone(X_PMULLW),
         wasm.I32X4_MUL => xone(X_PMULLD),
         wasm.I64X2_MUL => .I64Mul,
+        wasm.I32X4_DOT_I16X8_S => xone(X_PMADDWD),
+        wasm.I16X8_Q15MULR_SAT_S => .Q15,
+        wasm.I8X16_SWIZZLE => .Swizzle,
+        wasm.I8X16_NARROW_I16X8_S => xone(X_PACKSSWB),
+        wasm.I8X16_NARROW_I16X8_U => xone(X_PACKUSWB),
+        wasm.I16X8_NARROW_I32X4_S => xone(X_PACKSSDW),
+        wasm.I16X8_NARROW_I32X4_U => xone(X_PACKUSDW),
+        wasm.I16X8_EXTMUL_LOW_I8X16_S => xextmul(.B, .Low, .Signed),
+        wasm.I16X8_EXTMUL_HIGH_I8X16_S => xextmul(.B, .High, .Signed),
+        wasm.I16X8_EXTMUL_LOW_I8X16_U => xextmul(.B, .Low, .Unsigned),
+        wasm.I16X8_EXTMUL_HIGH_I8X16_U => xextmul(.B, .High, .Unsigned),
+        wasm.I32X4_EXTMUL_LOW_I16X8_S => xextmul(.W, .Low, .Signed),
+        wasm.I32X4_EXTMUL_HIGH_I16X8_S => xextmul(.W, .High, .Signed),
+        wasm.I32X4_EXTMUL_LOW_I16X8_U => xextmul(.W, .Low, .Unsigned),
+        wasm.I32X4_EXTMUL_HIGH_I16X8_U => xextmul(.W, .High, .Unsigned),
+        wasm.I64X2_EXTMUL_LOW_I32X4_S => xextmul(.D, .Low, .Signed),
+        wasm.I64X2_EXTMUL_HIGH_I32X4_S => xextmul(.D, .High, .Signed),
+        wasm.I64X2_EXTMUL_LOW_I32X4_U => xextmul(.D, .Low, .Unsigned),
+        wasm.I64X2_EXTMUL_HIGH_I32X4_U => xextmul(.D, .High, .Unsigned),
 
         wasm.I64X2_EQ => .ICmp { lane: .Q, kind: .Eq },
         wasm.I64X2_NE => .ICmp { lane: .Q, kind: .Ne },
@@ -2857,9 +2929,59 @@ priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
         }
         .FMin(sf) => a.vfmin(sf),
         .FMax(sf) => a.vfmax(sf),
+        .Q15 => a.vq15(),
+        .Swizzle => {
+            a.vconst(XQ_HIGH, X_SWIZZLE_BIAS, X_SWIZZLE_BIAS)
+            a.sse(P66, X_PADDUSB, XQ1, XQ_HIGH)
+            a.sse(P66, X_PSHUFB, XQ0, XQ1)
+            XQ0
+        }
+        .ExtMul { lane, half, sign } => a.vextmul(lane, half, sign),
         .Step => XQ0,
     }
     a.vdst(d, r)
+}
+
+// pmulhrsw rounds as Wasm does, but 0x8000 * 0x8000 gives 0x8000, not
+// 0x7fff; that result arises from nothing else:
+//   pmulhrsw x, y; pcmpeqw m(0x8000), x; pxor x, m
+priv fn X64.vq15(mut a: X64) -> u32 {
+    a.sse(P66, X_PMULHRSW, XQ0, XQ1)
+    a.vconst(XQ_HIGH, X_WORD_SIGNS, X_WORD_SIGNS)
+    a.sse(P66, X_PCMPEQW, XQ_HIGH, XQ0)
+    a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// Widening multiplies of xmm0, xmm1's low or high lanes:
+//   8 to 16:  pmovsxbw both, pmullw
+//   16 to 32: pmullw and pmulhw, interleaved: punpcklwd / punpckhwd
+//   32 to 64: pshufd both to dwords in each quadword's low half, pmuldq
+priv fn X64.vextmul(mut a: X64, l: XLane, h: XHalf, s: Sign) -> u32 {
+    let signed = s == .Signed
+    if l == .W {
+        a.movaps(XQ_HIGH, XQ0)
+        a.sse(P66, X_PMULLW, XQ_HIGH, XQ1)
+        a.sse(P66, if signed { X_PMULHW } else { X_PMULHUW }, XQ0, XQ1)
+        a.sse(P66, if h == .Low { X_PUNPCKLWD } else { X_PUNPCKHWD }, XQ_HIGH, XQ0)
+        return XQ_HIGH
+    }
+    if l == .D {
+        let order = if h == .Low { X_LOW_PAIR } else { X_HIGH_PAIR }
+        a.vshuf(XQ0, order)
+        a.vshuf(XQ1, order)
+        a.sse(P66, if signed { X_PMULDQ } else { X_PMULUDQ }, XQ0, XQ1)
+        return XQ0
+    }
+    if h == .High {
+        a.vshuf(XQ0, HIGH_TO_LOW)
+        a.vshuf(XQ1, HIGH_TO_LOW)
+    }
+    let widen = if signed { X_PMOVSXBW } else { X_PMOVZXBW }
+    a.sse(P66, widen, XQ0, XQ0)
+    a.sse(P66, widen, XQ1, XQ1)
+    a.sse(P66, X_PMULLW, XQ0, XQ1)
+    XQ0
 }
 
 // Compares of xmm0, xmm1; returns the register holding the mask. SSE has
@@ -3066,6 +3188,18 @@ priv enum XUn {
     FNeg(Sf)
     /// roundps / roundpd with this mode.
     Round { sf: Sf, mode: u32 }
+    Popcnt
+    /// pmovsx / pmovzx of the high half.
+    ExtendHigh(u32)
+    /// Pairwise widening adds, by source lane width.
+    ExtAdd { lane: XLane, sign: Sign }
+    /// f32x4.convert_i32x4_u
+    F32FromU32
+    /// f64x2.convert_low_i32x4_u
+    F64FromU32
+    /// i32x4.trunc_sat_f32x4_s, _u, f64x2_s_zero, _u_zero
+    TruncF32(Sign)
+    TruncF64(Sign)
     Step
 }
 
@@ -3095,6 +3229,35 @@ priv fn xun_of(op: u32) -> XUn {
         wasm.F64X2_FLOOR => .Round { sf: .X, mode: ROUND_FLOOR },
         wasm.F64X2_TRUNC => .Round { sf: .X, mode: ROUND_TRUNC },
         wasm.F64X2_NEAREST => .Round { sf: .X, mode: ROUND_NEAREST },
+
+        wasm.I8X16_POPCNT => .Popcnt,
+        wasm.I16X8_EXTEND_LOW_I8X16_S => .One { pre: P66, enc: X_PMOVSXBW },
+        wasm.I16X8_EXTEND_HIGH_I8X16_S => .ExtendHigh(X_PMOVSXBW),
+        wasm.I16X8_EXTEND_LOW_I8X16_U => .One { pre: P66, enc: X_PMOVZXBW },
+        wasm.I16X8_EXTEND_HIGH_I8X16_U => .ExtendHigh(X_PMOVZXBW),
+        wasm.I32X4_EXTEND_LOW_I16X8_S => .One { pre: P66, enc: X_PMOVSXWD },
+        wasm.I32X4_EXTEND_HIGH_I16X8_S => .ExtendHigh(X_PMOVSXWD),
+        wasm.I32X4_EXTEND_LOW_I16X8_U => .One { pre: P66, enc: X_PMOVZXWD },
+        wasm.I32X4_EXTEND_HIGH_I16X8_U => .ExtendHigh(X_PMOVZXWD),
+        wasm.I64X2_EXTEND_LOW_I32X4_S => .One { pre: P66, enc: X_PMOVSXDQ },
+        wasm.I64X2_EXTEND_HIGH_I32X4_S => .ExtendHigh(X_PMOVSXDQ),
+        wasm.I64X2_EXTEND_LOW_I32X4_U => .One { pre: P66, enc: X_PMOVZXDQ },
+        wasm.I64X2_EXTEND_HIGH_I32X4_U => .ExtendHigh(X_PMOVZXDQ),
+        wasm.I16X8_EXTADD_PAIRWISE_I8X16_S => .ExtAdd { lane: .B, sign: .Signed },
+        wasm.I16X8_EXTADD_PAIRWISE_I8X16_U => .ExtAdd { lane: .B, sign: .Unsigned },
+        wasm.I32X4_EXTADD_PAIRWISE_I16X8_S => .ExtAdd { lane: .W, sign: .Signed },
+        wasm.I32X4_EXTADD_PAIRWISE_I16X8_U => .ExtAdd { lane: .W, sign: .Unsigned },
+
+        wasm.F32X4_CONVERT_I32X4_S => .One { pre: NO_PRE, enc: X_CVT_DQ_PS },
+        wasm.F32X4_CONVERT_I32X4_U => .F32FromU32,
+        wasm.F64X2_CONVERT_LOW_I32X4_S => .One { pre: PF3, enc: X_CVT_DQ_PD },
+        wasm.F64X2_CONVERT_LOW_I32X4_U => .F64FromU32,
+        wasm.I32X4_TRUNC_SAT_F32X4_S => .TruncF32(.Signed),
+        wasm.I32X4_TRUNC_SAT_F32X4_U => .TruncF32(.Unsigned),
+        wasm.I32X4_TRUNC_SAT_F64X2_S_ZERO => .TruncF64(.Signed),
+        wasm.I32X4_TRUNC_SAT_F64X2_U_ZERO => .TruncF64(.Unsigned),
+        wasm.F32X4_DEMOTE_F64X2_ZERO => .One { pre: P66, enc: SSE_CVT },
+        wasm.F64X2_PROMOTE_LOW_F32X4 => .One { pre: NO_PRE, enc: SSE_CVT },
         _ => .Step,
     }
 }
@@ -3129,6 +3292,17 @@ priv fn X64.vun(mut a: X64, pc: u64, op: u32, d: u32, x: u32) {
             a.byte(mode)
             XQ0
         }
+        .Popcnt => a.vpopcnt(),
+        .ExtendHigh(enc) => {
+            a.vshuf(XQ0, HIGH_TO_LOW)
+            a.sse(P66, enc, XQ0, XQ0)
+            XQ0
+        }
+        .ExtAdd { lane, sign } => a.vextadd(lane, sign),
+        .F32FromU32 => a.vf32_from_u32(),
+        .F64FromU32 => a.vf64_from_u32(),
+        .TruncF32(sign) => a.vtrunc_f32(sign),
+        .TruncF64(sign) => a.vtrunc_f64(sign),
         .Step => XQ0,
     }
     a.vdst(d, r)
@@ -3142,6 +3316,155 @@ priv fn X64.vabs64(mut a: X64) -> u32 {
     a.vshift_by(X_SHIFT_D, X_EXT_SRA, XQ_HIGH, X_SIGN_SHIFT)
     a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
     a.sse(P66, X_PSUBQ, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// Bits per byte as two table lookups, one per nibble:
+//   xmm15 = x; psrlw xmm15, 4; pand both with 0x0f
+//   xmm1 = table; pshufb xmm1, x; x = table; pshufb x, xmm15; paddb x, xmm1
+priv fn X64.vpopcnt(mut a: X64) -> u32 {
+    a.movaps(XQ_HIGH, XQ0)
+    a.vshift_by(X_SHIFT_W, X_EXT_SRL, XQ_HIGH, X_NIBBLE_BITS)
+    a.vconst(XQ1, X_NIBBLES, X_NIBBLES)
+    a.sse(P66, X_PAND, XQ0, XQ1)
+    a.sse(P66, X_PAND, XQ_HIGH, XQ1)
+    a.vconst(XQ1, X_POPCNT_LO, X_POPCNT_HI)
+    a.sse(P66, X_PSHUFB, XQ1, XQ0)
+    a.vconst(XQ0, X_POPCNT_LO, X_POPCNT_HI)
+    a.sse(P66, X_PSHUFB, XQ0, XQ_HIGH)
+    a.sse(P66, X_PADDB, XQ0, XQ1)
+    XQ0
+}
+
+// Pairwise sums as multiply-adds by ones. pmaddubsw takes its first
+// operand unsigned and its second signed. Unsigned 16-bit lanes are
+// biased to signed and back:
+//   pxor x, 0x8000; pmaddwd x, 1; paddd x, 0x10000
+priv fn X64.vextadd(mut a: X64, l: XLane, s: Sign) -> u32 {
+    if l == .B && s == .Signed {
+        a.movaps(XQ1, XQ0)
+        a.vconst(XQ0, BYTE_SPREAD, BYTE_SPREAD)
+        a.sse(P66, X_PMADDUBSW, XQ0, XQ1)
+        return XQ0
+    }
+    if l == .B {
+        a.vconst(XQ1, BYTE_SPREAD, BYTE_SPREAD)
+        a.sse(P66, X_PMADDUBSW, XQ0, XQ1)
+        return XQ0
+    }
+    if s == .Unsigned {
+        a.vconst(XQ1, X_WORD_SIGNS, X_WORD_SIGNS)
+        a.sse(P66, X_PXOR, XQ0, XQ1)
+    }
+    a.vconst(XQ1, X_WORD_ONES, X_WORD_ONES)
+    a.sse(P66, X_PMADDWD, XQ0, XQ1)
+    if s == .Unsigned {
+        a.vconst(XQ1, X_DWORD_65536, X_DWORD_65536)
+        a.sse(P66, X_PADDD, XQ0, XQ1)
+    }
+    XQ0
+}
+
+// cvtdq2ps is signed. The low 16 bits convert exactly, the rest halved
+// then doubled, so one rounding remains, in the final add (V8):
+//   xmm1 = x; pslld xmm1, 16; psrld xmm1, 16; psubd x, xmm1
+//   cvtdq2ps xmm1, xmm1; psrld x, 1; cvtdq2ps x, x; addps x, x
+//   addps x, xmm1
+priv fn X64.vf32_from_u32(mut a: X64) -> u32 {
+    a.movaps(XQ1, XQ0)
+    a.vshift_by(X_SHIFT_D, X_EXT_SLL, XQ1, X_WORD_BITS)
+    a.vshift_by(X_SHIFT_D, X_EXT_SRL, XQ1, X_WORD_BITS)
+    a.sse(P66, X_PSUBD, XQ0, XQ1)
+    a.sse(NO_PRE, X_CVT_DQ_PS, XQ1, XQ1)
+    a.vshift_by(X_SHIFT_D, X_EXT_SRL, XQ0, 1)
+    a.sse(NO_PRE, X_CVT_DQ_PS, XQ0, XQ0)
+    a.sse(NO_PRE, SSE_ADD, XQ0, XQ0)
+    a.sse(NO_PRE, SSE_ADD, XQ0, XQ1)
+    XQ0
+}
+
+// A u32 as the low dword of a double whose high dword is 2^52's is
+// 2^52 + u exactly; subtract 2^52:
+//   unpcklps x, 0x43300000 x4; subpd x, 2^52 x2
+priv fn X64.vf64_from_u32(mut a: X64) -> u32 {
+    a.vconst(XQ1, X_F64_2P52_HIGHS, X_F64_2P52_HIGHS)
+    a.sse(NO_PRE, X_UNPCKLPS, XQ0, XQ1)
+    a.vconst(XQ1, X_F64_2P52, X_F64_2P52)
+    a.sse(P66, SSE_SUB, XQ0, XQ1)
+    XQ0
+}
+
+// cvttps2dq gives 0x80000000 for NaN and out of range. Signed (V8):
+// NaN lanes zeroed first; positive overflow, where the sign flipped,
+// becomes 0x7fffffff:
+//   xmm1 = x; cmpeqps xmm1, xmm1; andps x, xmm1; pxor xmm1, x
+//   cvttps2dq x, x; pand xmm1, x; psrad xmm1, 31; pxor x, xmm1
+// Unsigned: clamp below at 0, then lanes past 2^31 convert less 2^31:
+//   pxor xmm1, xmm1; maxps x, xmm1; xmm1 = 2^31 (from 0x7fffffff)
+//   xmm15 = x - 2^31; cmpleps xmm1, xmm15 (x >= 2^32)
+//   cvttps2dq xmm15, xmm15; pxor xmm15, xmm1; pmaxsd xmm15, 0
+//   cvttps2dq x, x; paddd x, xmm15
+priv fn X64.vtrunc_f32(mut a: X64, s: Sign) -> u32 {
+    if s == .Signed {
+        a.movaps(XQ1, XQ0)
+        a.sse(NO_PRE, X_CMPP, XQ1, XQ1)
+        a.byte(X_CMP_EQ)
+        a.sse(NO_PRE, PS_AND, XQ0, XQ1)
+        a.sse(P66, X_PXOR, XQ1, XQ0)
+        a.sse(PF3, X_CVT_DQ_PS, XQ0, XQ0)
+        a.sse(P66, X_PAND, XQ1, XQ0)
+        a.vshift_by(X_SHIFT_D, X_EXT_SRA, XQ1, X_SIGN_SHIFT)
+        a.sse(P66, X_PXOR, XQ0, XQ1)
+        return XQ0
+    }
+    a.sse(P66, X_PXOR, XQ1, XQ1)
+    a.sse(NO_PRE, SSE_MAX, XQ0, XQ1)
+    a.sse(P66, X_PCMPEQD, XQ1, XQ1)
+    a.vshift_by(X_SHIFT_D, X_EXT_SRL, XQ1, 1)
+    a.sse(NO_PRE, X_CVT_DQ_PS, XQ1, XQ1)
+    a.movaps(XQ_HIGH, XQ0)
+    a.sse(NO_PRE, SSE_SUB, XQ_HIGH, XQ1)
+    a.sse(NO_PRE, X_CMPP, XQ1, XQ_HIGH)
+    a.byte(X_CMP_LE)
+    a.sse(PF3, X_CVT_DQ_PS, XQ_HIGH, XQ_HIGH)
+    a.sse(P66, X_PXOR, XQ_HIGH, XQ1)
+    a.sse(P66, X_PXOR, XQ1, XQ1)
+    a.sse(P66, X_PMAXSD, XQ_HIGH, XQ1)
+    a.sse(PF3, X_CVT_DQ_PS, XQ0, XQ0)
+    a.sse(P66, X_PADDD, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// Two doubles to the low two dwords, the high two zero (V8). Signed:
+// NaN lanes clamp to 0, the rest to 2^31 - 1; below range cvttpd2dq
+// gives 0x80000000, the minimum:
+//   xmm1 = x; cmpeqpd xmm1, x; andpd xmm1, (2^31 - 1); minpd x, xmm1
+//   cvttpd2dq x, x
+// Unsigned: clamp to 0 .. 2^32 - 1, truncate, add 2^52, whose low dwords
+// are then the integers:
+//   pxor xmm1, xmm1; maxpd x, xmm1; minpd x, (2^32 - 1); roundpd x, x, 3
+//   addpd x, 2^52; shufps x, xmm1, 0x88
+priv fn X64.vtrunc_f64(mut a: X64, s: Sign) -> u32 {
+    if s == .Signed {
+        a.movaps(XQ1, XQ0)
+        a.sse(P66, X_CMPP, XQ1, XQ0)
+        a.byte(X_CMP_EQ)
+        a.vconst(XQ_HIGH, X_F64_I32_MAX, X_F64_I32_MAX)
+        a.sse(P66, PS_AND, XQ1, XQ_HIGH)
+        a.sse(P66, SSE_MIN, XQ0, XQ1)
+        a.sse(P66, X_CVT_DQ_PD, XQ0, XQ0)
+        return XQ0
+    }
+    a.sse(P66, X_PXOR, XQ1, XQ1)
+    a.sse(P66, SSE_MAX, XQ0, XQ1)
+    a.vconst(XQ_HIGH, X_F64_U32_MAX, X_F64_U32_MAX)
+    a.sse(P66, SSE_MIN, XQ0, XQ_HIGH)
+    a.sse(P66, X_ROUNDPD, XQ0, XQ0)
+    a.byte(ROUND_TRUNC)
+    a.vconst(XQ_HIGH, X_F64_2P52, X_F64_2P52)
+    a.sse(P66, SSE_ADD, XQ0, XQ_HIGH)
+    a.sse(NO_PRE, X_SHUFPS, XQ0, XQ1)
+    a.byte(X_EVEN_DWORDS)
     XQ0
 }
 
@@ -3475,6 +3798,38 @@ priv fn X64.vflag(mut a: X64, cc: u32, rd: u32) {
     a.movzx8(rd, RAX)
 }
 
+// Each source through pshufb with the mask's indexes into it, others
+// set to 0x80, which zeroes the byte; the two or-ed.
+priv fn X64.vshuffle(mut a: X64, code: [wasm.Op], pc: u64, d: u32, x: u32, y: u32) {
+    let lo = xmask_at(code, pc + 1)
+    let hi = xmask_at(code, pc + 2)
+    a.vsrc(x, XQ0)
+    a.vsrc(y, XQ1)
+    a.vconst(XQ_HIGH, xpick(lo, 0), xpick(hi, 0))
+    a.sse(P66, X_PSHUFB, XQ0, XQ_HIGH)
+    a.vconst(XQ_HIGH, xpick(lo, X_LANES8), xpick(hi, X_LANES8))
+    a.sse(P66, X_PSHUFB, XQ1, XQ_HIGH)
+    a.sse(P66, X_POR, XQ0, XQ1)
+    a.vdst(d, XQ0)
+}
+
+/// Eight bytes of a shuffle's mask, from the `Const` op at `pc`.
+priv fn xmask_at(code: [wasm.Op], pc: u64) -> u64 {
+    if code[pc] is .Const { v, .. } { v } else { 0 }
+}
+
+/// A pshufb mask for the source whose bytes are indexes `base` .. +16.
+priv fn xpick(mask: u64, base: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..X_HALF_BITS.to_u64() / X_BYTE_BITS.to_u64() {
+        let at = i * X_BYTE_BITS.to_u64()
+        let k = (mask >> at) & X_BYTE_MASK
+        let b = if k >= base && k < base + X_LANES8 { k - base } else { X_PICK_ZERO }
+        r |= b << at
+    }
+    r
+}
+
 // ── SIMD: helpers ──
 
 /// A float cache register as scratch for this op: its value is written
@@ -3502,6 +3857,12 @@ priv fn X64.vconst(mut a: X64, q: u32, lo: u64, hi: u64) {
     a.mov_imm(XLINK, hi)
     a.rr(P66, .X, X_PINSRD, q, XLINK, .IfNeeded)
     a.byte(1)
+}
+
+/// pshufd q, q, order
+priv fn X64.vshuf(mut a: X64, q: u32, order: u32) {
+    a.sse(P66, PSHUFD, q, q)
+    a.byte(order)
 }
 
 /// q = ~q, through xmm15.

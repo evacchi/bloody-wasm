@@ -49,20 +49,20 @@ priv fn reserve(mut s: Vec<u64>, n: u64) {
 
 // Calls a host function whose arguments are at `fp`; its results land there too.
 priv fn host_call(mut st: State, mut slots: Vec<u64>, fi: FuncInst, fp: u64, mem: u32) needs { Host } fails { Trap } {
-    let args = slots.view_of()[fp..fp + fi.params.to_u64()].to_vec()
-    let out: Vec<u64> = []
+    let args = slots.view_of()[fp..fp + fi.params.to_u64()]
+    st.host_out.clear()
     if mem == NO_MEMORY {
-        let none = Memory.empty()
-        Host.call(fi.host, args, mut out, mut none)?
+        Host.call(fi.host, args, mut st.host_out, mut st.no_mem)?
     } else {
-        Host.call(fi.host, args, mut out, mut st.mems[mem])?
+        Host.call(fi.host, args, mut st.host_out, mut st.mems[mem])?
     }
-    if out.len() != fi.results.to_u64() {
-        fail trap("host function returned ${out.len()} results, want ${fi.results}")
+    let n = st.host_out.len()
+    if n != fi.results.to_u64() {
+        fail trap("host function returned $n results, want ${fi.results}")
     }
-    reserve(mut slots, fp + out.len())
-    for k in 0..out.len() {
-        slots[fp + k] = out[k]
+    reserve(mut slots, fp + n)
+    for k in 0..n {
+        slots[fp + k] = st.host_out[k]
     }
 }
 

@@ -197,6 +197,10 @@ priv struct State {
     /// built when first needed for `jit_funcs_n` functions.
     jit_funcs: Vec<Vec<u64>>
     jit_funcs_n: u64
+    /// Reused by every host call, which would otherwise allocate its
+    /// results and, without a memory, an empty one: half its cost.
+    host_out: Vec<u64>
+    no_mem: Memory
 }
 
 pub struct Store {
@@ -209,7 +213,7 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [], jit_funcs: [], jit_funcs_n: 0 },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }

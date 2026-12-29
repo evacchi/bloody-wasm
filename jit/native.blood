@@ -21,17 +21,15 @@ pub layer jit.Native: wasm.Jit needs { Rt } {
     }
 }
 
-/// Memories reserve their max up front, address space only (pages are
-/// committed when touched), so growing never moves them. Wraps the
-/// `wasm.Alloc` below for everything but `reserve`.
+/// Memories get their max up front, zeroed: fresh pages, committed only
+/// when touched, so this costs address space, not memory. Growing then
+/// neither moves nor writes anything; `Memory` tracks the length. Wraps
+/// the `wasm.Alloc` below for everything else.
 pub layer jit.Heap: wasm.Alloc needs { wasm.Alloc } {
     fn reserve(len: u64, max: u64) -> Option<wasm.Storage> {
-        let bytes: Vec<u8> = []
-        bytes.reserve(max)
-        bytes.resize_u8(len, 0)
-        .Some(wasm.Storage.of(move bytes))
+        .Some(wasm.Storage.of(Vec.zeroed_u8(max)))
     }
-    fn grow(mut s: wasm.Storage, len: u64) { wasm.Alloc.grow(mut s, len) }
+    fn grow(mut s: wasm.Storage, len: u64) {}
     fn free(move s: wasm.Storage) { wasm.Alloc.free(move s) }
     fn load(s: wasm.Storage, at: u64, n: u64) -> u64 { wasm.Alloc.load(s, at, n) }
     fn store(mut s: wasm.Storage, at: u64, n: u64, v: u64) { wasm.Alloc.store(mut s, at, n, v) }

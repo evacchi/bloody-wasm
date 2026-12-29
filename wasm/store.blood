@@ -566,11 +566,11 @@ priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64,
     // One call per case: this runs at every resume.
     let has_table = st.tables.len() > JIT_TABLE.to_u64()
     if mem != NO_MEMORY && has_table {
-        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes, mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
+        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes[0..st.mems[mem].len], mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
     }
     let no_table: Vec<u64> = []
     if mem != NO_MEMORY {
-        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes, mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
+        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes[0..st.mems[mem].len], mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
     }
     let no_mem: Vec<u8> = []
     if has_table {

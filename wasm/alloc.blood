@@ -10,8 +10,8 @@ namespace wasm
 //   Store.close ──▶ Alloc.free(storage)
 //
 // Storage is a Blood buffer. By default it holds just the memory's length
-// and growing may move it; a backend running native code reserves the max
-// (jit.Heap), so the buffer never moves.
+// and growing may move it; a backend running native code takes the max
+// up front (jit.Heap), so the buffer never moves.
 
 /// A memory's bytes, as `Alloc` keeps them.
 pub struct Storage {
@@ -24,7 +24,8 @@ pub fn Storage.of(move bytes: Vec<u8>) -> Storage { Storage { bytes } }
 pub service Alloc default Alloc.Owned {
     /// Storage for up to `max` bytes, the first `len` zeroed; `.None` if out of memory.
     fn reserve(len: u64, max: u64) -> Option<Storage>
-    /// Grows to `len` zeroed bytes, within the max.
+    /// Makes `len` bytes usable, zeroed past the old length, within the max. The
+    /// buffer may already hold more: `Memory` tracks the length.
     fn grow(mut s: Storage, len: u64)
     fn free(move s: Storage)
     /// `n` (≤ 8) bytes at `at`, little-endian. Callers check bounds.

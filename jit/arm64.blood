@@ -978,6 +978,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             a.step(pc)
             return 3
         }
+        .VUn { op, d, a: x } => a.vun(op, d, x),
         .VBin { op, d, a: x, b } => a.vbin(op, d, x, b),
         .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
         .VStore(x) => a.vstore(x),
@@ -3171,6 +3172,142 @@ const SQXTN_V: u32 = 0x0e21_4800
 const SQXTN2_V: u32 = 0x4e21_4800
 const SQXTUN_V: u32 = 0x2e21_2800
 const SQXTUN2_V: u32 = 0x6e21_2800
+
+// Two-register integer ops, `.16b`; or in a lane size.
+const ABS_V: u32 = 0x4e20_b800
+const NEG_V: u32 = 0x6e20_b800
+const CNT_V: u32 = 0x4e20_5800
+/// Pairwise widening adds; the size is the source lane's.
+const SADDLP_V: u32 = 0x4e20_2800
+const UADDLP_V: u32 = 0x6e20_2800
+const UQXTN_V: u32 = 0x2e21_4800
+
+/// sxtl/uxtl: sshll/ushll #0 of the low half, "2" of the high half. The
+/// source lane size is the top set bit of immh: XTL_8, XTL_16 or XTL_32.
+const SXTL_V: u32 = 0x0f00_a400
+const SXTL2_V: u32 = 0x4f00_a400
+const UXTL_V: u32 = 0x2f00_a400
+const UXTL2_V: u32 = 0x6f00_a400
+const XTL_8: u32 = 1 << 19
+const XTL_16: u32 = 1 << 20
+const XTL_32: u32 = 1 << 21
+
+// Two-register float ops, `.4s`; or in FSZ_64 for `.2d`.
+const FABS_V: u32 = 0x4ea0_f800
+const FNEG_V: u32 = 0x6ea0_f800
+const FSQRT_V: u32 = 0x6ea1_f800
+const FRINTP_V: u32 = 0x4ea1_8800
+const FRINTM_V: u32 = 0x4e21_9800
+const FRINTZ_V: u32 = 0x4ea1_9800
+const FRINTN_V: u32 = 0x4e21_8800
+const FCVTZS_V: u32 = 0x4ea1_b800
+const FCVTZU_V: u32 = 0x6ea1_b800
+const SCVTF_V: u32 = 0x4e21_d800
+const UCVTF_V: u32 = 0x6e21_d800
+/// fcvtn vd.2s, vn.2d (zeroing the high half) and fcvtl vd.2d, vn.2s.
+const FCVTN_V: u32 = 0x0e61_6800
+const FCVTL_V: u32 = 0x0e61_7800
+
+/// The two-register encoding of a one-operand op; `v2_then_of` holds a
+/// second step, if the op takes two.
+priv fn v2_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.V128_NOT => .Some(NOT_V),
+        wasm.I8X16_ABS => .Some(ABS_V | SIZE_8),
+        wasm.I16X8_ABS => .Some(ABS_V | SIZE_16),
+        wasm.I32X4_ABS => .Some(ABS_V | SIZE_32),
+        wasm.I64X2_ABS => .Some(ABS_V | SIZE_64),
+        wasm.I8X16_NEG => .Some(NEG_V | SIZE_8),
+        wasm.I16X8_NEG => .Some(NEG_V | SIZE_16),
+        wasm.I32X4_NEG => .Some(NEG_V | SIZE_32),
+        wasm.I64X2_NEG => .Some(NEG_V | SIZE_64),
+        wasm.I8X16_POPCNT => .Some(CNT_V),
+        wasm.I16X8_EXTADD_PAIRWISE_I8X16_S => .Some(SADDLP_V | SIZE_8),
+        wasm.I16X8_EXTADD_PAIRWISE_I8X16_U => .Some(UADDLP_V | SIZE_8),
+        wasm.I32X4_EXTADD_PAIRWISE_I16X8_S => .Some(SADDLP_V | SIZE_16),
+        wasm.I32X4_EXTADD_PAIRWISE_I16X8_U => .Some(UADDLP_V | SIZE_16),
+        _ => v2_ext_of(op),
+    }
+}
+
+/// Lane-widening extends.
+priv fn v2_ext_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I16X8_EXTEND_LOW_I8X16_S => .Some(SXTL_V | XTL_8),
+        wasm.I16X8_EXTEND_HIGH_I8X16_S => .Some(SXTL2_V | XTL_8),
+        wasm.I16X8_EXTEND_LOW_I8X16_U => .Some(UXTL_V | XTL_8),
+        wasm.I16X8_EXTEND_HIGH_I8X16_U => .Some(UXTL2_V | XTL_8),
+        wasm.I32X4_EXTEND_LOW_I16X8_S => .Some(SXTL_V | XTL_16),
+        wasm.I32X4_EXTEND_HIGH_I16X8_S => .Some(SXTL2_V | XTL_16),
+        wasm.I32X4_EXTEND_LOW_I16X8_U => .Some(UXTL_V | XTL_16),
+        wasm.I32X4_EXTEND_HIGH_I16X8_U => .Some(UXTL2_V | XTL_16),
+        wasm.I64X2_EXTEND_LOW_I32X4_S => .Some(SXTL_V | XTL_32),
+        wasm.I64X2_EXTEND_HIGH_I32X4_S => .Some(SXTL2_V | XTL_32),
+        wasm.I64X2_EXTEND_LOW_I32X4_U => .Some(UXTL_V | XTL_32),
+        wasm.I64X2_EXTEND_HIGH_I32X4_U => .Some(UXTL2_V | XTL_32),
+        _ => v2_float_of(op),
+    }
+}
+
+/// Float lane ops and conversions. fcvtzs and fcvtzu saturate and map NaN
+/// to 0, as trunc_sat does; frintn rounds to even, as nearest does.
+priv fn v2_float_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.F32X4_ABS => .Some(FABS_V | FSZ_32),
+        wasm.F32X4_NEG => .Some(FNEG_V | FSZ_32),
+        wasm.F32X4_SQRT => .Some(FSQRT_V | FSZ_32),
+        wasm.F32X4_CEIL => .Some(FRINTP_V | FSZ_32),
+        wasm.F32X4_FLOOR => .Some(FRINTM_V | FSZ_32),
+        wasm.F32X4_TRUNC => .Some(FRINTZ_V | FSZ_32),
+        wasm.F32X4_NEAREST => .Some(FRINTN_V | FSZ_32),
+        wasm.F64X2_ABS => .Some(FABS_V | FSZ_64),
+        wasm.F64X2_NEG => .Some(FNEG_V | FSZ_64),
+        wasm.F64X2_SQRT => .Some(FSQRT_V | FSZ_64),
+        wasm.F64X2_CEIL => .Some(FRINTP_V | FSZ_64),
+        wasm.F64X2_FLOOR => .Some(FRINTM_V | FSZ_64),
+        wasm.F64X2_TRUNC => .Some(FRINTZ_V | FSZ_64),
+        wasm.F64X2_NEAREST => .Some(FRINTN_V | FSZ_64),
+        wasm.I32X4_TRUNC_SAT_F32X4_S => .Some(FCVTZS_V | FSZ_32),
+        wasm.I32X4_TRUNC_SAT_F32X4_U => .Some(FCVTZU_V | FSZ_32),
+        wasm.F32X4_CONVERT_I32X4_S => .Some(SCVTF_V | FSZ_32),
+        wasm.F32X4_CONVERT_I32X4_U => .Some(UCVTF_V | FSZ_32),
+        wasm.F32X4_DEMOTE_F64X2_ZERO => .Some(FCVTN_V),
+        wasm.F64X2_PROMOTE_LOW_F32X4 => .Some(FCVTL_V),
+
+        // To 64-bit lanes and back to 32, both saturating:
+        //   fcvtzs v0.2d, v0.2d; sqxtn v0.2s, v0.2d
+        wasm.I32X4_TRUNC_SAT_F64X2_S_ZERO => .Some(FCVTZS_V | FSZ_64),
+        wasm.I32X4_TRUNC_SAT_F64X2_U_ZERO => .Some(FCVTZU_V | FSZ_64),
+
+        // Widened to 64-bit lanes, then converted exactly:
+        //   sxtl v0.2d, v0.2s; scvtf v0.2d, v0.2d
+        wasm.F64X2_CONVERT_LOW_I32X4_S => .Some(SXTL_V | XTL_32),
+        wasm.F64X2_CONVERT_LOW_I32X4_U => .Some(UXTL_V | XTL_32),
+        _ => .None,
+    }
+}
+
+priv fn v2_then_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.I32X4_TRUNC_SAT_F64X2_S_ZERO => .Some(SQXTN_V | SIZE_32),
+        wasm.I32X4_TRUNC_SAT_F64X2_U_ZERO => .Some(UQXTN_V | SIZE_32),
+        wasm.F64X2_CONVERT_LOW_I32X4_S => .Some(SCVTF_V | FSZ_64),
+        wasm.F64X2_CONVERT_LOW_I32X4_U => .Some(UCVTF_V | FSZ_64),
+        _ => .None,
+    }
+}
+
+/// Every one-operand op has a `v2_of` entry.
+priv fn Asm.vun(mut a: Asm, op: u32, d: u32, x: u32) {
+    a.vsrc(x, Q0)
+    if v2_of(op) is .Some(e) {
+        a.v2(e, Q0, Q0)
+    }
+    if v2_then_of(op) is .Some(e) {
+        a.v2(e, Q0, Q0)
+    }
+    a.vdst(d, Q0)
+}
 
 /// A two-register vector op: vd = op vn.
 priv fn Asm.v2(mut a: Asm, enc: u32, rd: u32, rn: u32) { a.put(enc | (rn << 5) | rd) }

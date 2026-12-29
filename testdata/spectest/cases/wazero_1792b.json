@@ -1,3 +1,3 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_1792b.wast",
+{"source_filename": "wazero_1792b.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_1792b.0.wasm"}]}

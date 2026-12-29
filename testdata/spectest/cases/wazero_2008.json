@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2008.wast",
+{"source_filename": "wazero_2008.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2008.0.wasm"}, 
   {"type": "assert_trap", "line": 15, "action": {"type": "invoke", "module": "$M", "field": "", "args": []}, "text": "unreachable", "expected": []}]}

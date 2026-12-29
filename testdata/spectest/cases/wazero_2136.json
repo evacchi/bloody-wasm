@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_2136.wast",
+{"source_filename": "wazero_2136.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_2136.0.wasm"}, 
   {"type": "assert_return", "line": 12, "action": {"type": "invoke", "module": "$M", "field": "", "args": []}, "expected": [{"type": "f32", "value": "1333788672"}]}, 

@@ -1,3 +1,3 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_708.wast",
+{"source_filename": "wazero_708.wast",
  "commands": [
   {"type": "assert_uninstantiable", "line": 2, "filename": "wazero_708.0.wasm", "text": "out of bounds memory access", "module_type": "binary"}]}

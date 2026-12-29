@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_696.wast",
+{"source_filename": "wazero_696.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_696.0.wasm"}, 
   {"type": "assert_return", "line": 20, "action": {"type": "invoke", "module": "$M", "field": "select", "args": [{"type": "i32", "value": "32"}]}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["18446744073709551615", "17216961135462248174"]}]}, 

@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_718.wast",
+{"source_filename": "wazero_718.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_718.0.wasm"}, 
   {"type": "assert_return", "line": 13, "action": {"type": "invoke", "module": "$M", "field": "v128.load_zero on the ceil", "args": []}, "expected": []}]}

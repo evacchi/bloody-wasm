@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_vector.wast",
+{"source_filename": "wazero_e2e_vector.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$vector_bit_select", "filename": "wazero_e2e_vector.0.wasm"}, 
   {"type": "assert_return", "line": 13, "action": {"type": "invoke", "module": "$vector_bit_select", "field": "f", "args": [{"type": "v128", "lane_type": "i64", "value": ["1", "2"]}, {"type": "v128", "lane_type": "i64", "value": ["3", "4"]}, {"type": "v128", "lane_type": "i64", "value": ["5", "6"]}]}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["3", "2"]}, {"type": "v128", "lane_type": "i64", "value": ["5", "6"]}]}, 

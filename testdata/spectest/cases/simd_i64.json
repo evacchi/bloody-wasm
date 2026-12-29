@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.yaobf4IphE/simd_i64.wast",
+{"source_filename": "simd_i64.wast",
  "commands": [
   {"type": "module", "line": 1, "filename": "simd_i64.0.wasm"}, 
   {"type": "assert_return", "line": 8, "action": {"type": "invoke", "field": "i64x2.gt_s", "args": [{"type": "v128", "lane_type": "i64", "value": ["0", "0"]}, {"type": "v128", "lane_type": "i64", "value": ["0", "1"]}]}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["0", "0"]}]}, 

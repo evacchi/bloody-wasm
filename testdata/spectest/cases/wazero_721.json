@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_721.wast",
+{"source_filename": "wazero_721.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_721.0.wasm"}, 
   {"type": "assert_return", "line": 10, "action": {"type": "invoke", "module": "$M", "field": "conditional before elem.drop", "args": []}, "expected": [{"type": "i32", "value": "1"}]}]}

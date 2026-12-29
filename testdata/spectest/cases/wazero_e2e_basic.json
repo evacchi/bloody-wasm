@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_basic.wast",
+{"source_filename": "wazero_e2e_basic.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$empty", "filename": "wazero_e2e_basic.0.wasm"}, 
   {"type": "assert_return", "line": 8, "action": {"type": "invoke", "module": "$empty", "field": "f", "args": []}, "expected": []}, 

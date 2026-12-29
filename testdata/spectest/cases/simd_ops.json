@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.yaobf4IphE/simd_ops.wast",
+{"source_filename": "simd_ops.wast",
  "commands": [
   {"type": "module", "line": 1, "filename": "simd_ops.0.wasm"}, 
   {"type": "assert_return", "line": 62, "action": {"type": "invoke", "field": "i16x8.extmul_low_i8x16_s", "args": [{"type": "v128", "lane_type": "i64", "value": ["15806332507635138087", "14410929494797389965"]}, {"type": "v128", "lane_type": "i64", "value": ["15772808007039181501", "3503074255122127410"]}]}, "expected": [{"type": "v128", "lane_type": "i64", "value": ["4007641053291935179", "396024349084870000"]}]}, 

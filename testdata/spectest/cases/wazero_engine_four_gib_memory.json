@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.psaeDR94jb/wazero_engine_four_gib_memory.wast",
+{"source_filename": "wazero_engine_four_gib_memory.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$local", "filename": "wazero_engine_four_gib_memory.0.wasm"}, 
   {"type": "assert_return", "line": 9, "action": {"type": "invoke", "module": "$local", "field": "size", "args": []}, "expected": [{"type": "i32", "value": "65536"}]}, 

@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_stores.wast",
+{"source_filename": "wazero_e2e_stores.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$M", "filename": "wazero_e2e_stores.0.wasm"}, 
   {"type": "register", "line": 37, "name": "$M", "as": "M"}, 

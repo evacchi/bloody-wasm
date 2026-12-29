@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_arith.wast",
+{"source_filename": "wazero_e2e_arith.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$add_sub_return", "filename": "wazero_e2e_arith.0.wasm"}, 
   {"type": "assert_return", "line": 28, "action": {"type": "invoke", "module": "$add_sub_return", "field": "f", "args": []}, "expected": [{"type": "i32", "value": "3"}, {"type": "i32", "value": "3"}, {"type": "i64", "value": "3"}, {"type": "i64", "value": "3"}]}, 

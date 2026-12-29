@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.5vhfGRv1sr/wazero_1797c.wast",
+{"source_filename": "wazero_1797c.wast",
  "commands": [
   {"type": "module", "line": 2, "name": "$M", "filename": "wazero_1797c.0.wasm"}, 
   {"type": "assert_trap", "line": 92, "action": {"type": "invoke", "module": "$M", "field": "~zz\u0000E1E\u0000EE\u0000$", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}, {"type": "i32", "value": "0"}]}, "text": "unreachable", "expected": [{"type": "i32"}, {"type": "i32"}, {"type": "i32"}, {"type": "i32"}]}]}

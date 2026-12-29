@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_control.wast",
+{"source_filename": "wazero_e2e_control.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$br_table", "filename": "wazero_e2e_control.0.wasm"}, 
   {"type": "assert_return", "line": 35, "action": {"type": "invoke", "module": "$br_table", "field": "f", "args": [{"type": "i32", "value": "0"}]}, "expected": [{"type": "i32", "value": "11"}]}, 

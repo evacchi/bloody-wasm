@@ -1,4 +1,4 @@
-{"source_filename": "/var/folders/qj/vyv6w9ws7v960srppyqtcx040000gn/T/tmp.Agha22q4R9/wazero_e2e_memory.wast",
+{"source_filename": "wazero_e2e_memory.wast",
  "commands": [
   {"type": "module", "line": 4, "name": "$memory_store_basic", "filename": "wazero_e2e_memory.0.wasm"}, 
   {"type": "assert_return", "line": 14, "action": {"type": "invoke", "module": "$memory_store_basic", "field": "f", "args": [{"type": "i32", "value": "0"}, {"type": "i32", "value": "15"}]}, "expected": [{"type": "i32", "value": "15"}]}, 

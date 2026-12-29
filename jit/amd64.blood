@@ -640,7 +640,14 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
         .VUn { op, d, a: x } => a.vun(pc, op, d, x),
         .VBitselect { d, a: x, b, c } => a.vbitselect(d, x, b, c),
-        .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
+        .VShift { op, d, a: x, b } => a.vshift(pc, op, d, x, b),
+        .VSplat { op, d, a: x } => a.vsplat(op, d, x),
+        .VTest { op, d, a: x } => a.vtest(op, d, x),
+        .VExtract { op, d, a: x, lane } => a.vextract(op, d, x, lane),
+        .VReplace { op, a: x, b, lane } => a.vreplace(op, x, b, lane),
+        .VLoad { op, d, a: x, off } => a.vload(op, d, x, off),
+        .VLoadLane { op, a: x, v, off, lane } => a.vload_lane(op, x, v, off, lane),
+        .VStoreLane { op, a: x, v, off, lane } => a.vstore_lane(op, x, v, off, lane),
         .VStore(x) => a.vstore(x),
 
         // Slots.
@@ -2561,6 +2568,40 @@ const X_PMAXSD: u32 = 0x0f383d
 const X_PMAXUW: u32 = 0x0f383e
 const X_PMAXUD: u32 = 0x0f383f
 const X_PMULLD: u32 = 0x0f3840
+const X_PMOVSXBW: u32 = 0x0f3820
+const X_PMOVSXWD: u32 = 0x0f3823
+const X_PMOVSXDQ: u32 = 0x0f3825
+const X_PMOVZXBW: u32 = 0x0f3830
+const X_PMOVZXWD: u32 = 0x0f3833
+const X_PMOVZXDQ: u32 = 0x0f3835
+const X_PSRLW: u32 = 0x0fd1
+const X_PSRLD: u32 = 0x0fd2
+const X_PSRLQ: u32 = 0x0fd3
+const X_PSRAW: u32 = 0x0fe1
+const X_PSRAD: u32 = 0x0fe2
+const X_PSLLW: u32 = 0x0ff1
+const X_PSLLD: u32 = 0x0ff2
+const X_PSLLQ: u32 = 0x0ff3
+const X_PTEST: u32 = 0x0f3817
+const X_PMOVMSKB: u32 = 0x0fd7
+
+/// Lane moves; pinsrd and pextrd take REX.W for quadwords.
+const X_PINSRB: u32 = 0x0f3a20
+const X_PINSRW: u32 = 0x0fc4
+const X_PINSRD: u32 = 0x0f3a22
+const X_PEXTRB: u32 = 0x0f3a14
+/// pextrw r32, xmm; and pextrw m16, xmm.
+const X_PEXTRW: u32 = 0x0fc5
+const X_PEXTRW_MEM: u32 = 0x0f3a15
+const X_PEXTRD: u32 = 0x0f3a16
+/// movd xmm, m32 (after 66); movq m64, xmm (after 66).
+const X_MOVD_LOAD: u32 = 0x0f6e
+const X_MOVQ_STORE: u32 = 0x0fd6
+/// pshuflw (after F2).
+const X_PSHUFLW: u32 = 0x0f70
+/// movsx r32, r8 / r16.
+const X_MOVSX8: u32 = 0x0fbe
+const X_MOVSX16: u32 = 0x0fbf
 
 /// Shifts by an immediate (after 66): groups by lane width, then /ext.
 const X_SHIFT_W: u32 = 0x0f71
@@ -2575,10 +2616,18 @@ const X_EXT_SLL: u32 = 6
 const X_ODD_DWORDS: u32 = 0xf5
 const X_SWAP_DWORDS: u32 = 0xb1
 
+/// pshufd orders: dword 0 everywhere; quadword 0 twice.
+const X_DWORD0: u32 = 0x00
+const X_QWORD0: u32 = 0x44
+
+const X_BYTE_BITS: u32 = 8
+const X_WORD_BITS: u32 = 16
 const X_DWORD_BITS: u32 = 32
+const X_HALF_BITS: u32 = 64
 const X_SIGN_SHIFT: u32 = 31
 
 // Packed float ops: no prefix for f32 lanes, 66 for f64 lanes.
+const X_MOVMSK: u32 = 0x0f50
 const X_ANDNP: u32 = 0x0f55
 const X_XORP: u32 = 0x0f57
 const X_CMPP: u32 = 0x0fc2
@@ -2597,6 +2646,11 @@ const X_CMP_NEQ: u32 = 4
 const X_NAN_SHIFT_F32: u32 = 10
 const X_NAN_SHIFT_F64: u32 = 13
 const X_SIGN_SHIFT_F64: u32 = 63
+
+/// The sign bit of each quadword: i64x2.shr_s.
+const X_SIGN64: u64 = 0x8000_0000_0000_0000
+/// A byte's bits: shifted, it masks what an 8-bit lane keeps.
+const X_BYTE_MASK: u64 = 0xff
 
 /// Integer compares: per lane width from i8x16.eq, ten opcodes in
 /// `xcmp_at` order.
@@ -3130,6 +3184,297 @@ priv fn X64.vbitselect(mut a: X64, d: u32, x: u32, y: u32, c: u32) {
     a.vdst(d, XQ0)
 }
 
+// ── SIMD: shifts and lanes ──
+
+@derive(Copy, Eq)
+priv enum XShift {
+    Shl
+    ShrS
+    ShrU
+}
+
+priv fn xshift_of(op: u32) -> Option<(XLane, XShift)> {
+    match op {
+        wasm.I8X16_SHL => .Some((.B, .Shl)),
+        wasm.I8X16_SHR_S => .Some((.B, .ShrS)),
+        wasm.I8X16_SHR_U => .Some((.B, .ShrU)),
+        wasm.I16X8_SHL => .Some((.W, .Shl)),
+        wasm.I16X8_SHR_S => .Some((.W, .ShrS)),
+        wasm.I16X8_SHR_U => .Some((.W, .ShrU)),
+        wasm.I32X4_SHL => .Some((.D, .Shl)),
+        wasm.I32X4_SHR_S => .Some((.D, .ShrS)),
+        wasm.I32X4_SHR_U => .Some((.D, .ShrU)),
+        wasm.I64X2_SHL => .Some((.Q, .Shl)),
+        wasm.I64X2_SHR_S => .Some((.Q, .ShrS)),
+        wasm.I64X2_SHR_U => .Some((.Q, .ShrU)),
+        _ => .None,
+    }
+}
+
+priv fn xlane_bits(l: XLane) -> u32 {
+    match l {
+        .B => X_BYTE_BITS,
+        .W => X_WORD_BITS,
+        .D => X_DWORD_BITS,
+        .Q => X_HALF_BITS,
+    }
+}
+
+/// The shift by xmm for 16- to 64-bit lanes; none for i64x2.shr_s.
+priv fn xshift_enc(l: XLane, k: XShift) -> u32 {
+    match (l, k) {
+        (.W, .Shl) => X_PSLLW,
+        (.W, .ShrS) => X_PSRAW,
+        (.W, .ShrU) => X_PSRLW,
+        (.D, .Shl) => X_PSLLD,
+        (.D, .ShrS) => X_PSRAD,
+        (.D, .ShrU) => X_PSRLD,
+        (_, .Shl) => X_PSLLQ,
+        _ => X_PSRLQ,
+    }
+}
+
+// The count, modulo the lane width as Wasm wants, goes to ecx, then
+// xmm1: x86 shifts by a count past the width rather than wrap it.
+priv fn X64.vshift(mut a: X64, pc: u64, op: u32, d: u32, x: u32, b: u32) {
+    let (l, k) = match xshift_of(op) {
+        .Some(lk) => lk,
+        .None => {
+            a.step(pc)
+            return
+        }
+    }
+    a.vsrc(x, XQ0)
+    let rb = a.src(b, XT1)
+    a.mov(.W, RCX, rb)
+    a.alu_imm(EXT_AND, .W, RCX, xlane_bits(l) - 1)
+
+    if l == .B {
+        let r = a.vshift8(k)
+        a.vdst(d, r)
+        return
+    }
+    a.to_xmm(.W, XQ1, RCX)
+    if l == .Q && k == .ShrS {
+        a.vsar64()
+    } else {
+        a.sse(P66, xshift_enc(l, k), XQ0, XQ1)
+    }
+    a.vdst(d, XQ0)
+}
+
+// No 8-bit shifts. Left and logical right shift 16-bit lanes, then
+// clear the bits crossing from the neighbour byte:
+//   mov eax, 0xff; shl eax, cl; imul rax, 0x0101..01 (in r11)
+//   psllw xmm0, xmm1; pand xmm0, splat(rax)
+// Arithmetic: each byte doubled into a word's high byte, shifted 8 more,
+// then packed back:
+//   punpcklbw lo, lo; punpckhbw hi, hi; psraw by cl + 8; packsswb lo, hi
+priv fn X64.vshift8(mut a: X64, k: XShift) -> u32 {
+    if k == .ShrS {
+        a.alu_imm(EXT_ADD, .W, RCX, X_BYTE_BITS)
+        a.to_xmm(.W, XQ1, RCX)
+        a.movaps(XQ_HIGH, XQ0)
+        a.sse(P66, X_PUNPCKLBW, XQ_HIGH, XQ_HIGH)
+        a.sse(P66, X_PUNPCKHBW, XQ0, XQ0)
+        a.sse(P66, X_PSRAW, XQ_HIGH, XQ1)
+        a.sse(P66, X_PSRAW, XQ0, XQ1)
+        a.sse(P66, X_PACKSSWB, XQ_HIGH, XQ0)
+        return XQ_HIGH
+    }
+    a.to_xmm(.W, XQ1, RCX)
+    a.mov_imm(RAX, X_BYTE_MASK)
+    let (ext, enc) = if k == .Shl { (SH_SHL, X_PSLLW) } else { (SH_SHR, X_PSRLW) }
+    a.shift_cl(ext, .W, RAX)
+    a.movzx8(RAX, RAX)
+    a.mov_imm(XTMP, BYTE_SPREAD)
+    a.imul(.X, RAX, XTMP)
+    a.to_xmm(.X, XQ_HIGH, RAX)
+    a.sse(P66, PUNPCKLQDQ, XQ_HIGH, XQ_HIGH)
+    a.sse(P66, enc, XQ0, XQ1)
+    a.sse(P66, X_PAND, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// No psraq before AVX-512: with m = 2^63 >> n, x >> n signed is
+// ((x >>> n) ^ m) - m.
+priv fn X64.vsar64(mut a: X64) {
+    a.vconst(XQ_HIGH, X_SIGN64, X_SIGN64)
+    a.sse(P66, X_PSRLQ, XQ0, XQ1)
+    a.sse(P66, X_PSRLQ, XQ_HIGH, XQ1)
+    a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
+    a.sse(P66, X_PSUBQ, XQ0, XQ_HIGH)
+}
+
+// A scalar into lane 0 of xmm0, then everywhere: integers from a general
+// register, floats from an xmm.
+priv fn X64.vsplat(mut a: X64, op: u32, d: u32, x: u32) {
+    match op {
+        wasm.F32X4_SPLAT => {
+            let r = a.fsrc(x, XQ0)
+            a.sse(P66, PSHUFD, XQ0, r)
+            a.byte(X_DWORD0)
+        }
+        wasm.F64X2_SPLAT => {
+            let r = a.fsrc(x, XQ0)
+            a.sse(P66, PSHUFD, XQ0, r)
+            a.byte(X_QWORD0)
+        }
+        wasm.I64X2_SPLAT => {
+            let r = a.src(x, XT0)
+            a.to_xmm(.X, XQ0, r)
+            a.vspread(X_HALF_BITS)
+        }
+        _ => {
+            let r = a.src(x, XT0)
+            a.to_xmm(.W, XQ0, r)
+            let bits = if op == wasm.I8X16_SPLAT { X_BYTE_BITS } else if op == wasm.I16X8_SPLAT { X_WORD_BITS } else { X_DWORD_BITS }
+            a.vspread(bits)
+        }
+    }
+    a.vdst(d, XQ0)
+}
+
+// Lane 0 of xmm0 into every lane:
+//   8: pshufb by zeros; 16: pshuflw 0 then pshufd 0; 32: pshufd 0;
+//   64: punpcklqdq
+priv fn X64.vspread(mut a: X64, bits: u32) {
+    if bits == X_BYTE_BITS {
+        a.sse(P66, X_PXOR, XQ1, XQ1)
+        a.sse(P66, X_PSHUFB, XQ0, XQ1)
+        return
+    }
+    if bits == X_HALF_BITS {
+        a.sse(P66, PUNPCKLQDQ, XQ0, XQ0)
+        return
+    }
+    if bits == X_WORD_BITS {
+        a.sse(PF2, X_PSHUFLW, XQ0, XQ0)
+        a.byte(X_DWORD0)
+    }
+    a.sse(P66, PSHUFD, XQ0, XQ0)
+    a.byte(X_DWORD0)
+}
+
+/// Where a lane lives: the half (0 low, 1 high) and its index there.
+priv fn xlane_at(bits: u32, lane: u32) -> (u32, u32) {
+    let per = X_HALF_BITS / bits
+    (lane / per, lane % per)
+}
+
+// One half holds the lane: only it is read. Integers go through eax,
+// zero- or sign-extended to 32 bits.
+priv fn X64.vextract(mut a: X64, op: u32, d: u32, x: u32, lane: u32) {
+    let (h, l) = xlane_at(wasm.lane_bits(op).to_u32(), lane)
+    let r = a.fsrc(x + h, XQ0)
+    a.popped(x + 1 - h)
+    match op {
+        wasm.F64X2_EXTRACT_LANE => {
+            a.movaps(a.fdst(d, .X), r)
+            return
+        }
+        wasm.F32X4_EXTRACT_LANE => {
+            a.sse(P66, PSHUFD, a.fdst(d, .W), r)
+            a.byte(l)
+            return
+        }
+        wasm.I64X2_EXTRACT_LANE => a.from_xmm(.X, RAX, r),
+        wasm.I32X4_EXTRACT_LANE => a.vlane_out(X_PEXTRD, r, l),
+        wasm.I16X8_EXTRACT_LANE_S => {
+            a.rr(P66, .W, X_PEXTRW, RAX, r, .IfNeeded)
+            a.byte(l)
+            a.rr(NO_PRE, .W, X_MOVSX16, RAX, RAX, .IfNeeded)
+        }
+        wasm.I16X8_EXTRACT_LANE_U => {
+            a.rr(P66, .W, X_PEXTRW, RAX, r, .IfNeeded)
+            a.byte(l)
+        }
+        wasm.I8X16_EXTRACT_LANE_S => {
+            a.vlane_out(X_PEXTRB, r, l)
+            a.rr(NO_PRE, .W, X_MOVSX8, RAX, RAX, .IfNeeded)
+        }
+        _ => a.vlane_out(X_PEXTRB, r, l),
+    }
+    a.store_reg(RAX, d)
+}
+
+/// pextrb / pextrd eax, q, l
+priv fn X64.vlane_out(mut a: X64, enc: u32, q: u32, l: u32) {
+    a.rr(P66, .W, enc, q, RAX, .IfNeeded)
+    a.byte(l)
+}
+
+// Only the lane's half changes: a 64-bit lane is a copy, others insert
+// from a general register:
+//   movaps xmm0, half; pinsrb xmm0, r32, l; movaps half, xmm0
+priv fn X64.vreplace(mut a: X64, op: u32, x: u32, b: u32, lane: u32) {
+    let bits = wasm.lane_bits(op).to_u32()
+    let (h, l) = xlane_at(bits, lane)
+    if bits == X_HALF_BITS {
+        let rb = a.fsrc(b, XQ0)
+        a.movaps(a.fdst(x + h, .X), rb)
+        return
+    }
+    let r = a.fsrc(x + h, XQ0)
+    if r != XQ0 {
+        a.movaps(XQ0, r)
+    }
+    let rb = a.src(b, XT0)
+    a.rr(P66, .W, xinsert(bits), XQ0, rb, .IfNeeded)
+    a.byte(l)
+    a.movaps(a.fdst(x + h, .X), XQ0)
+}
+
+/// pinsrb, pinsrw or pinsrd.
+priv fn xinsert(bits: u32) -> u32 {
+    if bits == X_BYTE_BITS {
+        return X_PINSRB
+    }
+    if bits == X_WORD_BITS {
+        return X_PINSRW
+    }
+    X_PINSRD
+}
+
+// any_true: ptest; all_true: no lane equals zero; bitmask: the sign
+// bits, 16-bit lanes packed to bytes first.
+priv fn X64.vtest(mut a: X64, op: u32, d: u32, x: u32) {
+    a.vsrc(x, XQ0)
+    let rd = a.dst(d)
+    match op {
+        wasm.V128_ANY_TRUE => {
+            a.sse(P66, X_PTEST, XQ0, XQ0)
+            a.vflag(CC_NE, rd)
+        }
+        wasm.I8X16_ALL_TRUE => a.vall(X_PCMPEQB, rd),
+        wasm.I16X8_ALL_TRUE => a.vall(X_PCMPEQW, rd),
+        wasm.I32X4_ALL_TRUE => a.vall(X_PCMPEQD, rd),
+        wasm.I64X2_ALL_TRUE => a.vall(X_PCMPEQQ, rd),
+        wasm.I8X16_BITMASK => a.rr(P66, .W, X_PMOVMSKB, rd, XQ0, .IfNeeded),
+        wasm.I16X8_BITMASK => {
+            a.sse(P66, X_PACKSSWB, XQ0, XQ0)
+            a.rr(P66, .W, X_PMOVMSKB, RAX, XQ0, .IfNeeded)
+            a.movzx8(rd, RAX)
+        }
+        wasm.I32X4_BITMASK => a.rr(NO_PRE, .W, X_MOVMSK, rd, XQ0, .IfNeeded),
+        _ => a.rr(P66, .W, X_MOVMSK, rd, XQ0, .IfNeeded),
+    }
+}
+
+//   pxor xmm1, xmm1; pcmpeqb xmm1, xmm0; ptest xmm1, xmm1; sete
+priv fn X64.vall(mut a: X64, eq: u32, rd: u32) {
+    a.sse(P66, X_PXOR, XQ1, XQ1)
+    a.sse(P66, eq, XQ1, XQ0)
+    a.sse(P66, X_PTEST, XQ1, XQ1)
+    a.vflag(CC_E, rd)
+}
+
+/// rd = condition `cc`, 0 or 1.
+priv fn X64.vflag(mut a: X64, cc: u32, rd: u32) {
+    a.setcc(cc, RAX)
+    a.movzx8(rd, RAX)
+}
+
 // ── SIMD: helpers ──
 
 /// A float cache register as scratch for this op: its value is written
@@ -3146,20 +3491,93 @@ priv fn X64.vshift_by(mut a: X64, group: u32, ext: u32, q: u32, n: u32) {
     a.byte(n)
 }
 
+/// q = the vector `hi:lo`, through r10.
+priv fn X64.vconst(mut a: X64, q: u32, lo: u64, hi: u64) {
+    a.mov_imm(XLINK, lo)
+    a.to_xmm(.X, q, XLINK)
+    if hi == lo {
+        a.sse(P66, PUNPCKLQDQ, q, q)
+        return
+    }
+    a.mov_imm(XLINK, hi)
+    a.rr(P66, .X, X_PINSRD, q, XLINK, .IfNeeded)
+    a.byte(1)
+}
+
 /// q = ~q, through xmm15.
 priv fn X64.vnot(mut a: X64, q: u32) {
     a.sse(P66, X_PCMPEQD, XQ_HIGH, XQ_HIGH)
     a.sse(P66, X_PXOR, q, XQ_HIGH)
 }
 
-priv fn X64.vload(mut a: X64, pc: u64, op: u32, d: u32, x: u32, off: u32) {
-    if op != wasm.V128_LOAD {
-        a.step(pc)
+// Narrow loads read only their bytes: extending ones straight into
+// pmovsx / pmovzx, splats into lane 0 and then everywhere.
+priv fn X64.vload(mut a: X64, op: u32, d: u32, x: u32, off: u32) {
+    let o = a.ea(x, off, wasm.load_size(op).to_u32())
+    match op {
+        wasm.V128_LOAD8X8_S => a.vmem(P66, .W, X_PMOVSXBW, XQ0, o),
+        wasm.V128_LOAD8X8_U => a.vmem(P66, .W, X_PMOVZXBW, XQ0, o),
+        wasm.V128_LOAD16X4_S => a.vmem(P66, .W, X_PMOVSXWD, XQ0, o),
+        wasm.V128_LOAD16X4_U => a.vmem(P66, .W, X_PMOVZXWD, XQ0, o),
+        wasm.V128_LOAD32X2_S => a.vmem(P66, .W, X_PMOVSXDQ, XQ0, o),
+        wasm.V128_LOAD32X2_U => a.vmem(P66, .W, X_PMOVZXDQ, XQ0, o),
+        wasm.V128_LOAD8_SPLAT => {
+            a.vmem(P66, .W, X_PINSRB, XQ0, o)
+            a.byte(0)
+            a.vspread(X_BYTE_BITS)
+        }
+        wasm.V128_LOAD16_SPLAT => {
+            a.vmem(P66, .W, X_PINSRW, XQ0, o)
+            a.byte(0)
+            a.vspread(X_WORD_BITS)
+        }
+        wasm.V128_LOAD32_SPLAT => {
+            a.vmem(P66, .W, X_MOVD_LOAD, XQ0, o)
+            a.vspread(X_DWORD_BITS)
+        }
+        wasm.V128_LOAD64_SPLAT => {
+            a.vmem(PF3, .W, MOVQ_XMM, XQ0, o)
+            a.vspread(X_HALF_BITS)
+        }
+        wasm.V128_LOAD32_ZERO => a.vmem(P66, .W, X_MOVD_LOAD, XQ0, o),
+        wasm.V128_LOAD64_ZERO => a.vmem(PF3, .W, MOVQ_XMM, XQ0, o),
+        _ => a.vmem(PF3, .W, MOVDQU_LOAD, XQ0, o),
+    }
+    a.vdst(d, XQ0)
+}
+
+/// op q, [memory + rax + o]
+priv fn X64.vmem(mut a: X64, pre: u32, sf: Sf, enc: u32, q: u32, o: u32) {
+    a.rx(pre, sf, enc, q, XMEM, XT0, o, .IfNeeded)
+}
+
+// The vector in `v` with one lane loaded, into slots `x`, `x + 1`:
+//   pinsrb xmm0, [mem], lane; pinsrq with REX.W for 64 bits
+priv fn X64.vload_lane(mut a: X64, op: u32, x: u32, v: u32, off: u32, lane: u32) {
+    let bits = wasm.lane_bits(op).to_u32()
+    a.vsrc(v, XQ0)
+    let o = a.ea(x, off, bits / X_BYTE_BITS)
+    let sf: Sf = if bits == X_HALF_BITS { .X } else { .W }
+    a.vmem(P66, sf, xinsert(bits), XQ0, o)
+    a.byte(lane)
+    a.vdst(x, XQ0)
+}
+
+// Stores one lane straight from the half holding it:
+//   pextrb [mem], half, l; movq for 64 bits
+priv fn X64.vstore_lane(mut a: X64, op: u32, x: u32, v: u32, off: u32, lane: u32) {
+    let bits = wasm.lane_bits(op).to_u32()
+    let (h, l) = xlane_at(bits, lane)
+    let r = a.fsrc(v + h, XQ0)
+    a.popped(v + 1 - h)
+    let o = a.ea(x, off, bits / X_BYTE_BITS)
+    if bits == X_HALF_BITS {
+        a.vmem(P66, .W, X_MOVQ_STORE, r, o)
         return
     }
-    let o = a.ea(x, off, V128_BYTES)
-    a.rx(PF3, .W, MOVDQU_LOAD, XQ0, XMEM, XT0, o, .IfNeeded)
-    a.vdst(d, XQ0)
+    let enc = if bits == X_BYTE_BITS { X_PEXTRB } else if bits == X_WORD_BITS { X_PEXTRW_MEM } else { X_PEXTRD }
+    a.vmem(P66, .W, enc, r, o)
+    a.byte(l)
 }
 
 priv fn X64.vstore(mut a: X64, x: wasm.St) {

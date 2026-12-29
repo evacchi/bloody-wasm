@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798493894400,
+  "lastUpdate": 1798534751650,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -1440,6 +1440,126 @@ window.BENCHMARK_DATA = {
             "value": 1.232,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 1.2, 1.2, 1.3"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "ee3c18362ddc6cdc4b059223cc2a2ace62d4c502",
+          "message": "Add a Sightglass A/B comparison to bench\n\nShootout kernels hid regressions in real programs (bl/ret: hashset\n+40%). bench/sightglass.sh fetches 91 Sightglass modules, with their\ninputs, at a pinned commit; bench/compare.sh times two wasmbench builds\nover them, alternating runs, and reports per-program ratios and their\ngeometric mean, leaving out programs too noisy to judge.",
+          "timestamp": "2026-12-29T09:53:32+01:00",
+          "tree_id": "73de161e1d629ad7d905a587c3f06a0064084c61",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/ee3c18362ddc6cdc4b059223cc2a2ace62d4c502"
+        },
+        "date": 1798534750261,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 206.46,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 206.4, 206.5, 206.6"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 573.553,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 573.5, 573.6, 574.0"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 9291.48,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 9272.1, 9291.5, 9316.3"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1701.764,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1700.3, 1701.8, 1704.4"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 2.767,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.8, 2.8, 2.8"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 1429.771,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1427.9, 1429.8, 1444.9"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 10.914,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 10.9, 10.9, 10.9"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 305.186,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 304.1, 305.2, 305.6"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 22.683,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 22.6, 22.7, 22.7"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 904.815,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 903.1, 904.8, 907.1"
+          },
+          {
+            "name": "shootout-random",
+            "value": 184.866,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 184.8, 184.9, 185.0"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 5071.894,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 5069.4, 5071.9, 5089.7"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 466.312,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 465.1, 466.3, 467.4"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 58.102,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 58.1, 58.1, 58.2"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.636,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.7"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 2.459,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2.5, 2.5, 2.5"
           }
         ]
       }

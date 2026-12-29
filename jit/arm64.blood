@@ -718,21 +718,21 @@ priv enum IntOp {
 priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
     let dry = dry_run(code, f, batch, native)
     let homes = pick_homes(dry, code, f)
-    let short = asm_for(dry, homes, .Short)
+    let short = asm_for(dry.reads, homes, .Short)
     if lower_in(code, f, batch, native, mut short) is .Some(l) {
         return .Some(l)
     }
 
     // A conditional branch out of reach: again, all in the long form.
-    let long = asm_for(dry, homes, .Long)
+    let long = asm_for(short.reads, homes, .Long)
     lower_in(code, f, batch, native, mut long)
 }
 
-// An assembler for the real run, after dry run `dry`.
-priv fn asm_for(dry: Asm, homes: [Home], form: BranchForm) -> Asm {
+// An assembler for the real run, with the dry run's `reads`.
+priv fn asm_for(move reads: Reads, homes: [Home], form: BranchForm) -> Asm {
     let a = Asm.new()
     a.set_homes(homes)
-    a.reads = dry.reads.clone()
+    a.reads = reads
     reads_rewind(mut a.reads)
     a.form = form
     a

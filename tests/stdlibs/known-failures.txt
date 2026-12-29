@@ -1,0 +1,9 @@
+# Tests expected to fail, as "SUITE PACKAGE TEST". run.sh fails on any
+# other failure, and on any of these that starts passing.
+#
+# TinyGo's allocator counts allocations differently from Go's.
+tinygo crypto/sha256 TestAllocations
+tinygo crypto/sha256 TestAllocatonsWithTypeAsserts
+tinygo crypto/sha512 TestAllocations
+tinygo reflect TestMapIterSet
+tinygo unicode/utf16 TestAllocationsDecode

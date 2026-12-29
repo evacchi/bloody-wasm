@@ -1,0 +1,52 @@
+name: Stdlibs
+
+# The Go, TinyGo and Zig standard-library test suites under bloodywasm,
+# on both JIT targets. Nightly: building the test binaries needs all
+# three toolchains and takes longer than the runs.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.27.x"
+  TINYGO_VERSION: "0.45.0"
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  stdlibs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: acifani/setup-tinygo@v3
+        with:
+          tinygo-version: ${{ env.TINYGO_VERSION }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build bloodywasm
+        run: blood build bloodywasm.main --release -o out/bloodywasm
+
+      - name: Build test binaries
+        run: tests/stdlibs/build.sh
+
+      - name: Run
+        run: tests/stdlibs/run.sh
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: stdlibs-logs-${{ matrix.runner }}
+          path: out/stdlibs/logs

@@ -120,6 +120,13 @@ out/spectest --interp           # the same, interpreter only
 
 The spec suite in `testdata/spectest` comes from [wazero](https://github.com/wazero/wazero).
 
+The Go, TinyGo and Zig standard-library tests, set up as in wazero's stdlibs suite, run nightly on CI. Building them needs the three toolchains:
+
+```sh
+tests/stdlibs/build.sh          # into out/stdlibs; or: build.sh go tinygo zig
+tests/stdlibs/run.sh            # fails on anything not in known-failures.txt
+```
+
 ## Benchmarks
 
 The 16 [wasm-score](https://github.com/bytecodealliance/wasm-score) shootout workloads, timed with the Sightglass protocol: only the region between `bench.start` and `bench.end` counts. 

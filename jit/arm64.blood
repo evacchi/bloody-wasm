@@ -974,12 +974,14 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         }
         .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
         // The shuffle mask rides in the next two ops.
-        .VShuffle { .. } => {
-            a.step(pc)
+        .VShuffle { d, a: x, b } => {
+            a.vshuffle(code, pc, d, x, b)
             return 3
         }
         .VUn { op, d, a: x } => a.vun(op, d, x),
         .VBin { op, d, a: x, b } => a.vbin(op, d, x, b),
+        .VBitselect { d, a: x, b, c } => a.vbitsel(d, x, b, c),
+        .VShift { op, d, a: x, b } => a.vshift(op, d, x, b),
         .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
         .VStore(x) => a.vstore(x),
 
@@ -3406,6 +3408,132 @@ priv fn Asm.umov(mut a: Asm, sz: u32, rd: u32, rn: u32, i: u32) {
 priv fn lane_sel(sz: u32, i: u32) -> u32 {
     let imm5 = ((i << 1) | 1) << sz
     imm5 << 16
+}
+
+// bitselect(a, b, c) = (a & c) | (b & ~c): bsl with the mask in place.
+//   bsl v0.16b, v1.16b, v8.16b   (v0 = c, v1 = a, v8 = b)
+priv fn Asm.vbitsel(mut a: Asm, d: u32, x: u32, y: u32, c: u32) {
+    a.vsrc(c, Q0)
+    a.vsrc(x, Q1)
+    a.vsrc(y, Q2)
+    a.v3(BSL_V, Q0, Q1, Q2)
+    a.vdst(d, Q0)
+}
+
+// Bytes of a ++ b picked by the mask, which rides in the next two ops:
+//   mov x9, #lo; fmov d8, x9; mov x9, #hi; mov v8.d[1], x9
+//   tbl v0.16b, {v0.16b, v1.16b}, v8.16b
+priv fn Asm.vshuffle(mut a: Asm, code: [wasm.Op], pc: u64, d: u32, x: u32, y: u32) {
+    a.vsrc(x, Q0)
+    a.vsrc(y, Q1)
+    a.vconst(Q2, mask_word(code, pc + 1), mask_word(code, pc + 2))
+    a.v3(TBL2_V, Q0, Q0, Q2)
+    a.vdst(d, Q0)
+}
+
+/// The data word of the `Const` op at `pc`.
+priv fn mask_word(code: [wasm.Op], pc: u64) -> u64 {
+    if code[pc] is .Const { v, .. } { v } else { 0 }
+}
+
+/// q`q` = hi:lo, built through T0.
+//   mov x9, #lo; dup v.2d, x9                       (lo == hi)
+//   mov x9, #lo; fmov d, x9; mov x9, #hi; mov v.d[1], x9
+priv fn Asm.vconst(mut a: Asm, q: u32, lo: u64, hi: u64) {
+    a.mov_imm(T0, lo)
+    if lo == hi {
+        a.put(DUP_GEN | lane_sel(LANE_D, 0) | (T0 << 5) | q)
+        return
+    }
+    a.fmov_to(.X, q, T0)
+    a.mov_imm(T0, hi)
+    a.put(INS_GEN | lane_sel(LANE_D, 1) | (T0 << 5) | q)
+}
+
+/// dup vd.<T>, rn: a general register into every lane.
+const DUP_GEN: u32 = 0x4e00_0c00
+
+/// Lane shifts by a register count, per lane; negative counts shift right.
+const SSHL_V: u32 = 0x4e20_4400
+const USHL_V: u32 = 0x6e20_4400
+/// Lane shifts by an immediate in immh:immb, bits 16-22.
+const SHL_IMM_V: u32 = 0x4f00_5400
+const SSHR_IMM_V: u32 = 0x4f00_0400
+const USHR_IMM_V: u32 = 0x6f00_0400
+const IMMB_SHIFT: u32 = 16
+/// The lane size field of integer vector ops: SIZE_8 << `sz`.
+const SIZE_SHIFT: u32 = 22
+const BYTE_BITS: u32 = 8
+
+@derive(Copy, Eq)
+priv enum VDir {
+    Left
+    RightS
+    RightU
+}
+
+/// A lane shift: lane size (LANE_*) and direction.
+@derive(Copy)
+priv struct VShiftOp {
+    sz: u32
+    dir: VDir
+}
+
+priv fn vshift_of(op: u32) -> VShiftOp {
+    match op {
+        wasm.I8X16_SHL => VShiftOp { sz: LANE_B, dir: .Left },
+        wasm.I8X16_SHR_S => VShiftOp { sz: LANE_B, dir: .RightS },
+        wasm.I8X16_SHR_U => VShiftOp { sz: LANE_B, dir: .RightU },
+        wasm.I16X8_SHL => VShiftOp { sz: LANE_H, dir: .Left },
+        wasm.I16X8_SHR_S => VShiftOp { sz: LANE_H, dir: .RightS },
+        wasm.I16X8_SHR_U => VShiftOp { sz: LANE_H, dir: .RightU },
+        wasm.I32X4_SHL => VShiftOp { sz: LANE_S, dir: .Left },
+        wasm.I32X4_SHR_S => VShiftOp { sz: LANE_S, dir: .RightS },
+        wasm.I32X4_SHR_U => VShiftOp { sz: LANE_S, dir: .RightU },
+        wasm.I64X2_SHL => VShiftOp { sz: LANE_D, dir: .Left },
+        wasm.I64X2_SHR_S => VShiftOp { sz: LANE_D, dir: .RightS },
+        _ => VShiftOp { sz: LANE_D, dir: .RightU },
+    }
+}
+
+// The count, modulo the lane width, in every lane; negated to shift right.
+//   and w9, w_n, #(bits - 1); neg w9, w9; dup v1.<T>, w9; sshl v0.<T>, v0.<T>, v1.<T>
+priv fn Asm.vshift(mut a: Asm, op: u32, d: u32, x: u32, n: u32) {
+    let s = vshift_of(op)
+    if a.const_of(n) is .Some(k) {
+        a.vshift_imm(s, d, x, n, k)
+        return
+    }
+    let bits = BYTE_BITS << s.sz
+    a.vsrc(x, Q0)
+    let rn = a.src(n, T0)
+    a.logic_imm(AND_IMM, .W, T0, rn, logical_imm(.W, (bits - 1).to_u64()) ?? 0)
+    if s.dir != .Left {
+        a.neg(.W, T0, T0)
+    }
+    a.put(DUP_GEN | lane_sel(s.sz, 0) | (T0 << 5) | Q1)
+
+    let enc = if s.dir == .RightS { SSHL_V } else { USHL_V }
+    a.v3(enc | (s.sz << SIZE_SHIFT), Q0, Q0, Q1)
+    a.vdst(d, Q0)
+}
+
+// A constant count: shl #c encodes bits + c, sshr and ushr #c 2 * bits - c.
+// A count of 0 mod bits is a copy.
+priv fn Asm.vshift_imm(mut a: Asm, s: VShiftOp, d: u32, x: u32, n: u32, k: u64) {
+    let bits = BYTE_BITS << s.sz
+    let c = (k % bits.to_u64()).to_u32()
+    a.popped(n)
+    a.vsrc(x, Q0)
+    if c != 0 {
+        let enc = match s.dir {
+            .Left => SHL_IMM_V | ((bits + c) << IMMB_SHIFT),
+            .RightS => SSHR_IMM_V | ((2 * bits - c) << IMMB_SHIFT),
+            .RightU => USHR_IMM_V | ((2 * bits - c) << IMMB_SHIFT),
+        }
+        a.v2(enc, Q0, Q0)
+    }
+    a.vdst(d, Q0)
 }
 
 /// ldr qt or str qt, register offset: the forms `access` rewrites.

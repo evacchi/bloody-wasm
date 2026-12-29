@@ -51,7 +51,8 @@ jobs:
       # per model, so an alert compares runs on the same CPU.
       - name: CPU model
         id: cpu
-        run: echo "model=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "model=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_OUTPUT"
 
       - name: Publish history to gh-pages
         uses: benchmark-action/github-action-benchmark@v1

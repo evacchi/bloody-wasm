@@ -99,7 +99,7 @@ priv fn add_fd(mut st: State, h: u32) -> u32 {
 
 // The guest path at `ptr`, resolved against directory fd `dir`, symlinks
 // and all; `last` says whether a link in the last component is followed.
-priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32, last: vfs.LastLink) -> str needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32, last: vfs.LastLink) -> str needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let base = st.ns.handle_path(handle_of(st, dir)?)?
     let rel = text_at(mem, ptr, len)?
     if rel.len() == 0 {
@@ -109,7 +109,7 @@ priv fn path_at(st: State, mem: wasm.Memory, dir: u32, ptr: u32, len: u32, last:
 }
 
 // The UTF-8 string at `ptr`.
-priv fn text_at(mem: wasm.Memory, ptr: u32, len: u32) -> str fails { Fault, Errno } {
+priv fn text_at(mem: wasm.Memory, ptr: u32, len: u32) -> str needs { wasm.Alloc } fails { Fault, Errno } {
     let raw = load_bytes(mem, ptr, len)?
     std.text.from_utf8_slice(raw.view_of()) catch {
         std.Malformed { .. } => fail Errno { code: EILSEQ },
@@ -157,7 +157,7 @@ priv fn walk(ns: vfs.Namespace, base: str, rel: str, last: vfs.LastLink) -> str 
 
 // ── Reads and writes ────────────────────────────────────────────────────
 
-priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.write(h, data.view_of())?
@@ -165,7 +165,7 @@ priv fn fd_write(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32
     SUCCESS
 }
 
-priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = gather(mem, iovs, n)?
     let done = st.ns.pwrite(h, at, data.view_of())?
@@ -173,7 +173,7 @@ priv fn fd_pwrite(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u3
     SUCCESS
 }
 
-priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, out: u32) -> u32 needs { wasm.Alloc, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = st.ns.read(h, iov_len(mem, iovs, n)?)?
     let done = scatter(mut mem, iovs, n, data)?
@@ -181,7 +181,7 @@ priv fn fd_read(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32,
     SUCCESS
 }
 
-priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32, at: u64, out: u32) -> u32 needs { wasm.Alloc, vfs.HostIo, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let data = st.ns.pread(h, at, iov_len(mem, iovs, n)?)?
     let done = scatter(mut mem, iovs, n, data)?
@@ -190,7 +190,7 @@ priv fn fd_pread(mut st: State, mut mem: wasm.Memory, fd: u32, iovs: u32, n: u32
 }
 
 // Devices can't seek: ESPIPE, as POSIX says.
-priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence: u32, out: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn fd_seek(mut st: State, mut mem: wasm.Memory, fd: u32, delta: u64, whence: u32, out: u32) -> u32 needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let w: vfs.Whence = match whence {
         WHENCE_SET => .Set,
@@ -231,7 +231,7 @@ priv fn fd_renumber(mut st: State, from: u32, to: u32) -> u32 needs { vfs.HostIo
 }
 
 // A terminal can't seek, and says so through its rights.
-priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
+priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { wasm.Alloc, std.sys.Stdio } fails { Fault, Errno, vfs.Error } {
     let h = handle_of(st, fd)?
     let kind = st.ns.handle_kind(h)?
     let rights = if st.ns.is_tty(h)? { RIGHTS_TTY } else { RIGHTS_ALL }
@@ -243,7 +243,7 @@ priv fn fd_fdstat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 need
     SUCCESS
 }
 
-priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) fails { Fault } {
+priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) needs { wasm.Alloc } fails { Fault } {
     store64(mut mem, at, s.dev)?
     store64(mut mem, at + 8, s.ino)?
     store8(mut mem, at + 16, filetype(s.kind))?
@@ -254,7 +254,7 @@ priv fn store_filestat(mut mem: wasm.Memory, at: u32, s: vfs.Stat) fails { Fault
     store64(mut mem, at + 56, s.mtime_ns)?
 }
 
-priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn fd_filestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let s = st.ns.fstat(handle_of(st, fd)?)?
     store_filestat(mut mem, at, s)?
     SUCCESS
@@ -317,14 +317,14 @@ priv fn preopen_of(st: State, fd: u32) -> str fails { Errno } {
     p.clone()
 }
 
-priv fn prestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 fails { Fault, Errno } {
+priv fn prestat(st: State, mut mem: wasm.Memory, fd: u32, at: u32) -> u32 needs { wasm.Alloc } fails { Fault, Errno } {
     let p = preopen_of(st, fd)?
     store8(mut mem, at, PRESTAT_DIR)?
     store32(mut mem, at + 4, p.len().to_u32())?
     SUCCESS
 }
 
-priv fn prestat_name(st: State, mut mem: wasm.Memory, fd: u32, at: u32, len: u32) -> u32 fails { Fault, Errno } {
+priv fn prestat_name(st: State, mut mem: wasm.Memory, fd: u32, at: u32, len: u32) -> u32 needs { wasm.Alloc } fails { Fault, Errno } {
     let p = preopen_of(st, fd)?
     let n = std.num.min(p.len(), len.to_u64())
     store_bytes(mut mem, at, p[0..n])?
@@ -333,7 +333,7 @@ priv fn prestat_name(st: State, mut mem: wasm.Memory, fd: u32, at: u32, len: u32
 
 // Entries from index `cookie` on, "." and ".." first; the last one may be cut
 // short, which tells the guest to call again with a bigger buffer.
-priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32, cookie: u64, out: u32) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32, cookie: u64, out: u32) -> u32 needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = st.ns.handle_path(handle_of(st, fd)?)?
     let here = st.ns.stat(path)?
     let all: Vec<vfs.DirEntry> = [
@@ -363,7 +363,7 @@ priv fn fd_readdir(st: State, mut mem: wasm.Memory, fd: u32, buf: u32, len: u32,
 
 // ── Paths ───────────────────────────────────────────────────────────────
 
-priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let oflags = a[4].to_u32()
     let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_for_open(a[1], oflags))?
     let rights = a[5]
@@ -384,19 +384,19 @@ priv fn path_open(mut st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { 
     SUCCESS
 }
 
-priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_filestat(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     store_filestat(mut mem, a[4].to_u32(), st.ns.stat(path)?)?
     SUCCESS
 }
 
-priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_mkdir(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     st.ns.mkdir(path)?
     SUCCESS
 }
 
-priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveKind) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let code = removable(text_at(mem, a[1].to_u32(), a[2].to_u32())?)
     if code != SUCCESS {
         return code
@@ -406,7 +406,7 @@ priv fn path_remove(mut st: State, mem: wasm.Memory, a: [u64], what: vfs.RemoveK
     SUCCESS
 }
 
-priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let from = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     let to = path_at(st, mem, a[3].to_u32(), a[4].to_u32(), a[5].to_u32(), .Keep)?
     st.ns.rename(from, to)?
@@ -416,7 +416,7 @@ priv fn path_rename(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { st
 // ── Links and times ─────────────────────────────────────────────────────
 
 // The target is stored as given; it is resolved when the link is followed.
-priv fn path_symlink(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_symlink(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let target = text_at(mem, a[0].to_u32(), a[1].to_u32())?
     let path = path_at(st, mem, a[2].to_u32(), a[3].to_u32(), a[4].to_u32(), .Keep)?
     st.ns.symlink(target, path)?
@@ -424,7 +424,7 @@ priv fn path_symlink(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { s
 }
 
 // Cuts the target short to fit the buffer, as readlink(2) does.
-priv fn path_readlink(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_readlink(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), .Keep)?
     let target = st.ns.readlink(path)?
     let n = std.num.min(target.len(), a[4])
@@ -433,7 +433,7 @@ priv fn path_readlink(st: State, mut mem: wasm.Memory, a: [u64]) -> u32 needs { 
     SUCCESS
 }
 
-priv fn path_link(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
+priv fn path_link(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, std.sys.Clock, vfs.HostIo } fails { Fault, Errno, vfs.Error } {
     let from = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     let to = path_at(st, mem, a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), .Keep)?
     st.ns.link(from, to)?
@@ -446,7 +446,7 @@ priv fn fd_set_times(mut st: State, a: [u64]) -> u32 needs { vfs.HostIo, std.sys
     SUCCESS
 }
 
-priv fn path_set_times(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { vfs.HostIo, std.sys.Clock } fails { Fault, Errno, vfs.Error } {
+priv fn path_set_times(mut st: State, mem: wasm.Memory, a: [u64]) -> u32 needs { wasm.Alloc, vfs.HostIo, std.sys.Clock } fails { Fault, Errno, vfs.Error } {
     let path = path_at(st, mem, a[0].to_u32(), a[2].to_u32(), a[3].to_u32(), last_of(a[1]))?
     st.ns.set_times(path, times_of(a[4], a[5], a[6].to_u32())?)?
     SUCCESS

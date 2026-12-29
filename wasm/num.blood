@@ -20,6 +20,7 @@ pub const TRAP_UNDEFINED: str = "undefined element"
 pub const TRAP_UNINITIALIZED: str = "uninitialized element"
 pub const TRAP_SIGNATURE: str = "indirect call type mismatch"
 pub const TRAP_STACK: str = "call stack exhausted"
+pub const TRAP_OUT_OF_MEMORY: str = "out of memory"
 
 pub fn trap(why: str) -> Trap {
     Trap { why: why.clone() }

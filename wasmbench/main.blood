@@ -65,7 +65,7 @@ pub layer Stopwatch.Clock: Stopwatch needs { std.sys.Clock } {
 }
 
 /// Serves `bench.*` imports; forwards the rest to the host below.
-pub layer wasmbench.Timed: wasm.Host needs { wasm.Host, Stopwatch } {
+pub layer wasmbench.Timed: wasm.Host needs { wasm.Host, wasm.Alloc, Stopwatch } {
     fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
         if id == START_ID {
             Stopwatch.start()
@@ -93,7 +93,7 @@ pub layer wasmbench.Timed: wasm.Host needs { wasm.Host, Stopwatch } {
 
 // bench.touch(addr): increments the byte at addr, so the host reads and
 // writes guest memory.
-priv fn touch(mut mem: wasm.Memory, at: u64) fails { wasm.Trap } {
+priv fn touch(mut mem: wasm.Memory, at: u64) needs { wasm.Alloc } fails { wasm.Trap } {
     if !mem.fits(at, 1) {
         fail wasm.Trap { why: "out of bounds memory access" }
     }
@@ -128,7 +128,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     let samples = try {
         provide { hostfs.Live } {
             let cfg = guest_config(dir)?
-            provide { jit.Rt, jit.Native, wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock } {
+            provide { jit.Rt, jit.Native, wasm.Alloc.Owned, jit.Heap, wasip1.Wasi(move cfg), wasmbench.Timed, Stopwatch.Clock } {
                 measure(mut store, move c, imports, iterations, warmup)?
             }
         }
@@ -213,7 +213,7 @@ priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails 
 }
 
 // A clean exit (proc_exit 0) ends `_start` without being an error.
-priv fn call_ok(mut store: wasm.Store, f: u32) needs { wasm.Host, wasm.Jit } fails { wasm.Trap } {
+priv fn call_ok(mut store: wasm.Store, f: u32) needs { wasm.Alloc, wasm.Host, wasm.Jit } fails { wasm.Trap } {
     let r = try store.invoke(f, [])
     if r is .Err(t) {
         let status = wasip1.exit_status(wasm.Trap { why: t.why.clone() })
@@ -230,7 +230,7 @@ priv fn export_func(store: wasm.Store, inst: u32, name: str) -> u32 fails { wasm
     f
 }
 
-priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Host, wasm.Jit, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
+priv fn measure(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>, iterations: u64, warmup: u64) -> Vec<u64> needs { wasm.Alloc, wasm.Host, wasm.Jit, Stopwatch } fails { wasm.LinkError, wasm.Trap } {
     let inst = store.instantiate(move c, imports)?
     call_ok(mut store, export_func(store, inst, "_start")?)?
     if store.export(inst, "run").is_none() {

@@ -28,7 +28,7 @@ const ADDR_SPACE: u64 = 1 << 32
 
 // Clocks fire when they expire: with fds subscribed nothing waits, so only
 // zero timeouts; with clocks alone, the call sleeps until the earliest.
-priv fn poll_oneoff(st: State, mut mem: wasm.Memory, subs: u32, events: u32, n: u32, nevents: u32) -> u32 needs { std.sys.Clock } fails { Fault } {
+priv fn poll_oneoff(st: State, mut mem: wasm.Memory, subs: u32, events: u32, n: u32, nevents: u32) -> u32 needs { wasm.Alloc, std.sys.Clock } fails { Fault } {
     if n == 0 {
         return EINVAL
     }
@@ -89,6 +89,6 @@ priv fn poll_oneoff(st: State, mut mem: wasm.Memory, subs: u32, events: u32, n: 
     SUCCESS
 }
 
-priv fn load64(mem: wasm.Memory, at: u32) -> u64 fails { Fault } {
+priv fn load64(mem: wasm.Memory, at: u32) -> u64 needs { wasm.Alloc } fails { Fault } {
     load32(mem, at)?.to_u64() | (load32(mem, at + 4)?.to_u64() << 32)
 }

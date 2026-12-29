@@ -1,0 +1,81 @@
+namespace wasm
+
+// Where linear memories live. The core asks for storage and reaches every
+// byte through this service; the storage itself rides in `Memory`, so a
+// layer holds no state and needs no lock.
+//
+//   Memory.new ──▶ Alloc.reserve(len, max) ──▶ Storage
+//   load/store/read/write/fill/move_bytes ──▶ Alloc.*(storage, ..)
+//   Memory.grow ──▶ Alloc.grow(storage, len)
+//   Store.close ──▶ Alloc.free(storage)
+//
+// Storage is a Blood buffer. By default it holds just the memory's length
+// and growing may move it; a backend running native code reserves the max
+// (jit.Heap), so the buffer never moves.
+
+/// A memory's bytes, as `Alloc` keeps them.
+pub struct Storage {
+    priv bytes: Vec<u8>
+}
+
+/// Storage over `bytes`, for layers that reserve their own buffer.
+pub fn Storage.of(move bytes: Vec<u8>) -> Storage { Storage { bytes } }
+
+pub service Alloc default Alloc.Owned {
+    /// Storage for up to `max` bytes, the first `len` zeroed; `.None` if out of memory.
+    fn reserve(len: u64, max: u64) -> Option<Storage>
+    /// Grows to `len` zeroed bytes, within the max.
+    fn grow(mut s: Storage, len: u64)
+    fn free(move s: Storage)
+    /// `n` (≤ 8) bytes at `at`, little-endian. Callers check bounds.
+    fn load(s: Storage, at: u64, n: u64) -> u64
+    fn store(mut s: Storage, at: u64, n: u64, v: u64)
+    fn read(s: Storage, at: u64, mut dst: [u8])
+    fn write(mut s: Storage, at: u64, src: [u8])
+    fn fill(mut s: Storage, at: u64, n: u64, v: u8)
+    /// memmove within one memory.
+    fn move_bytes(mut s: Storage, to: u64, from: u64, n: u64)
+}
+
+/// Just the length: growing reallocates, and may move the buffer.
+pub layer Alloc.Owned: Alloc {
+    fn reserve(len: u64, max: u64) -> Option<Storage> {
+        let bytes: Vec<u8> = []
+        bytes.resize_u8(len, 0)
+        .Some(Storage { bytes })
+    }
+    fn grow(mut s: Storage, len: u64) { s.bytes.resize_u8(len, 0) }
+    fn free(move s: Storage) {}
+    fn load(s: Storage, at: u64, n: u64) -> u64 { owned_load(s.bytes, at, n) }
+    fn store(mut s: Storage, at: u64, n: u64, v: u64) { owned_store(mut s.bytes, at, n, v) }
+    fn read(s: Storage, at: u64, mut dst: [u8]) { owned_read(s.bytes, at, mut dst) }
+    fn write(mut s: Storage, at: u64, src: [u8]) { s.bytes.copy_from_slice(at, src, 0, src.len()) }
+    fn fill(mut s: Storage, at: u64, n: u64, v: u8) { owned_fill(mut s.bytes, at, n, v) }
+    fn move_bytes(mut s: Storage, to: u64, from: u64, n: u64) { s.bytes.copy_within(to, from, n) }
+}
+
+priv fn owned_load(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n {
+        v |= b[at + k].to_u64() << (8 * k)
+    }
+    v
+}
+
+priv fn owned_store(mut b: Vec<u8>, at: u64, n: u64, v: u64) {
+    for k in 0..n {
+        b[at + k] = (v >> (8 * k)).to_u8()
+    }
+}
+
+priv fn owned_read(b: Vec<u8>, at: u64, mut dst: [u8]) {
+    for k in 0..dst.len() {
+        dst[k] = b[at + k]
+    }
+}
+
+priv fn owned_fill(mut b: Vec<u8>, at: u64, n: u64, v: u8) {
+    for k in 0..n {
+        b[at + k] = v
+    }
+}

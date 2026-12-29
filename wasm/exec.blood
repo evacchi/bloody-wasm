@@ -20,7 +20,7 @@ priv struct Frame {
 }
 
 /// Calls function `f` with `args` (one slot each); returns its results.
-pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host, Jit } fails { Trap } {
+pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host, Jit, Alloc } fails { Trap } {
     let fi = s.p.funcs[f]
     reserve(mut s.slots, std.num.max(args.len(), fi.results.to_u64()))
     for i in 0..args.len() {
@@ -93,14 +93,14 @@ priv fn ea(s: Vec<u64>, fp: u64, a: u32, off: u32) -> u64 {
     get(s, fp, a).to_u32().to_u64() + off.to_u64()
 }
 
-priv fn mem_load(st: State, mem: u32, at: u64, n: u64) -> u64 fails { Trap } {
+priv fn mem_load(st: State, mem: u32, at: u64, n: u64) -> u64 needs { Alloc } fails { Trap } {
     if !st.mems[mem].fits(at, n) {
         fail trap(TRAP_MEMORY)
     }
     st.mems[mem].read(at, n)
 }
 
-priv fn mem_store(mut st: State, mem: u32, at: u64, n: u64, v: u64) fails { Trap } {
+priv fn mem_store(mut st: State, mem: u32, at: u64, n: u64, v: u64) needs { Alloc } fails { Trap } {
     if !st.mems[mem].fits(at, n) {
         fail trap(TRAP_MEMORY)
     }
@@ -148,7 +148,7 @@ priv struct Nest {
 const NO_STOP: u64 = 0xffff_ffff_ffff_ffff
 
 /// Runs Wasm function `f` until it returns.
-priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) needs { Host, Jit } fails { Trap } {
+priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) needs { Host, Jit, Alloc } fails { Trap } {
     let fi = p.funcs[f]
     enter(mut s, fi, at.fp)?
     interp(p, mut st, mut s, fi.entry, fi.mem, NO_STOP, at)?
@@ -170,7 +170,7 @@ priv fn indirect(p: Program, st: State, table: u32, i: u64, ty: u32) -> u64 fail
 }
 
 /// Interprets from op `start` until its frame returns or it reaches op `stop`.
-priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) needs { Host, Jit } fails { Trap } {
+priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) needs { Host, Jit, Alloc } fails { Trap } {
     let frames: Vec<Frame> = []
     let pc = start
     let fp = nest.fp

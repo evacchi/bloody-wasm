@@ -4,7 +4,7 @@ namespace wasm
 // (func "div" (i32 i32) -> i32): see the wat in the test names.
 const SAMPLE: [u8; 105] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x0c\x02\x60\x02\x7f\x7f\x01\x7f\x60\x01\x7e\x01\x7e\x03\x04\x03\x00\x01\x00\x07\x13\x03\x03\x61\x64\x64\x00\x00\x03\x66\x61\x63\x00\x01\x03\x64\x69\x76\x00\x02\x0a\x27\x03\x07\x00\x20\x00\x20\x01\x6a\x0b\x15\x00\x20\x00\x50\x04\x7e\x42\x01\x05\x20\x00\x20\x00\x42\x01\x7d\x10\x01\x7e\x0b\x0b\x07\x00\x20\x00\x20\x01\x6d\x0b\x00\x0d\x04\x6e\x61\x6d\x65\x01\x06\x01\x01\x03\x66\x61\x63"
 
-priv fn sample_func(mut s: Store, name: str) -> u32 needs { Host, Jit } fails { DecodeError, ValidateError, LinkError, Trap } {
+priv fn sample_func(mut s: Store, name: str) -> u32 needs { Host, Jit, Alloc } fails { DecodeError, ValidateError, LinkError, Trap } {
     let c = load(SAMPLE)?
     let inst = s.instantiate(move c, [])?
     let .Some(.Func(f)) = s.export(inst, name) else {
@@ -14,7 +14,7 @@ priv fn sample_func(mut s: Store, name: str) -> u32 needs { Host, Jit } fails { 
 }
 
 test "add wraps" {
-    provide { Host.None, Jit.None } {
+    provide { Host.None, Jit.None, Alloc.Owned } {
         let s = Store.new()
         let f = sample_func(mut s, "add")?
         assert s.invoke(f, [0xffff_ffff, 2])? == [1]
@@ -22,7 +22,7 @@ test "add wraps" {
 }
 
 test "recursive fac" {
-    provide { Host.None, Jit.None } {
+    provide { Host.None, Jit.None, Alloc.Owned } {
         let s = Store.new()
         let f = sample_func(mut s, "fac")?
         assert s.invoke(f, [20])? == [2432902008176640000]
@@ -30,7 +30,7 @@ test "recursive fac" {
 }
 
 test "div by zero traps" {
-    provide { Host.None, Jit.None } {
+    provide { Host.None, Jit.None, Alloc.Owned } {
         let s = Store.new()
         let f = sample_func(mut s, "div")?
         let why = try { let _ = s.invoke(f, [1, 0])?; "" } catch { Trap { why } => why }

@@ -46,67 +46,77 @@ pub layer Host.None: Host {
 
 // ── Memory ──────────────────────────────────────────────────────────────
 
-/// A linear memory.
+/// A linear memory: storage from `Alloc`, which reaches its bytes.
 pub struct Memory {
-    priv bytes: Vec<u8>
+    priv s: Storage
+    priv len: u64
     priv max_pages: u64
     /// The max as declared: `max_pages` can't tell 65536 from none.
     priv declared_max: Option<u32>
 }
 
-pub fn Memory.new(l: Limits) -> Memory {
-    let bytes: Vec<u8> = []
-    bytes.resize_u8(l.min.to_u64() * PAGE_SIZE, 0)
+/// Room for the max, or 4 GiB without one, as `Alloc` sees fit; traps if out of memory.
+pub fn Memory.new(l: Limits) -> Memory needs { Alloc } fails { Trap } {
     let max = if l.max is .Some(m) { m.to_u64() } else { MAX_PAGES_U64 }
-    Memory { bytes, max_pages: max, declared_max: l.max }
+    let len = l.min.to_u64() * PAGE_SIZE
+    let .Some(s) = Alloc.reserve(len, max * PAGE_SIZE) else {
+        fail trap(TRAP_OUT_OF_MEMORY)
+    }
+    Memory { s, len, max_pages: max, declared_max: l.max }
 }
 
+/// No memory: 0 bytes, can't grow.
 pub fn Memory.empty() -> Memory {
-    Memory { bytes: [], max_pages: 0, declared_max: .Some(0) }
+    Memory { s: Storage { bytes: [] }, len: 0, max_pages: 0, declared_max: .Some(0) }
 }
 
-pub fn Memory.pages(m: Memory) -> u64 { m.bytes.len() / PAGE_SIZE }
+/// Returns the storage to `Alloc`.
+pub fn Memory.free(move m: Memory) needs { Alloc } { Alloc.free(move m.s) }
 
-pub fn Memory.len(m: Memory) -> u64 { m.bytes.len() }
+pub fn Memory.pages(m: Memory) -> u64 { m.len / PAGE_SIZE }
+
+pub fn Memory.len(m: Memory) -> u64 { m.len }
 
 /// Grows by `delta` pages; returns the old size in pages, or `.None` if it can't.
-pub fn Memory.grow(mut m: Memory, delta: u64) -> Option<u64> {
+pub fn Memory.grow(mut m: Memory, delta: u64) -> Option<u64> needs { Alloc } {
     let old = m.pages()
     if delta > m.max_pages - std.num.min(old, m.max_pages) {
         return .None
     }
-    m.bytes.resize_u8((old + delta) * PAGE_SIZE, 0)
+    let len = (old + delta) * PAGE_SIZE
+    Alloc.grow(mut m.s, len)
+    m.len = len
     .Some(old)
 }
 
 /// Whether `[at, at + n)` lies inside the memory.
+@inline
 pub fn Memory.fits(m: Memory, at: u64, n: u64) -> bool {
-    at <= m.bytes.len() && n <= m.bytes.len() - at
+    at <= m.len && n <= m.len - at
 }
 
 /// Reads `n` (≤ 8) bytes little-endian. The caller has checked bounds.
-pub fn Memory.read(m: Memory, at: u64, n: u64) -> u64 {
-    let v: u64 = 0
-    for k in 0..n {
-        v |= m.bytes[at + k].to_u64() << (8 * k)
-    }
-    v
-}
+@inline
+pub fn Memory.read(m: Memory, at: u64, n: u64) -> u64 needs { Alloc } { Alloc.load(m.s, at, n) }
 
 /// Writes the low `n` (≤ 8) bytes of `v` little-endian. The caller has checked bounds.
-pub fn Memory.write(mut m: Memory, at: u64, n: u64, v: u64) {
-    for k in 0..n {
-        m.bytes[at + k] = (v >> (8 * k)).to_u8()
-    }
+@inline
+pub fn Memory.write(mut m: Memory, at: u64, n: u64, v: u64) needs { Alloc } { Alloc.store(mut m.s, at, n, v) }
+
+/// A copy of `[at, at + n)`. The caller has checked bounds.
+pub fn Memory.bytes(m: Memory, at: u64, n: u64) -> Vec<u8> needs { Alloc } {
+    let out: Vec<u8> = []
+    out.resize_u8(n, 0)
+    Alloc.read(m.s, at, mut out)
+    out
 }
 
-pub fn Memory.view(m: Memory, at: u64, n: u64) -> [u8] {
-    m.bytes[at..at + n]
-}
+pub fn Memory.copy_in(mut m: Memory, at: u64, src: [u8]) needs { Alloc } { Alloc.write(mut m.s, at, src) }
 
-pub fn Memory.copy_in(mut m: Memory, at: u64, src: [u8]) {
-    m.bytes.copy_from_slice(at, src, 0, src.len())
-}
+pub fn Memory.fill(mut m: Memory, at: u64, n: u64, v: u8) needs { Alloc } { Alloc.fill(mut m.s, at, n, v) }
+
+/// memmove within the memory. The caller has checked bounds.
+pub fn Memory.move_bytes(mut m: Memory, to: u64, from: u64, n: u64) needs { Alloc } { Alloc.move_bytes(mut m.s, to, from, n) }
 
 // ── Tables ──────────────────────────────────────────────────────────────
 
@@ -254,13 +264,21 @@ pub fn Store.add_host_func(mut s: Store, ft: FuncType, id: u64) -> Extern {
     .Func((s.p.funcs.len() - 1).to_u32())
 }
 
+/// Frees the store's memories; it must not be used again. Without it,
+/// they last until the process exits.
+pub fn Store.close(move s: Store) needs { Alloc } {
+    for m in move s.st.mems {
+        m.free()
+    }
+}
+
 pub fn Store.add_table(mut s: Store, t: TableType) -> Extern {
     s.st.tables.push(Table.new(t, NULL_REF))
     .Table((s.st.tables.len() - 1).to_u32())
 }
 
-pub fn Store.add_memory(mut s: Store, l: Limits) -> Extern {
-    s.st.mems.push(Memory.new(l))
+pub fn Store.add_memory(mut s: Store, l: Limits) -> Extern needs { Alloc } fails { Trap } {
+    s.st.mems.push(Memory.new(l)?)
     .Memory((s.st.mems.len() - 1).to_u32())
 }
 
@@ -338,7 +356,7 @@ priv fn limits_match(have: Limits, want: Limits) -> bool {
 }
 
 /// Instantiates `c`, binding its imports to `imports` in order; returns the instance id.
-pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -> u32 needs { Host, Jit } fails { LinkError, Trap } {
+pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -> u32 needs { Host, Jit, Alloc } fails { LinkError, Trap } {
     let m = c.module
     if imports.len() != m.imports.len() {
         fail link_error("unknown import")
@@ -396,7 +414,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
     }
     for l in m.memories {
         r.mems.push(s.st.mems.len().to_u32())
-        s.st.mems.push(Memory.new(l))
+        s.st.mems.push(Memory.new(l)?)
     }
     for g in m.globals {
         let lo = s.eval(r, g.init)
@@ -509,7 +527,7 @@ priv fn compile_native(mut p: Program, first: u32) needs { Jit } {
 const SHADOW_SIZE: u64 = 2 * MAX_FRAMES
 
 // Runs native function `fi`, serving its exits until it returns.
-priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst, at: Nest) needs { Host, Jit } fails { Trap } {
+priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst, at: Nest) needs { Host, Jit, Alloc } fails { Trap } {
     reserve(mut slots, MAX_SLOTS)
     reserve(mut st.shadow, SHADOW_SIZE)
     let ctx: Vec<u64> = []
@@ -548,11 +566,11 @@ priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64,
     // One call per case: this runs at every resume.
     let has_table = st.tables.len() > JIT_TABLE.to_u64()
     if mem != NO_MEMORY && has_table {
-        return Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
+        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes, mut st.globals, mut st.shadow, st.tables[JIT_TABLE].items, st.jit_funcs[k], mut ctx)
     }
     let no_table: Vec<u64> = []
     if mem != NO_MEMORY {
-        return Jit.run(from, how, mut slots, mut st.mems[mem].bytes, mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
+        return Jit.run(from, how, mut slots, mut st.mems[mem].s.bytes, mut st.globals, mut st.shadow, no_table, st.jit_funcs[k], mut ctx)
     }
     let no_mem: Vec<u8> = []
     if has_table {
@@ -595,7 +613,7 @@ priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
 
 // Serves a call native code can't make itself. Returns the callee's native
 // entry when native code can call it directly, or 0 once it's done here.
-priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> u64 needs { Host, Jit } fails { Trap } {
+priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> u64 needs { Host, Jit, Alloc } fails { Trap } {
     let (f, base) = match op {
         .Call { func, base } => (func.to_u64(), base),
         .CallIndirect { ty, table, idx, base } => (indirect(p, st, table, get(slots, here.fp, idx).to_u32().to_u64(), ty)?, base),
@@ -686,7 +704,7 @@ priv fn table_init(mut st: State, table: u32, elem: u32, dst: u64, src: u64, n: 
     }
 }
 
-priv fn memory_init(mut st: State, mem: u32, data: u32, dst: u64, src: u64, n: u64) fails { Trap } {
+priv fn memory_init(mut st: State, mem: u32, data: u32, dst: u64, src: u64, n: u64) needs { Alloc } fails { Trap } {
     let have = st.datas[data].len()
     if src > have || n > have - src || !st.mems[mem].fits(dst, n) {
         fail trap(TRAP_MEMORY)
@@ -695,18 +713,16 @@ priv fn memory_init(mut st: State, mem: u32, data: u32, dst: u64, src: u64, n: u
     st.mems[mem].copy_in(dst, bytes.view_of()[src..src + n])
 }
 
-priv fn memory_copy(mut st: State, mem: u32, dst: u64, src: u64, n: u64) fails { Trap } {
+priv fn memory_copy(mut st: State, mem: u32, dst: u64, src: u64, n: u64) needs { Alloc } fails { Trap } {
     if !st.mems[mem].fits(dst, n) || !st.mems[mem].fits(src, n) {
         fail trap(TRAP_MEMORY)
     }
-    st.mems[mem].bytes.copy_within(dst, src, n)
+    st.mems[mem].move_bytes(dst, src, n)
 }
 
-priv fn memory_fill(mut st: State, mem: u32, dst: u64, v: u8, n: u64) fails { Trap } {
+priv fn memory_fill(mut st: State, mem: u32, dst: u64, v: u8, n: u64) needs { Alloc } fails { Trap } {
     if !st.mems[mem].fits(dst, n) {
         fail trap(TRAP_MEMORY)
     }
-    for k in 0..n {
-        st.mems[mem].bytes[dst + k] = v
-    }
+    st.mems[mem].fill(dst, n, v)
 }

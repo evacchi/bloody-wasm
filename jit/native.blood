@@ -21,6 +21,26 @@ pub layer jit.Native: wasm.Jit needs { Rt } {
     }
 }
 
+/// Memories reserve their max up front, address space only (pages are
+/// committed when touched), so growing never moves them. Wraps the
+/// `wasm.Alloc` below for everything but `reserve`.
+pub layer jit.Heap: wasm.Alloc needs { wasm.Alloc } {
+    fn reserve(len: u64, max: u64) -> Option<wasm.Storage> {
+        let bytes: Vec<u8> = []
+        bytes.reserve(max)
+        bytes.resize_u8(len, 0)
+        .Some(wasm.Storage.of(move bytes))
+    }
+    fn grow(mut s: wasm.Storage, len: u64) { wasm.Alloc.grow(mut s, len) }
+    fn free(move s: wasm.Storage) { wasm.Alloc.free(move s) }
+    fn load(s: wasm.Storage, at: u64, n: u64) -> u64 { wasm.Alloc.load(s, at, n) }
+    fn store(mut s: wasm.Storage, at: u64, n: u64, v: u64) { wasm.Alloc.store(mut s, at, n, v) }
+    fn read(s: wasm.Storage, at: u64, mut dst: [u8]) { wasm.Alloc.read(s, at, mut dst) }
+    fn write(mut s: wasm.Storage, at: u64, src: [u8]) { wasm.Alloc.write(mut s, at, src) }
+    fn fill(mut s: wasm.Storage, at: u64, n: u64, v: u8) { wasm.Alloc.fill(mut s, at, n, v) }
+    fn move_bytes(mut s: wasm.Storage, to: u64, from: u64, n: u64) { wasm.Alloc.move_bytes(mut s, to, from, n) }
+}
+
 priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
     if Rt.supported() == 0 || funcs.is_empty() {
         return []

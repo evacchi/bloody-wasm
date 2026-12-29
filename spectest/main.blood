@@ -46,9 +46,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
     }
 
     let total = if interp {
-        provide { wasm.Jit.None } { run_all(args) }
+        provide { jit.Rt, wasm.Alloc.Owned, jit.Heap, wasm.Jit.None } { run_all(args) }
     } else {
-        provide { jit.Rt, jit.Native } { run_all(args) }
+        provide { jit.Rt, jit.Native, wasm.Alloc.Owned, jit.Heap } { run_all(args) }
     }
     let .Some(t) = total else { return 2 }
 
@@ -57,7 +57,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
 }
 
 // Runs every path; `.None` if one can't be read.
-priv fn run_all(args: Vec<str>) -> Option<Tally> needs { std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } {
+priv fn run_all(args: Vec<str>) -> Option<Tally> needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } {
     let total = Tally.zero()
     for a in args {
         let t = try { run_path(a)? } catch {
@@ -80,7 +80,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 }
 
 // A script, or every script in a directory, sorted by name.
-priv fn run_path(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_path(path: str) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
     if path.ends_with(JSON_EXT) {
         return run_script(path)?
     }
@@ -100,7 +100,7 @@ priv fn run_path(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.Hos
     total
 }
 
-priv fn run_script(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_script(path: str) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
     let dir = std.path.parent(path) ?? "."
     let src = std.sys.Fs.read(path)?
     let cmds = std.json.Cursor.new(src).field("commands")?
@@ -137,6 +137,8 @@ priv fn run_script(path: str) -> Tally needs { std.sys.Fs, std.sys.Stdio, wasm.H
         }
         t.pass += 1
     }
+    // Memories map their max: unmap them before the next script.
+    script.store.close()
 
     say("$path: pass ${t.pass} fail ${t.fail} skip ${t.skip}")
     t

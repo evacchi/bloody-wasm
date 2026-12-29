@@ -3,7 +3,7 @@ namespace wasip1
 // testdata/wasi/print_args.wasm: writes its argv buffer to stdout, NUL-terminated strings.
 const PRINT_ARGS: [u8; 219] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x12\x03\x60\x02\x7f\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x60\x00\x00\x02\x6d\x03\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x08\x61\x72\x67\x73\x5f\x67\x65\x74\x00\x00\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x0e\x61\x72\x67\x73\x5f\x73\x69\x7a\x65\x73\x5f\x67\x65\x74\x00\x00\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x08\x66\x64\x5f\x77\x72\x69\x74\x65\x00\x01\x03\x02\x01\x02\x05\x03\x01\x00\x01\x06\x0e\x02\x7f\x00\x41\x80\x08\x0b\x7f\x00\x41\x80\x80\x02\x0b\x07\x13\x02\x06\x6d\x65\x6d\x6f\x72\x79\x02\x00\x06\x5f\x73\x74\x61\x72\x74\x00\x03\x0a\x20\x01\x1e\x00\x23\x01\x41\x00\x10\x00\x1a\x23\x01\x23\x00\x41\x04\x6a\x10\x01\x1a\x41\x01\x23\x00\x41\x01\x23\x01\x10\x02\x1a\x0b"
 
-priv fn run_start(bytes: [u8]) needs { wasm.Host, wasm.Jit } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
+priv fn run_start(bytes: [u8]) needs { wasm.Alloc, wasm.Host, wasm.Jit } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
     let c = wasm.load(bytes)?
     let s = wasm.Store.new()
     let wasi = define(mut s)
@@ -32,7 +32,7 @@ test "print_args writes argv" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: ["prog", "a", "bc"], env: [], ns: cons_ns()? }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasm.Jit.None, Wasi(move cfg) } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, wasm.Jit.None, wasm.Alloc.Owned, Wasi(move cfg) } {
         run_start(PRINT_ARGS)?
         let want: Vec<u8> = b"prog\x00a\x00bc\x00"
         assert std.sys.Stdio.Capture.stdout_bytes() == want
@@ -77,9 +77,9 @@ test "poll_oneoff sleeps on clocks and reports fds" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: [], env: [], ns: cons_ns()? }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
-        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })?
 
         // A 5ms relative clock, then fd_read on fd 99 (bad) and fd 0.
         store64(mut mem, SUBS, 7)?
@@ -117,9 +117,9 @@ test "poll_oneoff reports only the expired clock" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: [], env: [], ns: cons_ns()? }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
-        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })?
 
         // Clocks of 1000s and 1s: one event, the 1s one.
         store64(mut mem, SUBS, 7)?
@@ -140,9 +140,9 @@ test "poll_oneoff faults past the address space" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: [], env: [], ns: cons_ns()? }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
-        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })?
         assert poll_oneoff(st, mut mem, 0xffff_fff8, EVENTS, 1, NEVENTS)? == EFAULT
         assert poll_oneoff(st, mut mem, SUBS, EVENTS, 0x2000_0001, NEVENTS)? == EFAULT
     }
@@ -169,7 +169,7 @@ test "fd_renumber onto itself is a no-op" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: [], env: [], ns: cons_ns()? }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
         assert fd_renumber(mut st, 1, 1)? == SUCCESS
         let _ = handle_of(st, 1)?
@@ -184,9 +184,9 @@ test "the empty path is ENOENT" {
     let cfg = provide { vfs.HostIo.None } {
         Config { args: [], env: [], ns: cons_ns()?, preopens: ["/"] }
     }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
-        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })?
         let code = try { let _ = path_at(st, mem, ROOT_FD, 0, 0, .Follow)?; SUCCESS } catch {
             Errno { code } => code,
             vfs.Error { kind, path } => errno_of(vfs.Error { kind, path }),
@@ -215,9 +215,9 @@ priv fn ram_cfg() -> Config needs { vfs.HostIo } fails { vfs.Error } {
 // Append set after open moves writes to the end (wazero issues 1862, 2318).
 test "fd_fdstat_set_flags sets append" {
     let cfg = provide { vfs.HostIo.None } { ram_cfg()? }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
-        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })
+        let mem = wasm.Memory.new(wasm.Limits { min: 1, max: .None })?
         let fd = file_fd(mut st)?
 
         assert fd_fdstat_set_flags(mut st, fd, FDFLAGS_APPEND)? == SUCCESS
@@ -233,7 +233,7 @@ test "fd_fdstat_set_flags sets append" {
 // fd_allocate grows a file; fd_advise is a hint, accepted.
 test "fd_allocate grows and fd_advise accepts" {
     let cfg = provide { vfs.HostIo.None } { ram_cfg()? }
-    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test } {
+    provide { vfs.HostIo.None, std.sys.Stdio.Null, std.sys.Clock.Test, wasm.Alloc.Owned } {
         let st = open_state(move cfg)?
         let fd = file_fd(mut st)?
 

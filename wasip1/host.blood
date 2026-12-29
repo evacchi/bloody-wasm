@@ -46,7 +46,7 @@ pub fn exit_status(t: wasm.Trap) -> Option<u32> {
 }
 
 /// Serves WASI imports registered by `define`.
-pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { vfs.HostIo, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { vfs.Error } {
+pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { wasm.Alloc, vfs.HostIo, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { vfs.Error } {
     let st: std.sync.Shared<std.sync.Mutex<State>> = new_state(move cfg)?
 
     fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
@@ -70,7 +70,7 @@ pub layer wasip1.Wasi(move cfg: Config): wasm.Host needs { vfs.HostIo, std.sys.S
 
 priv fn arg32(args: [u64], i: u64) -> u32 { args[i].to_u32() }
 
-priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { vfs.HostIo, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault, Errno, vfs.Error } {
+priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 needs { wasm.Alloc, vfs.HostIo, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Fault, Errno, vfs.Error } {
     match f {
         .ArgsSizesGet => sizes(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,
         .ArgsGet => strings(st.args, mut mem, arg32(a, 0), arg32(a, 1))?,
@@ -116,7 +116,7 @@ priv fn dispatch(mut st: State, f: Func, a: [u64], mut mem: wasm.Memory) -> u32 
 // ── args / environ ──────────────────────────────────────────────────────
 
 // Count and total NUL-terminated size of `xs`.
-priv fn sizes(xs: Vec<str>, mut mem: wasm.Memory, count_at: u32, size_at: u32) -> u32 fails { Fault } {
+priv fn sizes(xs: Vec<str>, mut mem: wasm.Memory, count_at: u32, size_at: u32) -> u32 needs { wasm.Alloc } fails { Fault } {
     let total: u64 = 0
     for x in xs {
         total += x.len() + 1
@@ -127,7 +127,7 @@ priv fn sizes(xs: Vec<str>, mut mem: wasm.Memory, count_at: u32, size_at: u32) -
 }
 
 // Writes `xs` NUL-terminated into `buf`, and a pointer to each into `ptrs`.
-priv fn strings(xs: Vec<str>, mut mem: wasm.Memory, ptrs: u32, buf: u32) -> u32 fails { Fault } {
+priv fn strings(xs: Vec<str>, mut mem: wasm.Memory, ptrs: u32, buf: u32) -> u32 needs { wasm.Alloc } fails { Fault } {
     let at = buf
     for i in 0..xs.len() {
         store32(mut mem, ptrs + 4 * i.to_u32(), at)?
@@ -143,7 +143,7 @@ priv fn strings(xs: Vec<str>, mut mem: wasm.Memory, ptrs: u32, buf: u32) -> u32 
 
 const CLOCK_RESOLUTION_NS: u64 = 1000
 
-priv fn clock_res(mut mem: wasm.Memory, id: u32, at: u32) -> u32 fails { Fault } {
+priv fn clock_res(mut mem: wasm.Memory, id: u32, at: u32) -> u32 needs { wasm.Alloc } fails { Fault } {
     if id > CLOCK_THREAD_CPUTIME {
         return EINVAL
     }
@@ -152,7 +152,7 @@ priv fn clock_res(mut mem: wasm.Memory, id: u32, at: u32) -> u32 fails { Fault }
 }
 
 // CPU-time clocks read the monotonic clock: close enough for a single-threaded guest.
-priv fn clock_time(mut mem: wasm.Memory, id: u32, at: u32) -> u32 needs { std.sys.Clock } fails { Fault } {
+priv fn clock_time(mut mem: wasm.Memory, id: u32, at: u32) -> u32 needs { wasm.Alloc, std.sys.Clock } fails { Fault } {
     let ns: u64 = if id == CLOCK_REALTIME {
         std.sys.Clock.wall().ns.to_u64()
     } else if id <= CLOCK_THREAD_CPUTIME {
@@ -164,7 +164,7 @@ priv fn clock_time(mut mem: wasm.Memory, id: u32, at: u32) -> u32 needs { std.sy
     SUCCESS
 }
 
-priv fn random(mut mem: wasm.Memory, buf: u32, len: u32) -> u32 needs { std.sys.Random } fails { Fault } {
+priv fn random(mut mem: wasm.Memory, buf: u32, len: u32) -> u32 needs { wasm.Alloc, std.sys.Random } fails { Fault } {
     let bytes = std.sys.Random.bytes(len.to_u64()) catch {
         std.os.Errno { .. } => return EIO,
     }

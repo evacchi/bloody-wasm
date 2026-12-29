@@ -71,7 +71,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env,
         }
         let cfg = wasip1.Config { args, env, ns, preopens: [ROOT.clone()] }
         try {
-            provide { jit.Rt, jit.Native, wasip1.Wasi(move cfg) } {
+            provide { jit.Rt, jit.Native, wasm.Alloc.Owned, jit.Heap, wasip1.Wasi(move cfg) } {
                 start(mut store, move c, imports)
             }
         } catch {
@@ -120,7 +120,7 @@ priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails 
 }
 
 // Instantiates and runs `_start`; returns the exit status.
-priv fn start(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>) -> u8 needs { wasm.Host, wasm.Jit, std.sys.Stdio } {
+priv fn start(mut store: wasm.Store, move c: wasm.Compiled, imports: Vec<wasm.Extern>) -> u8 needs { wasm.Alloc, wasm.Host, wasm.Jit, std.sys.Stdio } {
     try {
         let inst = store.instantiate(move c, imports)?
         if store.export(inst, START) is .Some(.Func(f)) {

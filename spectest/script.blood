@@ -44,7 +44,7 @@ priv enum Loaded {
     Trapped(str)
 }
 
-priv fn open_script(dir: str) -> Script needs { std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, Mismatch } {
+priv fn open_script(dir: str) -> Script needs { wasm.Alloc, std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, Mismatch } {
     let s = Script {
         store: wasm.Store.new(),
         registry: Map.new(),
@@ -63,7 +63,7 @@ priv fn open_script(dir: str) -> Script needs { std.sys.Fs, wasm.Host, wasm.Jit 
     s
 }
 
-priv fn Script.load(mut s: Script, path: str) -> Loaded needs { std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError } {
+priv fn Script.load(mut s: Script, path: str) -> Loaded needs { wasm.Alloc, std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
     let c = try { wasm.load(bytes)? } catch {
         wasm.DecodeError { why, .. } => return .Malformed(why),
@@ -95,7 +95,7 @@ priv fn Script.instance(s: Script, name: Option<str>) -> u32 fails { Mismatch } 
 }
 
 /// Runs one command.
-priv fn run_command(mut s: Script, c: std.json.Cursor) needs { std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad, Mismatch, Unsupported } {
+priv fn run_command(mut s: Script, c: std.json.Cursor) needs { wasm.Alloc, std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad, Mismatch, Unsupported } {
     let kind = c.str_or("type", "")?
     let file = c.str_or("filename", "")?
     let path = std.path.join(s.dir, file)
@@ -193,7 +193,7 @@ priv fn describe(l: Loaded) -> str {
 }
 
 /// Runs an `invoke` or `get`; returns raw slot values.
-priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.Host, wasm.Jit } fails { std.json.Bad, Mismatch, wasm.Trap } {
+priv fn Script.act(mut s: Script, a: std.json.Cursor) -> Vec<u64> needs { wasm.Alloc, wasm.Host, wasm.Jit } fails { std.json.Bad, Mismatch, wasm.Trap } {
     let inst = s.instance(a.opt_str("module")?)?
     let field = a.str_or("field", "")?
     let kind = a.str_or("type", "")?

@@ -2905,7 +2905,8 @@ priv fn Asm.and_byte(mut a: Asm, rd: u32, rn: u32) {
 //   gather  x:  fmov d(q), d(x); mov v(q).d[1], v(x+1).d[0]
 //   scatter d:  fmov d(d), d(q); mov d(d+1), v(q).d[1]
 //
-// Opcodes not lowered yet run in the interpreter, one `step` each.
+// Lane ops touching one lane (extract, replace, store_lane) read or
+// write only the slot holding it.
 
 // Vector scratch: v0, v1 and v8-v14; bw_jit_enter saves d8-d15. v15
 // carries a high half while gathering.

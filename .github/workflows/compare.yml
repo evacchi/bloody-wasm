@@ -59,3 +59,14 @@ jobs:
             cat compare.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Host calls: short programs, so more runs each.
+      - name: Compare host calls
+        run: |
+          CORPUS=bench/hostcalls bench/compare.sh ../base/out/wasmbench out/wasmbench 9 | tee hostcalls.txt
+          {
+            echo "### ${{ matrix.arch }} host calls: HEAD / ${{ inputs.base || 'HEAD^' }}"
+            echo '```'
+            cat hostcalls.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

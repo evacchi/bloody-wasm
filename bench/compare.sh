@@ -6,7 +6,8 @@
 # Runs alternate A, B per program, so drift on the machine hits both;
 # each run is one process timing its _start. Prints per-program medians,
 # B/A, and the geometric mean of B/A (bench/compare.py). Fetch the
-# programs first with bench/sightglass.sh.
+# programs first with bench/sightglass.sh. CORPUS=bench/hostcalls
+# compares the host-call programs instead.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -17,7 +18,7 @@ A="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 B="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 RUNS=${3:-5}
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CORPUS="$ROOT/out/sightglass/benchmarks"
+CORPUS="$(cd "${CORPUS:-$ROOT/out/sightglass/benchmarks}" && pwd)"
 
 # Too slow for an A/B (argon2, scrypt: seconds each).
 SKIP='pwhash_argon2|pwhash_scrypt$'

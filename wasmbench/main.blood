@@ -15,6 +15,11 @@ const RUNTIME: str = "bloodywasm"
 const BENCH_MODULE: str = "bench"
 const START_ID: u64 = 1000
 const END_ID: u64 = 1001
+// Host functions for bench/hostcalls: as cheap as a call can be, so a
+// loop of them measures the host-call path itself.
+const ID_ID: u64 = 1002
+const ADD_ID: u64 = 1003
+const TOUCH_ID: u64 = 1004
 const DEFAULT_ITERATIONS: u64 = 10
 const DEFAULT_WARMUP: u64 = 3
 const GUEST_OUT: str = "/out"
@@ -70,8 +75,30 @@ pub layer wasmbench.Timed: wasm.Host needs { wasm.Host, Stopwatch } {
             Stopwatch.stop()
             return
         }
+        if id == ID_ID {
+            results.push(args[0])
+            return
+        }
+        if id == ADD_ID {
+            results.push(args[0].wrapping_add(args[1]))
+            return
+        }
+        if id == TOUCH_ID {
+            touch(mut mem, args[0])?
+            return
+        }
         wasm.Host.call(id, args, mut results, mut mem)?
     }
+}
+
+// bench.touch(addr): increments the byte at addr, so the host reads and
+// writes guest memory.
+priv fn touch(mut mem: wasm.Memory, at: u64) fails { wasm.Trap } {
+    if !mem.fits(at, 1) {
+        fail wasm.Trap { why: "out of bounds memory access" }
+    }
+    let b = mem.read(at, 1)
+    mem.write(at, 1, b.wrapping_add(1))
 }
 
 // ── Running ─────────────────────────────────────────────────────────────
@@ -157,6 +184,9 @@ priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails 
     let timer = wasm.FuncType { params: [], results: [] }
     let start = store.add_host_func(timer, START_ID)
     let end = store.add_host_func(timer, END_ID)
+    let id = store.add_host_func(wasm.FuncType { params: [.I32], results: [.I32] }, ID_ID)
+    let add = store.add_host_func(wasm.FuncType { params: [.I64, .I64], results: [.I64] }, ADD_ID)
+    let touch = store.add_host_func(wasm.FuncType { params: [.I32], results: [] }, TOUCH_ID)
     let imports: Vec<wasm.Extern> = []
     for imp in c.module.imports {
         let found: Option<wasm.Extern> = if imp.module == wasip1.MODULE {
@@ -165,6 +195,12 @@ priv fn link(mut store: wasm.Store, c: wasm.Compiled) -> Vec<wasm.Extern> fails 
             .Some(start)
         } else if imp.module == BENCH_MODULE && imp.name == "end" {
             .Some(end)
+        } else if imp.module == BENCH_MODULE && imp.name == "id" {
+            .Some(id)
+        } else if imp.module == BENCH_MODULE && imp.name == "add" {
+            .Some(add)
+        } else if imp.module == BENCH_MODULE && imp.name == "touch" {
+            .Some(touch)
         } else {
             .None
         }

@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798535448004,
+  "lastUpdate": 1798535506427,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -3240,6 +3240,126 @@ window.BENCHMARK_DATA = {
           {
             "name": "shootout-xchacha20",
             "value": 1.404,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "73936813cc3ba630af409079afdca4bb6643d998",
+          "message": "Run the Go, TinyGo and Zig stdlib tests nightly\n\nThese suites found bugs the spec tests missed (gimli's miscompile,\nWASI path handling) but ran only from scratch scripts. tests/stdlibs\nbuilds the test binaries as wazero's stdlibs suite does and runs them\nunder bloodywasm, failing on any result not in known-failures.txt\n(five TinyGo allocation-count tests). Nightly, not per push: the\nbuild needs three toolchains.",
+          "timestamp": "2026-12-29T10:08:28+01:00",
+          "tree_id": "3ebd0601fd68fb7e7f6d825a5e8ad51e4948e7c5",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/73936813cc3ba630af409079afdca4bb6643d998"
+        },
+        "date": 1798535505251,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 127.402,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 127.4, 127.4, 127.5"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 340.387,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 340.4, 340.4, 340.4"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 2739.524,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2739.1, 2739.5, 2740.0"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1010.26,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1010.0, 1010.3, 1010.3"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 1.739,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.7, 1.7, 1.7"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 908.411,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 907.6, 908.4, 909.5"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 3.411,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3.4, 3.4, 3.4"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 160.705,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 160.7, 160.7, 160.8"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 16.436,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 16.4, 16.4, 16.4"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 507.316,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 507.0, 507.3, 508.5"
+          },
+          {
+            "name": "shootout-random",
+            "value": 149.726,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 149.6, 149.7, 149.7"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 2630.66,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2630.1, 2630.7, 2630.9"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 300.017,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 299.9, 300.0, 300.1"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 45.466,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 45.4, 45.5, 45.5"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.0, 1.0, 1.0"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 1.4,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
           }

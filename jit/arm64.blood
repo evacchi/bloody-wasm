@@ -200,16 +200,7 @@ priv fn Asm.cbnz(mut a: Asm, sf: Sf, rt: u32, to: Target) {
 }
 
 /// b with a zero offset: the caller records the site and patches it.
-/// bl, patched at link: a call the return predictor sees.
-priv fn Asm.b_site(mut a: Asm) { a.put(BL) }
-
-const BL: u32 = 0x9400_0000
-
-/// blr xn
-priv fn Asm.blr(mut a: Asm, rn: u32) { a.put(0xd63f_0000 | (rn << 5)) }
-
-/// ret xn: predicted from the bl or blr that called.
-priv fn Asm.ret_to(mut a: Asm, rn: u32) { a.put(0xd65f_0000 | (rn << 5)) }
+priv fn Asm.b_site(mut a: Asm) { a.put(0x1400_0000) }
 
 priv fn Asm.br(mut a: Asm, rn: u32) { a.put(0xd61f_0000 | (rn << 5)) }
 
@@ -942,7 +933,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             a.spill_below(n)
             a.add_imm(.X, DEPTH, DEPTH, 1)
             a.pop8(LINK, SHADOW)
-            a.ret_to(LINK)
+            a.br(LINK)
         }
         .Call { func, base } => {
             let inside = func >= batch.first && func < batch.first + batch.n
@@ -1779,7 +1770,7 @@ priv fn Asm.cbz_ahead(mut a: Asm, target: u32, base: u32) {
     let ret = a.adr_ahead(LINK)
     a.push8(LINK, SHADOW)
     a.frame_by(base, .Add)
-    a.blr(target)
+    a.br(target)
     a.adr_bind(ret)
     a.frame_by(base, .Sub)
     let _ = a.patch(skip, .Imm19, a.here())

@@ -9,6 +9,7 @@
 //   x19 frame   x20 memory   x21 memory end
 //   x24 call depth left   x25 shadow stack top
 //   x26 exit address   x27 context
+// d8-d15 are saved too: SIMD code uses v8-v15 as scratch.
 //
 // x86-64 pins fewer; the rest stays in the context:
 //   rbx frame   r12 memory   r14 shadow stack top   r15 context
@@ -47,13 +48,17 @@ __asm__(
     ".p2align 2\n"
     ".globl " SYM(bw_jit_enter) "\n"
     SYM(bw_jit_enter) ":\n"
-    "    stp x29, x30, [sp, #-96]!\n"
+    "    stp x29, x30, [sp, #-160]!\n"
     "    mov x29, sp\n"
     "    stp x19, x20, [sp, #16]\n"
     "    stp x21, x22, [sp, #32]\n"
     "    stp x23, x24, [sp, #48]\n"
     "    stp x25, x26, [sp, #64]\n"
     "    str x27, [sp, #80]\n"
+    "    stp d8, d9, [sp, #96]\n"
+    "    stp d10, d11, [sp, #112]\n"
+    "    stp d12, d13, [sp, #128]\n"
+    "    stp d14, d15, [sp, #144]\n"
     "    mov x27, x1\n"
     "    ldp x19, x20, [x27, #0]\n"
     "    ldr x21, [x27, #16]\n"
@@ -68,7 +73,11 @@ __asm__(
     "    ldp x23, x24, [sp, #48]\n"
     "    ldp x25, x26, [sp, #64]\n"
     "    ldr x27, [sp, #80]\n"
-    "    ldp x29, x30, [sp], #96\n"
+    "    ldp d8, d9, [sp, #96]\n"
+    "    ldp d10, d11, [sp, #112]\n"
+    "    ldp d12, d13, [sp, #128]\n"
+    "    ldp d14, d15, [sp, #144]\n"
+    "    ldp x29, x30, [sp], #160\n"
     "    ret\n"
     ".p2align 2\n"
     ".globl " SYM(bw_jit_done) "\n"

@@ -637,6 +637,9 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             a.step(pc)
             return 3
         }
+        .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
+        .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
+        .VStore(x) => a.vstore(x),
 
         // Slots.
         .Const { d, v } => a.set_const(d, v),
@@ -2453,4 +2456,91 @@ priv fn X64.mem_fill(mut a: X64, base: u32) {
         a.patch(back, top)
         a.bind(end)
     }
+}
+
+// ── SIMD ────────────────────────────────────────────────────────────────
+//
+// As on arm64: a v128 is two slots, cached as two xmm registers' low
+// quadwords. An op gathers its vectors into xmm scratch, computes there,
+// and scatters the result back:
+//
+//   gather  x:  movq q, xmm(x); punpcklqdq q, xmm(x+1)
+//   scatter d:  movq xmm(d), q; pshufd xmm(d+1), q, 0xee
+//
+// Opcodes not lowered yet run in the interpreter, one `step` each.
+
+// Vector scratch: xmm0, xmm1; xmm15 carries a high half while gathering.
+const XQ0: u32 = XV0
+const XQ1: u32 = XV1
+const XQ_HIGH: u32 = XV2
+
+/// movq xmm, xmm (after F3): the low quadword, high zeroed.
+const MOVQ_XMM: u32 = 0x0f7e
+/// pshufd (after 66), and the order that moves the high quadword low.
+const PSHUFD: u32 = 0x0f70
+const HIGH_TO_LOW: u32 = 0xee
+
+/// The vector in slots `slot`, `slot + 1`, into xmm`q`.
+priv fn X64.vsrc(mut a: X64, slot: u32, q: u32) {
+    let lo = a.fsrc(slot, q)
+    a.sse(PF3, MOVQ_XMM, q, lo)
+    let hi = a.fsrc(slot + 1, XQ_HIGH)
+    a.sse(P66, PUNPCKLQDQ, q, hi)
+}
+
+/// xmm`q` into slots `slot`, `slot + 1`.
+priv fn X64.vdst(mut a: X64, slot: u32, q: u32) {
+    let lo = a.fdst(slot, .X)
+    a.sse(PF3, MOVQ_XMM, lo, q)
+    let hi = a.fdst(slot + 1, .X)
+    a.sse(P66, PSHUFD, hi, q)
+    a.byte(HIGH_TO_LOW)
+}
+
+/// The SSE2 op (after 66) computing `op` as q0 = q0 op q1, if it is one.
+priv fn sse_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.V128_AND => .Some(0x0fdb),
+        wasm.V128_OR => .Some(0x0feb),
+        wasm.V128_XOR => .Some(0x0fef),
+        wasm.I8X16_ADD => .Some(0x0ffc),
+        wasm.I16X8_ADD => .Some(0x0ffd),
+        wasm.I32X4_ADD => .Some(0x0ffe),
+        wasm.I64X2_ADD => .Some(0x0fd4),
+        wasm.I8X16_SUB => .Some(0x0ff8),
+        wasm.I16X8_SUB => .Some(0x0ff9),
+        wasm.I32X4_SUB => .Some(0x0ffa),
+        wasm.I64X2_SUB => .Some(0x0ffb),
+        _ => .None,
+    }
+}
+
+priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
+    let enc = match sse_of(op) {
+        .Some(e) => e,
+        .None => {
+            a.step(pc)
+            return
+        }
+    }
+    a.vsrc(x, XQ0)
+    a.vsrc(y, XQ1)
+    a.sse(P66, enc, XQ0, XQ1)
+    a.vdst(d, XQ0)
+}
+
+priv fn X64.vload(mut a: X64, pc: u64, op: u32, d: u32, x: u32, off: u32) {
+    if op != wasm.V128_LOAD {
+        a.step(pc)
+        return
+    }
+    let o = a.ea(x, off, V128_BYTES)
+    a.rx(PF3, .W, MOVDQU_LOAD, XQ0, XMEM, XT0, o, .IfNeeded)
+    a.vdst(d, XQ0)
+}
+
+priv fn X64.vstore(mut a: X64, x: wasm.St) {
+    a.vsrc(x.v, XQ0)
+    let o = a.ea(x.a, x.off, V128_BYTES)
+    a.rx(PF3, .W, MOVDQU_STORE, XQ0, XMEM, XT0, o, .IfNeeded)
 }

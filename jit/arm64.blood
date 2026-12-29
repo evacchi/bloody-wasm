@@ -978,6 +978,9 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             a.step(pc)
             return 3
         }
+        .VBin { op, d, a: x, b } => a.vbin(pc, op, d, x, b),
+        .VLoad { op, d, a: x, off } => a.vload(pc, op, d, x, off),
+        .VStore(x) => a.vstore(x),
 
         // Slots.
         .Const { d, v } => a.set_const(d, v),
@@ -2882,4 +2885,116 @@ priv fn Asm.mem_fill(mut a: Asm, base: u32) {
 // rd = rn & 0xff
 priv fn Asm.and_byte(mut a: Asm, rd: u32, rn: u32) {
     a.logic_imm(AND_IMM, .X, rd, rn, logical_imm(.X, 0xff) ?? 0)
+}
+
+// ── SIMD ────────────────────────────────────────────────────────────────
+//
+// A v128 is two slots, x (low half) and x + 1 (high half), cached like any
+// float as two d registers. An op gathers its vectors into q scratch
+// registers, computes there, and scatters the result back:
+//
+//   gather  x:  fmov d(q), d(x); mov v(q).d[1], v(x+1).d[0]
+//   scatter d:  fmov d(d), d(q); mov d(d+1), v(q).d[1]
+//
+// Opcodes not lowered yet run in the interpreter, one `step` each.
+
+// Vector scratch: v0, v1 and v8-v14; bw_jit_enter saves d8-d15. v15
+// carries a high half while gathering.
+const Q0: u32 = 0
+const Q1: u32 = 1
+const Q2: u32 = 8
+const Q3: u32 = 9
+const Q4: u32 = 10
+const Q5: u32 = 11
+const Q6: u32 = 12
+const Q7: u32 = 13
+const Q8: u32 = 14
+const Q_HIGH: u32 = 15
+
+/// The vector in slots `slot`, `slot + 1`, into q`q`.
+priv fn Asm.vsrc(mut a: Asm, slot: u32, q: u32) {
+    let lo = a.fsrc(slot, q)
+    if lo != q {
+        a.fmov_d(q, lo)
+    }
+    let hi = a.fsrc(slot + 1, Q_HIGH)
+    a.put(INS_D1 | (hi << 5) | q)
+}
+
+/// q`q` into slots `slot`, `slot + 1`.
+priv fn Asm.vdst(mut a: Asm, slot: u32, q: u32) {
+    let lo = a.fdst(slot)
+    a.fmov_d(lo, q)
+    let hi = a.fdst(slot + 1)
+    a.put(DUP_D1 | (q << 5) | hi)
+}
+
+/// mov vd.d[1], vn.d[0]
+const INS_D1: u32 = 0x6e18_0400
+/// mov dd, vn.d[1]
+const DUP_D1: u32 = 0x5e18_0400
+
+/// A three-register vector op: vd = vn op vm.
+priv fn Asm.v3(mut a: Asm, enc: u32, rd: u32, rn: u32, rm: u32) { a.put(enc | (rm << 16) | (rn << 5) | rd) }
+
+/// The `.16b` (bitwise) or `.<size>` three-register encoding of `op`, if it is one.
+priv fn v3_of(op: u32) -> Option<u32> {
+    match op {
+        wasm.V128_AND => .Some(0x4e20_1c00),
+        wasm.V128_ANDNOT => .Some(0x4e60_1c00),
+        wasm.V128_OR => .Some(0x4ea0_1c00),
+        wasm.V128_XOR => .Some(0x6e20_1c00),
+        wasm.I8X16_ADD => .Some(ADD_V | SIZE_8),
+        wasm.I16X8_ADD => .Some(ADD_V | SIZE_16),
+        wasm.I32X4_ADD => .Some(ADD_V | SIZE_32),
+        wasm.I64X2_ADD => .Some(ADD_V | SIZE_64),
+        wasm.I8X16_SUB => .Some(SUB_V | SIZE_8),
+        wasm.I16X8_SUB => .Some(SUB_V | SIZE_16),
+        wasm.I32X4_SUB => .Some(SUB_V | SIZE_32),
+        wasm.I64X2_SUB => .Some(SUB_V | SIZE_64),
+        _ => .None,
+    }
+}
+
+const ADD_V: u32 = 0x4e20_8400
+const SUB_V: u32 = 0x6e20_8400
+/// Lane size, bits 22-23 of integer vector ops.
+const SIZE_8: u32 = 0 << 22
+const SIZE_16: u32 = 1 << 22
+const SIZE_32: u32 = 2 << 22
+const SIZE_64: u32 = 3 << 22
+
+priv fn Asm.vbin(mut a: Asm, pc: u64, op: u32, d: u32, x: u32, y: u32) {
+    let enc = match v3_of(op) {
+        .Some(e) => e,
+        .None => {
+            a.step(pc)
+            return
+        }
+    }
+    a.vsrc(x, Q0)
+    a.vsrc(y, Q1)
+    a.v3(enc, Q0, Q0, Q1)
+    a.vdst(d, Q0)
+}
+
+/// ldr qt or str qt, register offset: the forms `access` rewrites.
+const LDR_Q: u32 = 0x3ce0_6800
+const STR_Q: u32 = 0x3ca0_6800
+const V128_BYTES: u32 = 16
+
+priv fn Asm.vload(mut a: Asm, pc: u64, op: u32, d: u32, x: u32, off: u32) {
+    if op != wasm.V128_LOAD {
+        a.step(pc)
+        return
+    }
+    a.ea(x, off, V128_BYTES)
+    a.access(LDR_Q, V128_BYTES, Q0, off)
+    a.vdst(d, Q0)
+}
+
+priv fn Asm.vstore(mut a: Asm, x: wasm.St) {
+    a.vsrc(x.v, Q0)
+    a.ea(x.a, x.off, V128_BYTES)
+    a.access(STR_Q, V128_BYTES, Q0, x.off)
 }

@@ -47,10 +47,16 @@ jobs:
           echo "### ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
           sed -n '/^| benchmark/,$p' bench.log >> "$GITHUB_STEP_SUMMARY"
 
+      # Runners of one label come in CPU models up to 2x apart: one history
+      # per model, so an alert compares runs on the same CPU.
+      - name: CPU model
+        id: cpu
+        run: echo "model=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_OUTPUT"
+
       - name: Publish history to gh-pages
         uses: benchmark-action/github-action-benchmark@v1
         with:
-          name: bloodywasm interpreter (${{ matrix.arch }})
+          name: bloodywasm (${{ matrix.arch }}, ${{ steps.cpu.outputs.model }})
           tool: customSmallerIsBetter
           output-file-path: results/benchmark.json
           github-token: ${{ secrets.GITHUB_TOKEN }}

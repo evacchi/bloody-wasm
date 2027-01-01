@@ -1,8 +1,9 @@
 namespace spectest
 
-// wast2json values: `{"type": "i32", "value": "4294967295"}`. Numbers are the
-// unsigned decimal of the bits; refs are "null" or a host value; expected
-// floats may be "nan:canonical" or "nan:arithmetic".
+// Wast JSON values: `{"type": "i32", "value": "4294967295"}`. Numbers are the
+// decimal of the bits, unsigned (wast2json) or signed (wasm-tools); refs are
+// "null" or a host value; expected floats may be "nan:canonical" or
+// "nan:arithmetic"; an expected `either` lists the values allowed.
 
 const NULL: str = "null"
 const NAN_CANONICAL: str = "nan:canonical"
@@ -19,11 +20,22 @@ const F64_QUIET: u64 = 0x0008_0000_0000_0000
 const LOW32: u64 = 0xffff_ffff
 const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
 const V128: str = "v128"
+const EITHER: str = "either"
+const REF_NULL: str = "refnull"
 
-priv fn parse_bits(text: str) -> u64 fails { Mismatch } {
-    std.num.parse_u64(text) catch {
+// The low `bits` bits of a decimal: "-1" at 8 bits is 0xff.
+priv fn parse_bits(text: str, bits: u64) -> u64 fails { Mismatch } {
+    let digits = std.text.strip_prefix(text, "-") ?? text.clone()
+    let n = std.num.parse_u64(digits) catch {
         _ => fail mismatch("bad number $text"),
     }
+    let zero: u64 = 0
+    let v = if text.starts_with("-") { zero.wrapping_sub(n) } else { n }
+    v & low_mask(bits)
+}
+
+priv fn low_mask(bits: u64) -> u64 {
+    if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
 }
 
 // A reference: null is 0, host value n is n + 1.
@@ -31,7 +43,11 @@ priv fn ref_bits(text: str) -> u64 fails { Mismatch } {
     if text == NULL {
         return 0
     }
-    parse_bits(text)? + 1
+    parse_bits(text, 64)? + 1
+}
+
+priv fn is_ref(ty: str) -> bool {
+    ty.ends_with("ref") || ty == REF_NULL
 }
 
 // Pushes an argument's slots: one, or two for a v128.
@@ -44,11 +60,15 @@ priv fn arg_values(v: std.json.Cursor, mut out: Vec<u64>) fails { std.json.Bad, 
         return
     }
     let text = v.str_or("value", "")?
-    if ty == "externref" || ty == "funcref" {
+    if is_ref(ty) {
         out.push(ref_bits(text)?)
         return
     }
-    out.push(parse_bits(text)?)
+    out.push(parse_bits(text, num_bits(ty))?)
+}
+
+priv fn num_bits(ty: str) -> u64 {
+    if ty == "i32" || ty == "f32" { 32 } else { 64 }
 }
 
 // Lane width of a v128's `lane_type`.
@@ -72,13 +92,12 @@ priv fn lane_bits(v: std.json.Cursor) -> u64 fails { std.json.Bad, Mismatch } {
 // A v128 literal's halves; lanes are little-endian.
 priv fn v128_bits(v: std.json.Cursor) -> (u64, u64) fails { std.json.Bad, Mismatch } {
     let bits = lane_bits(v)?
-    let mask = if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
     let lo: u64 = 0
     let hi: u64 = 0
     let at: u64 = 0
     let list = v.field("value")?
     while list.next_elem()? is .Some(e) {
-        let x = parse_bits(e.as_str()?)? & mask
+        let x = parse_bits(e.as_str()?, bits)?
         if at < 64 {
             lo |= x << at
         } else {
@@ -93,15 +112,14 @@ priv fn check_results(expected: std.json.Cursor, got: Vec<u64>) fails { std.json
     let it = expected
     let i: u64 = 0
     while it.next_elem()? is .Some(e) {
-        let wide = e.str_or("type", "")? == V128
-        let need: u64 = if wide { 2 } else { 1 }
+        let need = slot_count(e)?
         if i + need > got.len() {
             fail mismatch("got ${got.len()} result slots")
         }
-        if wide {
-            check_v128(e, got[i], got[i + 1])?
-        } else {
-            check_value(e, got[i])?
+        let hi: u64 = if need == 2 { got[i + 1] } else { 0 }
+        if !matches(e, got[i], hi)? {
+            let want = std.text.from_utf8_lossy(e.raw()?)
+            fail mismatch("slot $i: got ${got[i]} $hi, want $want")
         }
         i += need
     }
@@ -110,55 +128,72 @@ priv fn check_results(expected: std.json.Cursor, got: Vec<u64>) fails { std.json
     }
 }
 
+// Slots an expected value covers: two for a v128.
+priv fn slot_count(e: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let ty = e.str_or("type", "")?
+    if ty == EITHER {
+        return slot_count(e.field("values")?.index(0)?)?
+    }
+    if ty == V128 { 2 } else { 1 }
+}
+
+priv fn matches(e: std.json.Cursor, lo: u64, hi: u64) -> bool fails { std.json.Bad, Mismatch } {
+    let ty = e.str_or("type", "")?
+    if ty == EITHER {
+        let list = e.field("values")?
+        while list.next_elem()? is .Some(x) {
+            if matches(x, lo, hi)? {
+                return true
+            }
+        }
+        return false
+    }
+    if ty == V128 {
+        return v128_matches(e, lo, hi)?
+    }
+
+    let text = e.opt_str("value")?
+    if is_ref(ty) {
+        // Without a value, only nullness is checked.
+        let .Some(want) = text else {
+            return (lo == 0) == ty.contains(NULL)
+        }
+        return lo == ref_bits(want)?
+    }
+    num_matches(ty, text ?? "", lo)?
+}
+
 // Lane by lane: float lanes may expect a NaN pattern.
-priv fn check_v128(e: std.json.Cursor, lo: u64, hi: u64) fails { std.json.Bad, Mismatch } {
+priv fn v128_matches(e: std.json.Cursor, lo: u64, hi: u64) -> bool fails { std.json.Bad, Mismatch } {
     let bits = lane_bits(e)?
     let float = e.str_or("lane_type", "")?.starts_with("f")
-    let mask = if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
     let at: u64 = 0
     let list = e.field("value")?
     while list.next_elem()? is .Some(l) {
         let want = l.as_str()?
-        let got = if at < 64 { (lo >> at) & mask } else { (hi >> (at - 64)) & mask }
-        let ok = if float && bits == 32 {
-            f32_matches(want, got)?
-        } else if float {
-            f64_matches(want, got)?
+        let got = if at < 64 { lo >> at } else { hi >> (at - 64) } & low_mask(bits)
+        let ok = if float {
+            num_matches(if bits == 32 { "f32" } else { "f64" }, want, got)?
         } else {
-            got == parse_bits(want)? & mask
+            got == parse_bits(want, bits)?
         }
         if !ok {
-            fail mismatch("lane ${at / bits}: got $got, want $want")
+            return false
         }
         at += bits
     }
+    true
 }
 
-priv fn check_value(e: std.json.Cursor, got: u64) fails { std.json.Bad, Mismatch } {
-    let ty = e.str_or("type", "")?
-    let text = e.opt_str("value")?
-    if ty == "funcref" && text.is_none() {
-        if got == 0 {
-            fail mismatch("got null, want a function")
-        }
-        return
+priv fn num_matches(ty: str, want: str, got: u64) -> bool fails { Mismatch } {
+    if ty == "f32" {
+        return f32_matches(want, got)?
     }
-
-    let want = text ?? ""
-    let ok = if ty == "f32" {
-        f32_matches(want, got)?
-    } else if ty == "f64" {
-        f64_matches(want, got)?
-    } else if ty == "i32" {
-        got & LOW32 == parse_bits(want)?
-    } else if ty == "externref" || ty == "funcref" {
-        got == ref_bits(want)?
-    } else {
-        got == parse_bits(want)?
+    if ty == "f64" {
+        return f64_matches(want, got)?
     }
-    if !ok {
-        fail mismatch("got $got, want $ty $want")
-    }
+    let bits = num_bits(ty)
+    got & low_mask(bits) == parse_bits(want, bits)?
 }
 
 priv fn f32_matches(want: str, got: u64) -> bool fails { Mismatch } {
@@ -169,7 +204,7 @@ priv fn f32_matches(want: str, got: u64) -> bool fails { Mismatch } {
     if want == NAN_ARITHMETIC {
         return bits & F32_EXP == F32_EXP && bits & F32_QUIET != 0
     }
-    bits == parse_bits(want)?
+    bits == parse_bits(want, 32)?
 }
 
 priv fn f64_matches(want: str, got: u64) -> bool fails { Mismatch } {
@@ -179,5 +214,5 @@ priv fn f64_matches(want: str, got: u64) -> bool fails { Mismatch } {
     if want == NAN_ARITHMETIC {
         return got & F64_EXP == F64_EXP && got & F64_QUIET != 0
     }
-    got == parse_bits(want)?
+    got == parse_bits(want, 64)?
 }

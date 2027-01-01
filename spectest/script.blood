@@ -16,6 +16,11 @@ priv struct Script {
     /// Instances by `$name`.
     names: Map<str, u32>
     last: Option<u32>
+    /// Whether the last module was text only: actions on it are skipped.
+    text_only: bool
+    /// Paths of uninstantiated modules by `$name`.
+    defs: Map<str, str>
+    last_def: Option<str>
     dir: str
 }
 
@@ -50,6 +55,9 @@ priv fn open_script(dir: str) -> Script needs { wasm.Alloc, std.sys.Fs, wasm.Hos
         registry: Map.new(),
         names: Map.new(),
         last: .None,
+        text_only: false,
+        defs: Map.new(),
+        last_def: .None,
         dir: dir.clone(),
     }
 
@@ -87,6 +95,27 @@ priv fn Script.load(mut s: Script, path: str) -> Loaded needs { wasm.Alloc, std.
     }
 }
 
+// The module at `path` becomes the current one, under `name` if it has one.
+priv fn Script.open(mut s: Script, path: str, name: Option<str>) needs { wasm.Alloc, std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, Mismatch } {
+    s.last = .None
+    let loaded = s.load(path)?
+    let .Ok(inst) = loaded else {
+        fail mismatch("module did not load: ${describe(loaded)}")
+    }
+    s.last = .Some(inst)
+    if name is .Some(n) {
+        s.names.insert(n.clone(), inst)
+    }
+}
+
+// The path a `module_instance` command instantiates.
+priv fn Script.definition(s: Script, name: Option<str>) -> str fails { Mismatch } {
+    if name is .Some(n) {
+        return s.defs.lookup(n) ?? fail mismatch("unknown definition $n")
+    }
+    s.last_def.clone() ?? fail mismatch("no definition")
+}
+
 priv fn Script.instance(s: Script, name: Option<str>) -> u32 fails { Mismatch } {
     if name is .Some(n) {
         return s.names.lookup(n) ?? fail mismatch("unknown module $n")
@@ -97,19 +126,33 @@ priv fn Script.instance(s: Script, name: Option<str>) -> u32 fails { Mismatch } 
 /// Runs one command.
 priv fn run_command(mut s: Script, c: std.json.Cursor) needs { wasm.Alloc, std.sys.Fs, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad, Mismatch, Unsupported } {
     let kind = c.str_or("type", "")?
-    let file = c.str_or("filename", "")?
+    // A text module may come with its binary form.
+    let binary = c.opt_str("binary_filename")?
+    let text = binary.is_none() && c.str_or("module_type", "binary")? != "binary"
+    let file = binary ?? c.str_or("filename", "")?
     let path = std.path.join(s.dir, file)
-    let module_type = c.str_or("module_type", "binary")?
 
     if kind == "module" {
-        let loaded = s.load(path)?
-        let .Ok(inst) = loaded else {
-            fail mismatch("module did not load: ${describe(loaded)}")
+        s.text_only = text
+        if text {
+            fail Unsupported { what: "text module" }
         }
-        s.last = .Some(inst)
+        s.open(path, c.opt_str("name")?)?
+        return
+    }
+
+    if kind == "module_definition" {
+        s.last_def = .Some(path.clone())
         if c.opt_str("name")? is .Some(n) {
-            s.names.insert(n, inst)
+            s.defs.insert(n, path)
         }
+        return
+    }
+
+    if kind == "module_instance" {
+        s.text_only = false
+        let def = s.definition(c.opt_str("module")?)?
+        s.open(def, c.opt_str("instance")?)?
         return
     }
 
@@ -120,7 +163,7 @@ priv fn run_command(mut s: Script, c: std.json.Cursor) needs { wasm.Alloc, std.s
     }
 
     if kind == "assert_malformed" || kind == "assert_invalid" {
-        if module_type != "binary" {
+        if text {
             fail Unsupported { what: "text module" }
         }
         let loaded = s.load(path)?
@@ -147,6 +190,9 @@ priv fn run_command(mut s: Script, c: std.json.Cursor) needs { wasm.Alloc, std.s
     }
 
     let action = c.field("action")?
+    if s.text_only && action.opt_str("module")?.is_none() {
+        fail Unsupported { what: "text module" }
+    }
     if kind == "action" {
         let _ = try { s.act(action)? } catch {
             wasm.Trap { why } => fail mismatch("trapped: $why"),

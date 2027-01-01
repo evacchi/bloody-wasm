@@ -1,1 +1,2 @@
 Copied from wazero 403749ff (internal/integration_test/spectest), Wasm 2.0 spec tests compiled by wast2json.
+v3: the Wasm 3.0 spec tests (WebAssembly/spec, branch wasm-3.0, d7aada502455b3d9176ca4cbe48be4724d511d2a), compiled by wasm-tools; copied from wazero-next ff84614 by tests/spec3.sh.

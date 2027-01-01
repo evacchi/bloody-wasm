@@ -188,12 +188,12 @@ priv fn narrow(a: V128, b: V128, bits: u64, e: Ext) -> V128 {
     r
 }
 
-priv fn dot(a: V128, b: V128) -> V128 {
+priv fn dot(a: V128, b: V128, bits: u64) -> V128 {
     let r = V128_ZERO
-    for i in 0..lanes(W32) {
-        let p = sx(lane(a, W16, 2 * i), W16) * sx(lane(b, W16, 2 * i), W16)
-        let q = sx(lane(a, W16, 2 * i + 1), W16) * sx(lane(b, W16, 2 * i + 1), W16)
-        r = set_lane(r, W32, i, unsx(p.wrapping_add(q), W32))
+    for i in 0..lanes(2 * bits) {
+        let p = sx(lane(a, bits, 2 * i), bits) * sx(lane(b, bits, 2 * i), bits)
+        let q = sx(lane(a, bits, 2 * i + 1), bits) * sx(lane(b, bits, 2 * i + 1), bits)
+        r = set_lane(r, 2 * bits, i, unsx(p.wrapping_add(q), 2 * bits))
     }
     r
 }
@@ -401,7 +401,8 @@ pub fn simd_bin(op: u32, a: V128, b: V128) -> V128 {
         I32X4_MIN_U => zip(a, b, W32) { x, y => std.num.min(x, y) },
         I32X4_MAX_S => zip(a, b, W32) { x, y => if sx(x, W32) > sx(y, W32) { x } else { y } },
         I32X4_MAX_U => zip(a, b, W32) { x, y => std.num.max(x, y) },
-        I32X4_DOT_I16X8_S => dot(a, b),
+        I32X4_DOT_I16X8_S => dot(a, b, W16),
+        I16X8_RELAXED_DOT_I8X16_I7X16_S => dot(a, b, W8),
         I32X4_EXTMUL_LOW_I16X8_S => extmul(a, b, W16, .Low, .Signed),
         I32X4_EXTMUL_HIGH_I16X8_S => extmul(a, b, W16, .High, .Signed),
         I32X4_EXTMUL_LOW_I16X8_U => extmul(a, b, W16, .Low, .Unsigned),

@@ -1,0 +1,15 @@
+{"source_filename": "tail_calls.wast",
+ "commands": [
+  {"type": "module", "line": 5, "name": "$even", "filename": "tail_calls.0.wasm"}, 
+  {"type": "register", "line": 23, "name": "$even", "as": "even"}, 
+  {"type": "module", "line": 25, "name": "$odd", "filename": "tail_calls.1.wasm"}, 
+  {"type": "assert_return", "line": 40, "action": {"type": "invoke", "module": "$even", "field": "even", "args": [{"type": "i32", "value": "300000"}, {"type": "i64", "value": "0"}]}, "expected": [{"type": "i64", "value": "300007"}]}, 
+  {"type": "assert_return", "line": 41, "action": {"type": "invoke", "module": "$even", "field": "even", "args": [{"type": "i32", "value": "300001"}, {"type": "i64", "value": "0"}]}, "expected": [{"type": "i64", "value": "300010"}]}, 
+  {"type": "assert_return", "line": 42, "action": {"type": "invoke", "module": "$odd", "field": "odd", "args": [{"type": "i32", "value": "300001"}, {"type": "i64", "value": "0"}]}, "expected": [{"type": "i64", "value": "300008"}]}, 
+  {"type": "assert_return", "line": 43, "action": {"type": "invoke", "module": "$even", "field": "nested", "args": [{"type": "i32", "value": "300001"}]}, "expected": [{"type": "i64", "value": "301010"}]}, 
+  {"type": "module", "line": 47, "filename": "tail_calls.2.wasm"}, 
+  {"type": "assert_return", "line": 81, "action": {"type": "invoke", "field": "swap", "args": [{"type": "i32", "value": "1000000"}, {"type": "i64", "value": "5"}, {"type": "f64", "value": "4613937818241073152"}]}, "expected": [{"type": "i64", "value": "2"}]}, 
+  {"type": "assert_return", "line": 82, "action": {"type": "invoke", "field": "swap", "args": [{"type": "i32", "value": "1000001"}, {"type": "i64", "value": "5"}, {"type": "f64", "value": "4613937818241073152"}]}, "expected": [{"type": "i64", "value": "18446744073709551614"}]}, 
+  {"type": "assert_return", "line": 83, "action": {"type": "invoke", "field": "widths", "args": [{"type": "i32", "value": "300000"}]}, "expected": [{"type": "i32", "value": "300016"}]}, 
+  {"type": "assert_return", "line": 84, "action": {"type": "invoke", "field": "host", "args": [{"type": "i32", "value": "1"}]}, "expected": []}, 
+  {"type": "assert_return", "line": 85, "action": {"type": "invoke", "field": "deep", "args": [{"type": "i32", "value": "1000"}]}, "expected": [{"type": "i32", "value": "1001"}]}]}

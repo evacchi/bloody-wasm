@@ -7,7 +7,8 @@ namespace wasm
 //   Call f, f native ──▶ Jit.run ──▶ exit code ──┬─ JIT_OK: returned
 //                          ▲                     ├─ trap
 //                          └──── resume ◀────────┼─ JIT_STEP: interpret one op
-//                                                └─ JIT_CALL: a call native code can't make
+//                                                ├─ JIT_CALL: a call native code can't make
+//                                                └─ JIT_TAIL: the same, a tail call
 //
 // Native code keeps its return addresses in `shadow`, a stack Blood owns,
 // so it can pause at an exit and resume where it left off.
@@ -43,6 +44,9 @@ pub const JIT_STACK: u32 = 6
 pub const JIT_STEP: u32 = 7
 /// Perform call op `JIT_CTX_PC`, or put a native entry in `JIT_CTX_TARGET` for native code to call; then resume.
 pub const JIT_CALL: u32 = 8
+/// As `JIT_CALL`, for a tail call: if its callee is code native code can't
+/// jump to and this is the run's first frame, the callee's run replaces it.
+pub const JIT_TAIL: u32 = 9
 
 // The context `Jit.run` reads and updates, one u64 each.
 /// Frame pointer, as a slot index.

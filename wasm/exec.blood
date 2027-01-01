@@ -174,9 +174,9 @@ priv fn indirect(p: Program, st: State, table: u32, i: u64, ty: u32) -> u64 fail
 @inline(always)
 priv fn callee_of(p: Program, st: State, s: Vec<u64>, fp: u64, op: Op) -> (u64, u32) fails { Trap } {
     match op {
-        .Call { func, base } => (func.to_u64(), base),
-        .CallIndirect { ty, table, idx, base } => (indirect(p, st, table, g32(s, fp, idx), ty)?, base),
-        .CallRef { f, base } => {
+        .Call { func, base } | .TailCall { func, base, .. } => (func.to_u64(), base),
+        .CallIndirect { ty, table, idx, base } | .TailCallIndirect { ty, table, idx, base, .. } => (indirect(p, st, table, g32(s, fp, idx), ty)?, base),
+        .CallRef { f, base } | .TailCallRef { f, base, .. } => {
             let r = get(s, fp, f)
             if r == NULL_REF {
                 fail trap(TRAP_NULL_FUNC)
@@ -263,6 +263,22 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                     frames.push(Frame { pc, fp, mem })
                     pc = callee.entry
                     fp = at
+                    mem = callee.mem
+                }
+            }
+            .TailCall { n, .. } | .TailCallIndirect { n, .. } | .TailCallRef { n, .. } => {
+                let (f, base) = callee_of(p, st, s, fp, op)?
+                let callee = p.funcs[f]
+                let at = fp + base.to_u64()
+                // A plain call here: the `Return` that follows does the rest.
+                if callee.kind == .Host {
+                    host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.native != 0 {
+                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                } else {
+                    copy_slots(mut s, fp, base, 0, n)
+                    enter(mut s, callee, fp)?
+                    pc = callee.entry
                     mem = callee.mem
                 }
             }

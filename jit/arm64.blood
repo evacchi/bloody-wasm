@@ -973,7 +973,24 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             }
         }
         .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
-        .CallRef { base, .. } => a.call_out(pc, base),
+        .CallRef { f, base } => a.call_ref(pc, f, base),
+        .TailCall { func, base, n } => {
+            let inside = func >= batch.first && func < batch.first + batch.n
+            if inside && native[(func - batch.first).to_u64()] {
+                a.tail_call(func, base, n, mut calls)
+            } else {
+                a.exit_target(pc, wasm.JIT_TAIL)
+                a.tail_target(base, n)
+            }
+        }
+        .TailCallIndirect { ty, table, idx, base, n } => {
+            a.indirect_target(pc, ty, table, idx, wasm.JIT_TAIL)
+            a.tail_target(base, n)
+        }
+        .TailCallRef { f, base, n } => {
+            a.ref_target(pc, f, wasm.JIT_TAIL)
+            a.tail_target(base, n)
+        }
         // The shuffle mask rides in the next two ops.
         .VShuffle { d, a: x, b } => {
             a.vshuffle(code, pc, d, x, b)
@@ -1776,13 +1793,50 @@ priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.reload()
 }
 
+// Jumps to a function in this batch: as `Return`, but with the arguments
+// for results, and leaving the return address for the callee to pop.
+priv fn Asm.tail_call(mut a: Asm, func: u32, base: u32, n: u32, mut calls: Vec<CallSite>) {
+    a.copy_slots(base, 0, n)
+    a.drop_from(n)
+    a.flush()
+    a.spill_below(n)
+    a.add_imm(.X, DEPTH, DEPTH, 1)
+    calls.push(CallSite { at: a.here(), callee: func })
+    a.b_site()
+    a.forget()
+}
+
 // A call Blood resolves: it performs it, or names a native entry in
 // `JIT_CTX_TARGET` for this code to call.
 //   exit JIT_CALL ─▶ resume: ldr x9, target; cbz x9, done; call x9; done:
 priv fn Asm.call_out(mut a: Asm, pc: u64, base: u32) {
-    a.exit(wasm.JIT_CALL, pc)
-    a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
+    a.exit_target(pc, wasm.JIT_CALL)
     a.cbz_ahead(T0, base)
+    a.reload()
+}
+
+// Exits with `how`, JIT_CALL or JIT_TAIL, for Blood to serve the call at
+// `pc`; x9 = what's left to call, or 0.
+// The `*_target`s leave every slot in memory, the cache empty and the homes
+// unloaded.
+priv fn Asm.exit_target(mut a: Asm, pc: u64, how: u32) {
+    a.exit(how, pc)
+    a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
+}
+
+// Jumps to native entry x9, its arguments moved down to this frame's start;
+// if 0, the call is done and its results are at `base`.
+//   cbz x9, done; slots[0..n] = slots[base..]; depth += 1; br x9; done:
+priv fn Asm.tail_target(mut a: Asm, base: u32, n: u32) {
+    let done = a.here()
+    a.put(CBZ_X | T0)
+    for k in 0..n {
+        a.mem_load(.X, T1, base + k)
+        a.mem_store(T1, k)
+    }
+    a.add_imm(.X, DEPTH, DEPTH, 1)
+    a.br(T0)
+    let _ = a.patch(done, .Imm19, a.here())
     a.reload()
 }
 
@@ -1795,8 +1849,40 @@ priv fn Asm.call_out(mut a: Asm, pc: u64, base: u32) {
 //   slow: exit JIT_CALL; ldr x9, target
 //   call: cbz x9, done; call x9; done:
 priv fn Asm.call_indirect(mut a: Asm, pc: u64, ty: u32, table: u32, idx: u32, base: u32) {
+    a.indirect_target(pc, ty, table, idx, wasm.JIT_CALL)
+    a.cbz_ahead(T0, base)
+    a.reload()
+}
+
+// call_ref: the same, with no index and no type to check. A null's entry is 0.
+priv fn Asm.call_ref(mut a: Asm, pc: u64, f: u32, base: u32) {
+    a.ref_target(pc, f, wasm.JIT_CALL)
+    a.cbz_ahead(T0, base)
+    a.reload()
+}
+
+// x9 = the native entry of the function slot `f` refers to, or as `exit_target`.
+//   x9 = f; x10 = funcs + x9 * 16; ldr x9, [x10, #8]; cbnz x9, found
+//   exit JIT_CALL; ldr x9, target; found:
+priv fn Asm.ref_target(mut a: Asm, pc: u64, f: u32, how: u32) {
+    a.flush()
+    a.spill()
+    a.forget()
+
+    a.mem_load(.X, T0, f)
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_FUNCS.to_u32())
+    a.add_lsl(T1, T1, T0, FUNC_ENTRY_SHIFT)
+    a.ldr_x(T0, T1, 1)
+    let found = a.here()
+    a.put(CBNZ_X | T0)
+    a.exit_target(pc, how)
+    let _ = a.patch(found, .Imm19, a.here())
+}
+
+// x9 = `call_indirect`'s native callee, or as `exit_target`.
+priv fn Asm.indirect_target(mut a: Asm, pc: u64, ty: u32, table: u32, idx: u32, how: u32) {
     if table != wasm.JIT_TABLE {
-        a.call_out(pc, base)
+        a.exit_target(pc, how)
         return
     }
     a.flush()
@@ -1827,17 +1913,15 @@ priv fn Asm.call_indirect(mut a: Asm, pc: u64, ty: u32, table: u32, idx: u32, ba
     for at in slow {
         let _ = a.patch(at, .Imm19, a.here())
     }
-    a.exit(wasm.JIT_CALL, pc)
-    a.ldr_x(T0, CTX, wasm.JIT_CTX_TARGET.to_u32())
+    a.exit_target(pc, how)
     let _ = a.patch(found, .Imm26, a.here())
-    a.cbz_ahead(T0, base)
-    a.reload()
 }
 
 // Raw branches patched in place, and the scaled register-offset load.
 const B: u32 = 0x1400_0000
 const B_COND: u32 = 0x5400_0000
 const CBZ_X: u32 = 0xb400_0000
+const CBNZ_X: u32 = 0xb500_0000
 /// ldr xt, [xn, xm, lsl #3]: the S bit of the register-offset form.
 const LDR_SCALED: u32 = 1 << 12
 /// A `funcs` entry is `wasm.JIT_FUNC_WORDS` (2) words: 16 bytes.
@@ -3354,7 +3438,8 @@ priv fn Asm.vbin_q(mut a: Asm, op: u32) -> u32 {
         wasm.F32X4_PMAX => a.pminmax(FCMGT_V | FSZ_32, Q1, Q0),
         wasm.F64X2_PMIN => a.pminmax(FCMGT_V | FSZ_64, Q0, Q1),
         wasm.F64X2_PMAX => a.pminmax(FCMGT_V | FSZ_64, Q1, Q0),
-        wasm.I32X4_DOT_I16X8_S => a.dot_q(),
+        wasm.I32X4_DOT_I16X8_S => a.dot_q(SIZE_16, SIZE_32),
+        wasm.I16X8_RELAXED_DOT_I8X16_I7X16_S => a.dot_q(SIZE_8, SIZE_16),
         _ => a.mul64_q(),
     }
 }
@@ -3368,12 +3453,13 @@ priv fn Asm.pminmax(mut a: Asm, gt: u32, l: u32, r: u32) -> u32 {
     Q2
 }
 
-// Products of 16-bit lanes, low and high halves, then adjacent pairs summed:
+// Products of `size` lanes, low and high halves, then adjacent pairs of
+// these, `wide`, summed; for 16-bit lanes:
 //   smull v8.4s, v0.4h, v1.4h; smull2 v9.4s, v0.8h, v1.8h; addp v0.4s, v8.4s, v9.4s
-priv fn Asm.dot_q(mut a: Asm) -> u32 {
-    a.v3(SMULL_V | SIZE_16, Q2, Q0, Q1)
-    a.v3(SMULL2_V | SIZE_16, Q3, Q0, Q1)
-    a.v3(ADDP_V | SIZE_32, Q0, Q2, Q3)
+priv fn Asm.dot_q(mut a: Asm, size: u32, wide: u32) -> u32 {
+    a.v3(SMULL_V | size, Q2, Q0, Q1)
+    a.v3(SMULL2_V | size, Q3, Q0, Q1)
+    a.v3(ADDP_V | wide, Q0, Q2, Q3)
     Q0
 }
 

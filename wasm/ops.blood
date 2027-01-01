@@ -75,6 +75,14 @@ pub enum Op {
     /// Calls the function slot `f` refers to.
     CallRef { f: u32, base: u32 }
 
+    // Tail calls: the callee takes over this frame, its `n` argument slots
+    // moved to the frame's start. A `Return` of its results from `base`
+    // follows, for a callee that runs as a plain call instead: a host function.
+    //   return_call $f  ─▶  TailCall { func, base, n }; Return { from: base, .. }
+    TailCall { func: u32, base: u32, n: u32 }
+    TailCallIndirect { ty: u32, table: u32, idx: u32, base: u32, n: u32 }
+    TailCallRef { f: u32, base: u32, n: u32 }
+
     // Slots.
     Const { d: u32, v: u64 }
     Copy(Un)

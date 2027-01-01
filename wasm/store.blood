@@ -535,11 +535,12 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
     ctx[JIT_CTX_SHADOW] = at.shadow
 
     let from = fi.native
+    let mem = fi.mem
     let how = JitEntry.Start
     // `p` can't change while this runs: the words hold for every resume.
-    let funcs = jit_funcs_at(p, mut st, fi.mem)
+    let funcs = jit_funcs_at(p, mut st, mem)
     while true {
-        let code = jit_run(mut st, mut slots, fi.mem, funcs, from, how, mut ctx)
+        let code = jit_run(mut st, mut slots, mem, funcs, from, how, mut ctx)
         if code == JIT_OK {
             return
         }
@@ -550,9 +551,28 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
         if code == JIT_STEP {
             // A shuffle's mask rides in the next two ops.
             let n: u64 = if p.code[pc] is .VShuffle { .. } { 3 } else { 1 }
-            interp(p, mut st, mut slots, pc, fi.mem, pc + n, here)?
+            interp(p, mut st, mut slots, pc, mem, pc + n, here)?
         } else if code == JIT_CALL {
-            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, fi.mem, p.code[pc], here)?
+            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, mem, p.code[pc], here)?
+        } else if code == JIT_TAIL {
+            // The first frame's tail call to code it can't jump to ends this
+            // run and starts the callee's: taking turns, the two never nest.
+            if here.shadow == at.shadow + 1 && takes_over(p, st, mut slots, mem, p.code[pc], here.fp)? is .Some(f) {
+                let next = p.funcs[f]
+                if next.native == 0 {
+                    run(p, mut st, mut slots, f, at)?
+                    return
+                }
+                ctx[JIT_CTX_FRAME] = at.fp
+                ctx[JIT_CTX_DEPTH] = at.depth
+                ctx[JIT_CTX_SHADOW] = at.shadow
+                from = next.native
+                mem = next.mem
+                how = .Start
+                funcs = jit_funcs_at(p, mut st, mem)
+                continue
+            }
+            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, mem, p.code[pc], here)?
         } else {
             fail jit_trap(code)
         }
@@ -607,6 +627,22 @@ priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
         w.push(if direct { f.native } else { 0 })
     }
     w
+}
+
+// The Wasm function a tail call in the frame at `fp` names, if native code
+// using memory `mem` can't jump to it; its arguments move to the frame's start.
+priv fn takes_over(p: Program, st: State, mut slots: Vec<u64>, mem: u32, op: Op, fp: u64) -> Option<u32> fails { Trap } {
+    let n = match op {
+        .TailCall { n, .. } | .TailCallIndirect { n, .. } | .TailCallRef { n, .. } => n,
+        _ => return .None,
+    }
+    let (f, base) = callee_of(p, st, slots, fp, op)?
+    let callee = p.funcs[f]
+    if callee.kind == .Host || callee.native != 0 && callee.mem == mem {
+        return .None
+    }
+    copy_slots(mut slots, fp, base, 0, n)
+    .Some(f.to_u32())
 }
 
 // Serves a call native code can't make itself. Returns the callee's native
@@ -685,6 +721,8 @@ priv fn relocate(op: Op, r: Reloc) -> Op {
         .BrIfNot { cond, target } => .BrIfNot { cond, target: b + target },
         .Call { func, base } => .Call { func: r.funcs[func], base },
         .CallIndirect { ty, table, idx, base } => .CallIndirect { ty: r.types[ty], table: r.tables[table], idx, base },
+        .TailCall { func, base, n } => .TailCall { func: r.funcs[func], base, n },
+        .TailCallIndirect { ty, table, idx, base, n } => .TailCallIndirect { ty: r.types[ty], table: r.tables[table], idx, base, n },
         .GlobalGet { d, g } => .GlobalGet { d, g: r.globals[g] },
         .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },
         .GlobalGet2 { d, g } => .GlobalGet2 { d, g: r.globals[g] },

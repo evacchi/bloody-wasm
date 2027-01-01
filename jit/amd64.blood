@@ -633,7 +633,24 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             }
         }
         .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
-        .CallRef { base, .. } => a.call_out(pc, base),
+        .CallRef { f, base } => a.call_ref(pc, f, base),
+        .TailCall { func, base, n } => {
+            let inside = func >= batch.first && func < batch.first + batch.n
+            if inside && native[(func - batch.first).to_u64()] {
+                a.tail_call(func, base, n, mut calls)
+            } else {
+                a.exit_target(pc, wasm.JIT_TAIL)
+                a.tail_target(base, n)
+            }
+        }
+        .TailCallIndirect { ty, table, idx, base, n } => {
+            a.indirect_target(pc, ty, table, idx, wasm.JIT_TAIL)
+            a.tail_target(base, n)
+        }
+        .TailCallRef { f, base, n } => {
+            a.ref_target(pc, f, wasm.JIT_TAIL)
+            a.tail_target(base, n)
+        }
         .VShuffle { d, a: x, b } => {
             a.vshuffle(code, pc, d, x, b)
             return 3
@@ -1340,9 +1357,44 @@ priv fn X64.push_return(mut a: X64) -> u64 {
 // A call Blood resolves: it performs it, or names a native entry in
 // `JIT_CTX_TARGET` for this code to call.
 priv fn X64.call_out(mut a: X64, pc: u64, base: u32) {
-    a.exit(wasm.JIT_CALL, pc)
-    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+    a.exit_target(pc, wasm.JIT_CALL)
     a.call_rax(base)
+}
+
+// Exits with `how`, JIT_CALL or JIT_TAIL, for Blood to serve the call at
+// `pc`; rax = what's left to call, or 0. As on arm64, the `*_target`s leave every slot in memory only.
+priv fn X64.exit_target(mut a: X64, pc: u64, how: u32) {
+    a.exit(how, pc)
+    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+}
+
+// Jumps to a function in this batch, as on arm64: a `Return` of the
+// arguments that leaves the return address for the callee to pop.
+priv fn X64.tail_call(mut a: X64, func: u32, base: u32, n: u32, mut calls: Vec<CallSite>) {
+    a.copy_slots(base, 0, n)
+    a.drop_from(n)
+    a.flush()
+    a.spill_below(n)
+    a.alu_mem_imm(EXT_ADD, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
+    a.byte(0xe9)
+    calls.push(CallSite { at: a.here(), callee: func })
+    a.imm32(0)
+    a.forget()
+}
+
+// Jumps to native entry rax, its arguments moved down to this frame's
+// start; if 0, the call is done and its results are at `base`.
+priv fn X64.tail_target(mut a: X64, base: u32, n: u32) {
+    a.test(.X, XT0, XT0)
+    let done = a.jcc_ahead(CC_E)
+    for k in 0..n {
+        a.load(.X, XT1, XFRAME, slot_at(base + k))
+        a.store(.X, XFRAME, slot_at(k), XT1)
+    }
+    a.alu_mem_imm(EXT_ADD, XCTX, ctx_at(wasm.JIT_CTX_DEPTH), 1)
+    a.jmp_reg(XT0)
+    a.bind(done)
+    a.reload()
 }
 
 // Calls native entry rax, if not 0, with its frame at `base`.
@@ -1368,8 +1420,38 @@ priv fn X64.call_rax(mut a: X64, base: u32) {
 //   call: (call_rax)
 //   * rax scaled by 8 first: shl rax, 3
 priv fn X64.call_indirect(mut a: X64, pc: u64, ty: u32, table: u32, idx: u32, base: u32) {
+    a.indirect_target(pc, ty, table, idx, wasm.JIT_CALL)
+    a.call_rax(base)
+}
+
+// call_ref: the same, with no index and no type to check. A null's entry is 0.
+priv fn X64.call_ref(mut a: X64, pc: u64, f: u32, base: u32) {
+    a.ref_target(pc, f, wasm.JIT_CALL)
+    a.call_rax(base)
+}
+
+// rax = the native entry of the function slot `f` refers to, or as `exit_target`.
+//   mov rax, f; shl rax, 4; mov rcx, funcs; mov rax, [rcx + rax + 8]
+//   test rax, rax; jne found; exit JIT_CALL; mov rax, target; found:
+priv fn X64.ref_target(mut a: X64, pc: u64, f: u32, how: u32) {
+    a.flush()
+    a.spill()
+    a.forget()
+
+    a.load(.X, XT0, XFRAME, slot_at(f))
+    a.shift_imm(SH_SHL, .X, XT0, FUNC_ENTRY_SHIFT)
+    a.load(.X, XT1, XCTX, ctx_at(wasm.JIT_CTX_FUNCS))
+    a.rx(NO_PRE, .X, MOV_LOAD, XT0, XT1, XT0, 8, .IfNeeded)
+    a.test(.X, XT0, XT0)
+    let found = a.jcc_ahead(CC_NE)
+    a.exit_target(pc, how)
+    a.bind(found)
+}
+
+// rax = `call_indirect`'s native callee, or as `exit_target`.
+priv fn X64.indirect_target(mut a: X64, pc: u64, ty: u32, table: u32, idx: u32, how: u32) {
     if table != wasm.JIT_TABLE {
-        a.call_out(pc, base)
+        a.exit_target(pc, how)
         return
     }
     a.flush()
@@ -1398,10 +1480,8 @@ priv fn X64.call_indirect(mut a: X64, pc: u64, ty: u32, table: u32, idx: u32, ba
     for at in slow {
         a.bind(at)
     }
-    a.exit(wasm.JIT_CALL, pc)
-    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TARGET))
+    a.exit_target(pc, how)
     a.bind(found)
-    a.call_rax(base)
 }
 
 /// A table reference is 8 bytes; a `funcs` entry, `wasm.JIT_FUNC_WORDS` (2) words.
@@ -2748,6 +2828,8 @@ priv enum XBin {
     FMin(Sf)
     FMax(Sf)
     Q15
+    /// i8 products, adjacent pairs summed as i16.
+    Dot8
     Swizzle
     /// Widening multiplies, by source lane width.
     ExtMul { lane: XLane, half: XHalf, sign: Sign }
@@ -2820,6 +2902,7 @@ priv fn xbin_of(op: u32) -> XBin {
         wasm.I64X2_MUL => .I64Mul,
         wasm.I32X4_DOT_I16X8_S => xone(X_PMADDWD),
         wasm.I16X8_Q15MULR_SAT_S => .Q15,
+        wasm.I16X8_RELAXED_DOT_I8X16_I7X16_S => .Dot8,
         wasm.I8X16_SWIZZLE => .Swizzle,
         wasm.I8X16_NARROW_I16X8_S => xone(X_PACKSSWB),
         wasm.I8X16_NARROW_I16X8_U => xone(X_PACKUSWB),
@@ -2931,6 +3014,7 @@ priv fn X64.vbin(mut a: X64, pc: u64, op: u32, d: u32, x: u32, y: u32) {
         .FMin(sf) => a.vfmin(sf),
         .FMax(sf) => a.vfmax(sf),
         .Q15 => a.vq15(),
+        .Dot8 => a.vdot8(),
         .Swizzle => {
             a.vconst(XQ_HIGH, X_SWIZZLE_BIAS, X_SWIZZLE_BIAS)
             a.sse(P66, X_PADDUSB, XQ1, XQ_HIGH)
@@ -2951,6 +3035,28 @@ priv fn X64.vq15(mut a: X64) -> u32 {
     a.vconst(XQ_HIGH, X_WORD_SIGNS, X_WORD_SIGNS)
     a.sse(P66, X_PCMPEQW, XQ_HIGH, XQ0)
     a.sse(P66, X_PXOR, XQ0, XQ_HIGH)
+    XQ0
+}
+
+// No signed 8-bit multiply-add: the odd bytes sign-extend with a shift
+// right, the even ones with a shift left then right, as 16-bit lanes.
+//   movaps m, x; psraw m, 8; movaps t, y; psraw t, 8; pmullw m, t
+//   psllw x, 8; psraw x, 8; psllw y, 8; psraw y, 8; pmullw x, y; paddw x, m
+priv fn X64.vdot8(mut a: X64) -> u32 {
+    a.unpin()
+    let t = a.vtemp()
+    a.movaps(XQ_HIGH, XQ0)
+    a.vshift_by(X_SHIFT_W, X_EXT_SRA, XQ_HIGH, X_BYTE_BITS)
+    a.movaps(t, XQ1)
+    a.vshift_by(X_SHIFT_W, X_EXT_SRA, t, X_BYTE_BITS)
+    a.sse(P66, X_PMULLW, XQ_HIGH, t)
+    for q in [XQ0, XQ1] {
+        a.vshift_by(X_SHIFT_W, X_EXT_SLL, q, X_BYTE_BITS)
+        a.vshift_by(X_SHIFT_W, X_EXT_SRA, q, X_BYTE_BITS)
+    }
+    a.sse(P66, X_PMULLW, XQ0, XQ1)
+    a.sse(P66, X_PADDW, XQ0, XQ_HIGH)
+    a.unpin()
     XQ0
 }
 

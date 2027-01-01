@@ -13,9 +13,9 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 ## Status
 
 - **Wasm 2.0, SIMD included:** every spec test in binary format passes.
-- **Wasm 3.0, in progress:** typed references, subtyping, recursive types, `call_ref` and extended constant expressions. `testdata/spectest/v3/known-failures.txt` lists what's left.
+- **Wasm 3.0, in progress:** typed references, subtyping, recursive types, `call_ref`, tail calls, relaxed SIMD and extended constant expressions. `testdata/spectest/v3/known-failures.txt` lists what's left.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles. Integer, float, SIMD, memory and control ops run natively, as do calls and `call_indirect` through table 0; for table ops, `call_ref`, `memory.init`, `data.drop`, `memory.grow` and host calls, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
+- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles. Integer, float, SIMD, memory and control ops run natively, as do calls, tail calls, `call_ref` and `call_indirect` through table 0; for table ops, `memory.init`, `data.drop`, `memory.grow` and host calls, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
 
 ## How it works
 

@@ -4,9 +4,6 @@ v2/global.json 2
 core/binary-leb128.json 1
 core/imports.json 20
 core/instance.json 21
-core/return_call.json 36
-core/return_call_indirect.json 52
-core/return_call_ref.json 40
 core/table.json 11
 core/table_grow.json 43
 exceptions/tag.json 8
@@ -91,11 +88,4 @@ multi-memory/store0.json 5
 multi-memory/store1.json 5
 multi-memory/store2.json 23
 multi-memory/traps0.json 15
-relaxed-simd/i16x8_relaxed_q15mulr_s.json 3
-relaxed-simd/i32x4_relaxed_trunc.json 1
-relaxed-simd/i8x16_relaxed_swizzle.json 6
-relaxed-simd/relaxed_dot_product.json 11
-relaxed-simd/relaxed_laneselect.json 12
-relaxed-simd/relaxed_madd_nmadd.json 19
-relaxed-simd/relaxed_min_max.json 25
 simd/simd_memory-multi.json 1

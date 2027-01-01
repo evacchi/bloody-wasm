@@ -13,8 +13,9 @@ bloodywasm --mount ./data:/data app.wasm arg1 arg2
 ## Status
 
 - **Wasm 2.0, SIMD included:** every spec test in binary format passes.
+- **Wasm 3.0, in progress:** typed references, subtyping, recursive types, `call_ref` and extended constant expressions. `testdata/spectest/v3/known-failures.txt` lists what's left.
 - **WASI preview 1:** args, environ, clocks, random, stdio and files. Programs built with Rust, C (wasi-libc, Zig) and TinyGo run.
-- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles. Integer, float, SIMD, memory and control ops run natively, as do calls and `call_indirect` through table 0; for table and reference ops, `memory.init`, `data.drop`, `memory.grow` and host calls, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
+- **Execution:** an interpreter over a register IR, and an arm64 and x86-64 JIT (macOS, Linux) that stamps out a hand-encoded template per op. Every function compiles. Integer, float, SIMD, memory and control ops run natively, as do calls and `call_indirect` through table 0; for table ops, `call_ref`, `memory.init`, `data.drop`, `memory.grow` and host calls, native code exits to Blood, which serves the request and resumes it. On other hosts, everything is interpreted.
 
 ## How it works
 
@@ -86,7 +87,7 @@ Return addresses live in a shadow stack Blood owns, not on the hardware stack. N
                                              call; or a native entry to branch to
 ```
 
-`JIT_STEP` covers ops the backend lacks: tables, references, `memory.init`, `data.drop` and `memory.grow`. Native calls within an instance are direct branches; on arm64, callees beyond branch range go through veneers.
+`JIT_STEP` covers ops the backend lacks: tables, `memory.init`, `data.drop` and `memory.grow`. Native calls within an instance are direct branches; on arm64, callees beyond branch range go through veneers.
 
 ## Build
 
@@ -121,6 +122,8 @@ out/spectest --interp           # the same, interpreter only
 ```
 
 `spectest` runs `testdata/spectest/v2`, the spec suite from [wazero](https://github.com/wazero/wazero), and `testdata/spectest/cases`: wazero's regression, engine and end-to-end cases (`tests/cases/SOURCE`), and SIMD lanes checked against a Python oracle (`tests/cases/simd_*.py`). Rebuild the cases with `tests/cases/build.sh`; it needs `wast2json`.
+
+It also runs the Wasm 3.0 suite, `testdata/spectest/v3`. Each script must fail exactly as many commands as `known-failures.txt` says; after a fix, `tests/spec3-known.sh` rewrites the list.
 
 The Go, TinyGo and Zig standard-library tests, set up as in wazero's stdlibs suite, run nightly on CI. Building them needs the three toolchains:
 

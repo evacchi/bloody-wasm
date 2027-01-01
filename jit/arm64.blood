@@ -973,6 +973,7 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
             }
         }
         .CallIndirect { ty, table, idx, base } => a.call_indirect(pc, ty, table, idx, base),
+        .CallRef { base, .. } => a.call_out(pc, base),
         // The shuffle mask rides in the next two ops.
         .VShuffle { d, a: x, b } => {
             a.vshuffle(code, pc, d, x, b)

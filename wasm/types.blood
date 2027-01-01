@@ -1,0 +1,401 @@
+namespace wasm
+
+// Value types, defined types and subtyping.
+//
+//   any ─ eq ─┬─ i31             func ─ (defined) ─ nofunc
+//             ├─ struct ─ (defined) ─┐     extern ─ noextern
+//             └─ array  ─ (defined) ─┴─ none    exn ─ noexn
+//
+// A module names its types by index, and equal types may have several. A
+// `TypeTable` keeps one of each, so types are equal when their ids are:
+//
+//   module indices ─intern─▶ the module's table ─intern─▶ the store's
+//     (binary)                (validation)                 (linking, calls)
+//
+// Equality is by recursion group: the whole group must match, references
+// into it by position (`Rec`), references out of it by id.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HeapType {
+    Any
+    Eq
+    I31
+    Struct
+    Array
+    /// The spec's `none`: below every `Any` type.
+    NoAny
+    Func
+    NoFunc
+    Extern
+    NoExtern
+    Exn
+    NoExn
+    /// Below everything: a reference in unreachable code.
+    Bot
+    /// A defined type.
+    Def(u32)
+    /// A type of the group at hand, by position; only in `TypeTable` keys.
+    Rec(u32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Nullness {
+    NonNull
+    Nullable
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ValType {
+    I32
+    I64
+    F32
+    F64
+    V128
+    Ref { null: Nullness, heap: HeapType }
+}
+
+pub const FUNC_REF: ValType = ValType.Ref { null: .Nullable, heap: .Func }
+
+pub fn ValType.is_ref(t: ValType) -> bool { t is .Ref { .. } }
+
+/// Whether a local of this type starts with a value: all but non-null references.
+pub fn ValType.has_default(t: ValType) -> bool { !(t is .Ref { null: .NonNull, .. }) }
+
+@derive(Eq, Hash)
+pub struct FuncType {
+    pub params: Vec<ValType>
+    pub results: Vec<ValType>
+}
+
+/// How a field or element is stored: as its value, or packed.
+@derive(Copy, Eq, Hash)
+pub enum FieldStore {
+    Val(ValType)
+    I8
+    I16
+}
+
+@derive(Copy, Eq, Hash)
+pub struct FieldType {
+    pub store: FieldStore
+    pub mutability: Mutability
+}
+
+@derive(Eq, Hash)
+pub enum CompType {
+    Func(FuncType)
+    Struct(Vec<FieldType>)
+    Array(FieldType)
+}
+
+/// Whether other types may declare this one their supertype.
+@derive(Copy, Eq, Hash)
+pub enum Finality {
+    Final
+    Open
+}
+
+@derive(Eq, Hash)
+pub struct SubType {
+    pub finality: Finality
+    /// The declared supertype; a reference like those in `comp`.
+    pub parent: Option<HeapType>
+    pub comp: CompType
+}
+
+/// Mutually recursive types: `start..start + len`.
+@derive(Copy)
+pub struct RecGroup {
+    pub start: u32
+    pub len: u32
+}
+
+// ── Renaming ────────────────────────────────────────────────────────────
+
+// Where a type's references point after a move between index spaces.
+@derive(Copy)
+priv struct Rename {
+    /// New id of each old one below `start`.
+    ids: [u32]
+    /// The group being moved: old `start + k` becomes `Rec(k)`.
+    start: u32
+}
+
+priv fn Rename.heap(r: Rename, h: HeapType) -> HeapType {
+    let .Def(i) = h else {
+        return h
+    }
+    if i >= r.start { .Rec(i - r.start) } else { .Def(r.ids[i]) }
+}
+
+// Rewrites `Rec(k)` to `Def(start + k)`.
+priv fn from_rec(h: HeapType, start: u32) -> HeapType {
+    if h is .Rec(k) { .Def(start + k) } else { h }
+}
+
+// The two rewrites a move takes: out of the old space, into the new one.
+@derive(Copy)
+priv enum Move {
+    Out(Rename)
+    In(u32)
+}
+
+priv fn Move.heap(mv: Move, h: HeapType) -> HeapType {
+    match mv {
+        .Out(r) => r.heap(h),
+        .In(start) => from_rec(h, start),
+    }
+}
+
+priv fn Move.val(mv: Move, t: ValType) -> ValType {
+    if t is .Ref { null, heap } { .Ref { null, heap: mv.heap(heap) } } else { t }
+}
+
+priv fn Move.vals(mv: Move, ts: Vec<ValType>) -> Vec<ValType> {
+    let out: Vec<ValType> = []
+    for t in ts {
+        out.push(mv.val(t))
+    }
+    out
+}
+
+priv fn Move.field(mv: Move, f: FieldType) -> FieldType {
+    if f.store is .Val(t) { FieldType { store: .Val(mv.val(t)), ..f } } else { f }
+}
+
+priv fn Move.sub(mv: Move, t: SubType) -> SubType {
+    let parent: Option<HeapType> = if t.parent is .Some(p) { .Some(mv.heap(p)) } else { .None }
+    let comp: CompType = match t.comp {
+        .Func(ft) => .Func(FuncType { params: mv.vals(ft.params), results: mv.vals(ft.results) }),
+        .Struct(fs) => {
+            let out: Vec<FieldType> = []
+            for f in fs {
+                out.push(mv.field(f))
+            }
+            .Struct(out)
+        }
+        .Array(f) => .Array(mv.field(f)),
+    }
+    SubType { finality: t.finality, parent, comp }
+}
+
+/// `t`, its types renamed by `ids`.
+pub fn rename_val(t: ValType, ids: [u32]) -> ValType {
+    if t is .Ref { null, heap: .Def(i) } { .Ref { null, heap: .Def(ids[i]) } } else { t }
+}
+
+// ── The table ───────────────────────────────────────────────────────────
+
+/// Distinct types, by id.
+pub struct TypeTable {
+    priv types: Vec<SubType>
+    priv groups: Vec<RecGroup>
+    /// Each group's start, by its types with inner references as `Rec`.
+    priv starts: Map<Vec<SubType>, u32>
+}
+
+pub fn TypeTable.new() -> TypeTable {
+    TypeTable { types: [], groups: [], starts: Map.new() }
+}
+
+pub fn TypeTable.len(t: TypeTable) -> u64 { t.types.len() }
+
+priv fn types_of(t: TypeTable) -> [SubType] { t.types.view_of() }
+
+/// The function type `id` names, if it is one.
+pub fn TypeTable.func(t: TypeTable, id: u32) -> Option<FuncType> {
+    if t.types[id].comp is .Func(ft) { .Some(ft.clone()) } else { .None }
+}
+
+/// Adds group `g` of `from`, or finds it. `ids` maps the types before `g`,
+/// and gets those of `g`.
+pub fn TypeTable.intern(mut t: TypeTable, from: [SubType], g: RecGroup, mut ids: Vec<u32>) {
+    let key: Vec<SubType> = []
+    for i in g.start..g.start + g.len {
+        key.push(Move.Out(Rename { ids, start: g.start }).sub(from[i]))
+    }
+
+    let start = t.types.len().to_u32()
+    let at = t.starts.lookup(key) ?? start
+    if at == start {
+        for k in key {
+            t.types.push(Move.In(start).sub(k))
+        }
+        t.groups.push(RecGroup { start, len: g.len })
+        t.starts.insert(key, start)
+    }
+
+    for k in 0..g.len {
+        ids.push(at + k)
+    }
+}
+
+/// Adds every type of `from`; returns their ids here.
+pub fn TypeTable.intern_all(mut t: TypeTable, from: TypeTable) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for g in from.groups {
+        t.intern(from.types, g, mut ids)
+    }
+    ids
+}
+
+/// The id of function type `ft`, alone in its group as most are.
+pub fn TypeTable.add_func(mut t: TypeTable, ft: FuncType) -> u32 {
+    let one: Vec<SubType> = [SubType { finality: .Final, parent: .None, comp: .Func(ft.clone()) }]
+    let ids: Vec<u32> = []
+    t.intern(one, RecGroup { start: 0, len: 1 }, mut ids)
+    ids[0]
+}
+
+// ── Subtyping ───────────────────────────────────────────────────────────
+//
+// Over a table's types, by id.
+
+priv fn parent_of(ts: [SubType], id: u32) -> Option<u32> {
+    if ts[id].parent is .Some(.Def(p)) { .Some(p) } else { .None }
+}
+
+/// Whether defined type `a` is `b` or declares it, directly or not.
+priv fn def_sub(ts: [SubType], a: u32, b: u32) -> bool {
+    let at = a
+    while at != b {
+        let .Some(p) = parent_of(ts, at) else {
+            return false
+        }
+        at = p
+    }
+    true
+}
+
+// The abstract type right above a defined one.
+priv fn abstract_of(ts: [SubType], id: u32) -> HeapType {
+    match ts[id].comp {
+        .Func(_) => .Func,
+        .Struct(_) => .Struct,
+        .Array(_) => .Array,
+    }
+}
+
+// The bottom of an abstract type's hierarchy.
+priv fn bottom_of(h: HeapType) -> HeapType {
+    match h {
+        .Func | .NoFunc => .NoFunc,
+        .Extern | .NoExtern => .NoExtern,
+        .Exn | .NoExn => .NoExn,
+        _ => .NoAny,
+    }
+}
+
+/// The top of `h`'s hierarchy.
+priv fn top_of(ts: [SubType], h: HeapType) -> HeapType {
+    let base: HeapType = if h is .Def(i) { abstract_of(ts, i) } else { h }
+    match bottom_of(base) {
+        .NoFunc => .Func,
+        .NoExtern => .Extern,
+        .NoExn => .Exn,
+        _ => .Any,
+    }
+}
+
+priv fn heap_sub(ts: [SubType], a: HeapType, b: HeapType) -> bool {
+    if a == b || a is .Bot {
+        return true
+    }
+    if b is .Bot {
+        return false
+    }
+    if b is .Def(j) {
+        // Only other defined types and the bottom are below a defined type.
+        if a is .Def(i) {
+            return def_sub(ts, i, j)
+        }
+        return a == bottom_of(abstract_of(ts, j))
+    }
+    if a is .Def(i) {
+        return heap_sub(ts, abstract_of(ts, i), b)
+    }
+
+    if bottom_of(a) != bottom_of(b) {
+        return false
+    }
+    if a == bottom_of(a) {
+        return true
+    }
+    match a {
+        .I31 | .Struct | .Array => b is .Eq | .Any,
+        .Eq => b is .Any,
+        _ => false,
+    }
+}
+
+priv fn val_sub(ts: [SubType], a: ValType, b: ValType) -> bool {
+    if a == b {
+        return true
+    }
+    let .Ref { null: na, heap: ha } = a else {
+        return false
+    }
+    let .Ref { null: nb, heap: hb } = b else {
+        return false
+    }
+    if na == .Nullable && nb == .NonNull {
+        return false
+    }
+    heap_sub(ts, ha, hb)
+}
+
+priv fn vals_sub(ts: [SubType], a: Vec<ValType>, b: Vec<ValType>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !val_sub(ts, a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// A mutable field keeps its type; an immutable one may narrow it.
+priv fn field_sub(ts: [SubType], a: FieldType, b: FieldType) -> bool {
+    if a == b {
+        return true
+    }
+    if a.mutability == .Var || b.mutability == .Var {
+        return false
+    }
+    a.store is .Val(x) && b.store is .Val(y) && val_sub(ts, x, y)
+}
+
+// Parameters may widen, results may narrow.
+priv fn func_sub(ts: [SubType], a: FuncType, b: FuncType) -> bool {
+    vals_sub(ts, b.params, a.params) && vals_sub(ts, a.results, b.results)
+}
+
+/// Whether type `id` may declare the parent it does.
+priv fn parent_ok(ts: [SubType], id: u32) -> bool {
+    let .Some(p) = parent_of(ts, id) else {
+        return true
+    }
+    if ts[p].finality == .Final {
+        return false
+    }
+    match ts[id].comp {
+        .Func(a) => ts[p].comp is .Func(b) && func_sub(ts, a, b),
+        .Array(a) => ts[p].comp is .Array(b) && field_sub(ts, a, b),
+        .Struct(a) => {
+            let .Struct(b) = ts[p].comp else {
+                return false
+            }
+            if a.len() < b.len() {
+                return false
+            }
+            for i in 0..b.len() {
+                if !field_sub(ts, a[i], b[i]) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}

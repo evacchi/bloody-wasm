@@ -49,16 +49,24 @@ priv struct Ctl {
     fixups: Vec<u32>
     /// An `if`'s conditional jump, to patch at `else` or `end`.
     else_fixup: Option<u32>
+    /// Length of `Fc.newly_set` on entry.
+    set_height: u64
 }
 
 priv struct Fc {
     r: Reader
+    /// The module's types, by id.
+    types: [SubType]
     base_offset: u64
     code: Vec<Op>
     vals: Vec<Val>
     ctls: Vec<Ctl>
     local_types: Vec<ValType>
     local_slots: Vec<u32>
+    /// Whether each local holds a value: a non-null reference starts without.
+    local_set: Vec<bool>
+    /// Locals the open blocks set first: unset again when their block ends.
+    newly_set: Vec<u64>
     max: u32
 }
 
@@ -75,8 +83,8 @@ priv fn widths(ts: Vec<ValType>) -> u32 {
 }
 
 /// Validates and lowers one function body.
-pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { DecodeError, ValidateError } {
-    let ft = m.types[ty]
+pub fn compile_func(env: Env, ty: u32, body: Code) -> Func fails { DecodeError, ValidateError } {
+    let ft = need_func_type(env, ty)?
     let c = Fc {
         r: Reader.new(body.body),
         base_offset: body.offset,
@@ -85,6 +93,9 @@ pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { De
         ctls: [],
         local_types: [],
         local_slots: [],
+        local_set: [],
+        newly_set: [],
+        types: types_of(env.types),
         max: 0,
     }
 
@@ -93,6 +104,7 @@ pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { De
     for p in ft.params {
         c.local_types.push(p)
         c.local_slots.push(next)
+        c.local_set.push(true)
         next += width(.Some(p))
     }
     let params = next
@@ -100,10 +112,12 @@ pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { De
         if next.to_u64() + d.count.to_u64() * 2 > MAX_LOCAL_SLOTS {
             fail DecodeError { at: body.offset, why: "too many locals" }
         }
+        let t = resolve_val(env.type_ids, d.ty)?
         for _ in 0..d.count {
-            c.local_types.push(d.ty)
+            c.local_types.push(t)
             c.local_slots.push(next)
-            next += width(.Some(d.ty))
+            c.local_set.push(t.has_default())
+            next += width(.Some(t))
         }
     }
     c.max = next
@@ -120,10 +134,11 @@ pub fn compile_func(m: Module, env: Env, ty: u32, body: Code) -> Func fails { De
         start: 0,
         fixups: [],
         else_fixup: .None,
+        set_height: 0,
     })
 
     while !c.ctls.is_empty() {
-        instr(mut c, m, env)?
+        instr(mut c, env)?
     }
     if !c.r.at_end() {
         fail c.r.fail("section size mismatch")
@@ -192,7 +207,7 @@ priv fn Fc.pop_any(mut c: Fc) -> Val fails { ValidateError } {
 /// Pops a value of type `want`; returns its slot.
 priv fn Fc.pop(mut c: Fc, want: ValType) -> u32 fails { ValidateError } {
     let v = c.pop_any()?
-    if v.ty is .Some(t) && t != want {
+    if v.ty is .Some(t) && !val_sub(c.types, t, want) {
         fail c.invalid("type mismatch")
     }
     v.slot
@@ -220,6 +235,22 @@ priv fn Fc.set_unreachable(mut c: Fc) {
     let t = c.top()
     c.vals.truncate(c.ctls[t].height)
     c.ctls[t].unreachable = true
+}
+
+// Forgets the locals block `t` set first.
+priv fn Fc.unset_locals(mut c: Fc, t: u64) {
+    while c.newly_set.len() > c.ctls[t].set_height {
+        let last = c.newly_set.len() - 1
+        c.local_set[c.newly_set[last]] = false
+        c.newly_set.truncate(last)
+    }
+}
+
+priv fn Fc.set_local(mut c: Fc, x: u64) {
+    if !c.local_set[x] {
+        c.local_set[x] = true
+        c.newly_set.push(x)
+    }
 }
 
 priv fn Fc.label_types(c: Fc, depth: u32) -> Vec<ValType> fails { ValidateError } {
@@ -281,7 +312,7 @@ priv fn Fc.check_label(mut c: Fc, depth: u32, refill: Refill) fails { ValidateEr
     for k in 0..ts.len() {
         let v = c.pop_any()?
         let want = ts[ts.len() - 1 - k]
-        if v.ty is .Some(t) && t != want {
+        if v.ty is .Some(t) && !val_sub(c.types, t, want) {
             fail c.invalid("type mismatch")
         }
         popped.push(v)
@@ -378,7 +409,7 @@ priv fn need_table(c: Fc, env: Env, t: u32) -> TableType fails { ValidateError }
 // ── Control ─────────────────────────────────────────────────────────────
 
 /// A block type: `[] -> []`, `[] -> [t]`, or a type index.
-priv fn block_type(mut c: Fc, m: Module) -> FuncType fails { DecodeError, ValidateError } {
+priv fn block_type(mut c: Fc, env: Env) -> FuncType fails { DecodeError, ValidateError } {
     let .Some(b) = c.r.peek() else {
         fail c.r.fail(UNEXPECTED_END)
     }
@@ -387,19 +418,25 @@ priv fn block_type(mut c: Fc, m: Module) -> FuncType fails { DecodeError, Valida
         return FuncType { params: [], results: [] }
     }
     if b >= 0x40 && b < 0x80 {
-        return FuncType { params: [], results: [val_type(mut c.r)?] }
+        return FuncType { params: [], results: [resolve_val(env.type_ids, val_type(mut c.r)?)?] }
     }
     let idx = c.r.s33()?
-    if idx < 0 || idx.to_u64() >= m.types.len() {
+    if idx < 0 {
         fail c.invalid("unknown type")
     }
-    m.types[idx.to_u64()].clone()
+    need_func_type(env, type_id(env.type_ids, idx.to_u32())?)?
+}
+
+// The function type with id `ty`.
+priv fn need_func_type(env: Env, ty: u32) -> FuncType fails { ValidateError } {
+    env.types.func(ty) ?? fail invalid("type mismatch")
 }
 
 priv fn Fc.open(mut c: Fc, kind: CtlKind, move bt: FuncType, base: u32, floor: u32) {
     let dead = !c.live()
     let height = c.vals.len()
     let start = c.pc()
+    let set_height = c.newly_set.len()
     c.ctls.push(Ctl {
         kind,
         params: bt.params,
@@ -412,11 +449,12 @@ priv fn Fc.open(mut c: Fc, kind: CtlKind, move bt: FuncType, base: u32, floor: u
         start,
         fixups: [],
         else_fixup: .None,
+        set_height,
     })
 }
 
-priv fn Fc.block(mut c: Fc, m: Module, kind: CtlKind) fails { DecodeError, ValidateError } {
-    let bt = block_type(mut c, m)?
+priv fn Fc.block(mut c: Fc, env: Env, kind: CtlKind) fails { DecodeError, ValidateError } {
+    let bt = block_type(mut c, env)?
     let base = c.pop_all(bt.params)?
     let ps = bt.params.clone()
     c.open(kind, move bt, base, base)
@@ -425,8 +463,8 @@ priv fn Fc.block(mut c: Fc, m: Module, kind: CtlKind) fails { DecodeError, Valid
 
 // `if` with params: the then-branch works on a copy above the params, so the
 // else-branch still finds them intact at `base`.
-priv fn Fc.if_(mut c: Fc, m: Module) fails { DecodeError, ValidateError } {
-    let bt = block_type(mut c, m)?
+priv fn Fc.if_(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let bt = block_type(mut c, env)?
     let cond = c.pop(.I32)?
     let base = c.pop_all(bt.params)?
     let n = widths(bt.params)
@@ -474,6 +512,7 @@ priv fn Fc.else_(mut c: Fc) fails { ValidateError } {
         c.ctls[t].else_fixup = .None
     }
 
+    c.unset_locals(t)
     c.vals.truncate(c.ctls[t].height)
     let base = c.ctls[t].base
     c.ctls[t].kind = .Else
@@ -486,9 +525,11 @@ priv fn Fc.else_(mut c: Fc) fails { ValidateError } {
 priv fn Fc.end(mut c: Fc) fails { ValidateError } {
     let t = c.top()
     let kind = c.ctls[t].kind
-    if kind == .If && c.ctls[t].params != c.ctls[t].results {
+    // Without an else, the params are the results.
+    if kind == .If && !vals_sub(c.types, c.ctls[t].params, c.ctls[t].results) {
         fail c.invalid("type mismatch")
     }
+    c.unset_locals(t)
 
     if kind == .Func {
         let rs = c.ctls[t].results.clone()
@@ -545,32 +586,106 @@ priv fn Fc.br_table(mut c: Fc) fails { DecodeError, ValidateError } {
 
 // ── Calls ───────────────────────────────────────────────────────────────
 
-priv fn Fc.call(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+priv fn Fc.call(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
     let f = c.r.u32()?
     if f.to_u64() >= env.funcs.len() {
         fail c.invalid("unknown function $f")
     }
-    let ft = m.types[env.funcs[f]]
+    let ft = need_func_type(env, env.funcs[f])?
     let base = c.pop_all(ft.params)?
     c.emit(.Call { func: f, base })
     c.push_all(ft.results, base)
 }
 
-priv fn Fc.call_indirect(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+priv fn Fc.call_indirect(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
     let ty = c.r.u32()?
     let table = c.r.u32()?
     let tt = need_table(c, env, table)?
-    if tt.elem != .FuncRef {
+    if !val_sub(c.types, tt.elem, FUNC_REF) {
         fail c.invalid("type mismatch")
     }
-    if ty.to_u64() >= m.types.len() {
-        fail c.invalid("unknown type")
-    }
-    let ft = m.types[ty]
+    let id = type_id(env.type_ids, ty)?
+    let ft = need_func_type(env, id)?
     let idx = c.pop(.I32)?
     let base = c.pop_all(ft.params)?
-    c.emit(.CallIndirect { ty, table, idx, base })
+    c.emit(.CallIndirect { ty: id, table, idx, base })
     c.push_all(ft.results, base)
+}
+
+priv fn Fc.call_ref(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let id = type_id(env.type_ids, c.r.u32()?)?
+    let ft = need_func_type(env, id)?
+    let f = c.pop(.Ref { null: .Nullable, heap: .Def(id) })?
+    let base = c.pop_all(ft.params)?
+    c.emit(.CallRef { f, base })
+    c.push_all(ft.results, base)
+}
+
+// ── References ──────────────────────────────────────────────────────────
+
+// Pops a reference of any type: its heap type, and slot. An unknown value
+// is a reference to the bottom type.
+priv fn Fc.pop_ref(mut c: Fc) -> (HeapType, u32) fails { ValidateError } {
+    let v = c.pop_any()?
+    let .Some(t) = v.ty else {
+        return (.Bot, v.slot)
+    }
+    let .Ref { heap, .. } = t else {
+        fail c.invalid("type mismatch")
+    }
+    (heap, v.slot)
+}
+
+/// Emits a test of the reference in `slot`, just popped: an i32, in the next
+/// free slot past it, that is 1 when it's null. A null is 0 in every slot.
+// Tests a copy: to a backend, an op other than `Copy` consumes the stack
+// slots it reads, and the reference is still needed.
+priv fn Fc.null_test(mut c: Fc, slot: u32) -> u32 {
+    let height = c.vals.len()
+    c.push_at(.Some(.I64), slot)
+    let d = c.push(.I32)
+    c.vals.truncate(height)
+    c.emit(.Copy(Un { d, a: slot }))
+    c.emit(.I64Eqz(Un { d, a: d }))
+    d
+}
+
+priv fn Fc.as_non_null(mut c: Fc) fails { ValidateError } {
+    let (heap, slot) = c.pop_ref()?
+    let null = c.null_test(slot)
+    let skip = c.pc()
+    c.emit(.BrIfNot { cond: null, target: 0 })
+    c.emit(.NullTrap)
+    if c.live() {
+        let here = c.pc()
+        c.patch(skip, here)
+    }
+    let _ = c.push_at(.Some(.Ref { null: .NonNull, heap }), slot)
+}
+
+// A null branches and is dropped; anything else stays, now non-null.
+priv fn Fc.br_on_null(mut c: Fc) fails { DecodeError, ValidateError } {
+    let l = c.r.u32()?
+    let (heap, slot) = c.pop_ref()?
+    let null = c.null_test(slot)
+    c.check_label(l, .LabelTypes)?
+    br_if(mut c, l, null)?
+    let _ = c.push_at(.Some(.Ref { null: .NonNull, heap }), slot)
+}
+
+// A non-null reference branches, as the label's last value; a null is dropped.
+priv fn Fc.br_on_non_null(mut c: Fc) fails { DecodeError, ValidateError } {
+    let l = c.r.u32()?
+    let (heap, slot) = c.pop_ref()?
+    let d = c.null_test(slot)
+    c.emit(.I32Eqz(Un { d, a: d }))
+    c.push_at(.Some(.Ref { null: .NonNull, heap }), slot)
+    if c.label_types(l)?.is_empty() {
+        fail c.invalid("type mismatch")
+    }
+    c.check_label(l, .LabelTypes)?
+    br_if(mut c, l, d)?
+    let _ = c.pop_any()?
 }
 
 // ── Variables ───────────────────────────────────────────────────────────
@@ -599,7 +714,7 @@ priv fn Fc.select(mut c: Fc, typed: Option<ValType>) fails { ValidateError } {
 
     let ty: Option<ValType> = match typed {
         .Some(t) => {
-            if (a.ty is .Some(x) && x != t) || (b.ty is .Some(y) && y != t) {
+            if (a.ty is .Some(x) && !val_sub(c.types, x, t)) || (b.ty is .Some(y) && !val_sub(c.types, y, t)) {
                 fail c.invalid("type mismatch")
             }
             .Some(t)
@@ -631,7 +746,7 @@ priv fn Fc.copy_val(mut c: Fc, t: ValType, d: u32, a: u32) {
 
 // ── The instruction switch ──────────────────────────────────────────────
 
-priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError } {
+priv fn instr(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
     let op = c.r.byte()?
     match op {
         0x00 => {
@@ -639,9 +754,9 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
             c.set_unreachable()
         }
         0x01 => {}
-        0x02 => c.block(m, .Block)?,
-        0x03 => c.block(m, .Loop)?,
-        0x04 => c.if_(m)?,
+        0x02 => c.block(env, .Block)?,
+        0x03 => c.block(env, .Loop)?,
+        0x04 => c.if_(env)?,
         0x05 => c.else_()?,
         0x0b => c.end()?,
         0x0c => {
@@ -662,8 +777,9 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
             c.branch(c.top().to_u32())?
             c.set_unreachable()
         }
-        0x10 => c.call(m, env)?,
-        0x11 => c.call_indirect(m, env)?,
+        0x10 => c.call(env)?,
+        0x11 => c.call_indirect(env)?,
+        0x14 => c.call_ref(env)?,
 
         0x1a => {
             let _ = c.pop_any()?
@@ -673,12 +789,15 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
             if c.r.u32()? != 1 {
                 fail c.invalid("invalid result arity")
             }
-            let t = val_type(mut c.r)?
+            let t = resolve_val(env.type_ids, val_type(mut c.r)?)?
             c.select(.Some(t))?
         }
 
         0x20 => {
             let x = c.local()?
+            if !c.local_set[x] {
+                fail c.invalid("uninitialized local")
+            }
             let d = c.push(c.local_types[x])
             c.copy_val(c.local_types[x], d, c.local_slots[x])
         }
@@ -686,12 +805,14 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
             let x = c.local()?
             let a = c.pop(c.local_types[x])?
             c.copy_val(c.local_types[x], c.local_slots[x], a)
+            c.set_local(x)
         }
         0x22 => {
             let x = c.local()?
             let a = c.pop(c.local_types[x])?
             c.push_at(.Some(c.local_types[x]), a)
             c.copy_val(c.local_types[x], c.local_slots[x], a)
+            c.set_local(x)
         }
         0x23 => {
             let g = c.r.u32()?
@@ -930,17 +1051,14 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
         0xc4 => c.emit(.I64Extend32S(c.un(.I64, .I64)?)),
 
         0xd0 => {
-            let t = ref_type(mut c.r)?
-            let d = c.push(t)
+            let heap = resolve_heap(env.type_ids, heap_type(mut c.r)?)?
+            let d = c.push(.Ref { null: .Nullable, heap })
             c.emit(.Const { d, v: 0 })
         }
         0xd1 => {
-            let v = c.pop_any()?
-            if v.ty is .Some(t) && !t.is_ref() {
-                fail c.invalid("type mismatch")
-            }
+            let (_, a) = c.pop_ref()?
             let d = c.push(.I32)
-            c.emit(.RefIsNull(Un { d, a: v.slot }))
+            c.emit(.I64Eqz(Un { d, a }))
         }
         0xd2 => {
             let f = c.r.u32()?
@@ -950,9 +1068,12 @@ priv fn instr(mut c: Fc, m: Module, env: Env) fails { DecodeError, ValidateError
             if !env.refs.contains(f) {
                 fail c.invalid("undeclared function reference")
             }
-            let d = c.push(.FuncRef)
+            let d = c.push(.Ref { null: .NonNull, heap: .Def(env.funcs[f]) })
             c.emit(.RefFunc { d, f })
         }
+        0xd4 => c.as_non_null()?,
+        0xd5 => c.br_on_null()?,
+        0xd6 => c.br_on_non_null()?,
 
         0xfc => misc(mut c, env)?,
         0xfd => simd(mut c, env)?,
@@ -1030,7 +1151,7 @@ priv fn misc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             let table = c.r.u32()?
             let tt = need_table(c, env, table)?
             let et = need_elem(c, env, elem)?
-            if tt.elem != et {
+            if !val_sub(c.types, et, tt.elem) {
                 fail c.invalid("type mismatch")
             }
             let base = three(mut c, .I32, .I32, .I32)?
@@ -1046,7 +1167,7 @@ priv fn misc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             let src = c.r.u32()?
             let dt = need_table(c, env, dst)?
             let st = need_table(c, env, src)?
-            if dt.elem != st.elem {
+            if !val_sub(c.types, st.elem, dt.elem) {
                 fail c.invalid("type mismatch")
             }
             let base = three(mut c, .I32, .I32, .I32)?

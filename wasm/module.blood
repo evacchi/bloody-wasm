@@ -1,14 +1,17 @@
 namespace wasm
 
-/// A decoded, not yet validated, Wasm 2.0 module.
+/// A decoded, not yet validated, Wasm module.
 ///
 ///   bytes ──decode──▶ Module ──validate──▶ ... ──lower──▶ IR ──▶ interpreter
 pub struct Module {
-    pub types: Vec<FuncType>
+    /// Defined types, as the binary lists them; `compile` turns every type
+    /// index below into an id of `Compiled.types`.
+    pub types: Vec<SubType>
+    pub groups: Vec<RecGroup>
     pub imports: Vec<Import>
     /// Type index of each defined (non-imported) function.
     pub funcs: Vec<u32>
-    pub tables: Vec<TableType>
+    pub tables: Vec<TableDef>
     pub memories: Vec<Limits>
     pub globals: Vec<Global>
     pub exports: Vec<Export>
@@ -22,6 +25,7 @@ pub struct Module {
 pub fn Module.empty() -> Module {
     Module {
         types: [],
+        groups: [],
         imports: [],
         funcs: [],
         tables: [],
@@ -36,26 +40,6 @@ pub fn Module.empty() -> Module {
     }
 }
 
-@derive(Copy, Eq, Show)
-pub enum ValType {
-    I32
-    I64
-    F32
-    F64
-    V128
-    FuncRef
-    ExternRef
-}
-
-pub fn ValType.is_ref(t: ValType) -> bool {
-    t == .FuncRef || t == .ExternRef
-}
-
-pub struct FuncType {
-    pub params: Vec<ValType>
-    pub results: Vec<ValType>
-}
-
 @derive(Copy, Eq)
 pub struct Limits {
     pub min: u32
@@ -68,7 +52,13 @@ pub struct TableType {
     pub limits: Limits
 }
 
-@derive(Copy, Eq)
+/// A table definition. Without `init`, entries start null.
+pub struct TableDef {
+    pub ty: TableType
+    pub init: Option<Vec<ConstInstr>>
+}
+
+@derive(Copy, Eq, Hash)
 pub enum Mutability {
     Const
     Var
@@ -116,9 +106,21 @@ pub enum ConstInstr {
     F32(u32)
     F64(u64)
     V128 { lo: u64, hi: u64 }
-    RefNull(ValType)
+    RefNull(HeapType)
     RefFunc(u32)
     GlobalGet(u32)
+    /// Pops two operands, pushes one.
+    Arith(ConstOp)
+}
+
+@derive(Copy, Eq)
+pub enum ConstOp {
+    I32Add
+    I32Sub
+    I32Mul
+    I64Add
+    I64Sub
+    I64Mul
 }
 
 pub struct Global {

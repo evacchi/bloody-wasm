@@ -21,10 +21,12 @@ priv struct Tally {
     skip: u64
     /// Failures `KNOWN_FILE` lists.
     known: u64
+    /// Scripts that now pass but are still listed.
+    stale: u64
 }
 
 priv fn Tally.zero() -> Tally {
-    Tally { pass: 0, fail: 0, skip: 0, known: 0 }
+    Tally { pass: 0, fail: 0, skip: 0, known: 0, stale: 0 }
 }
 
 priv fn Tally.add(mut t: Tally, o: Tally) {
@@ -32,6 +34,7 @@ priv fn Tally.add(mut t: Tally, o: Tally) {
     t.fail += o.fail
     t.skip += o.skip
     t.known += o.known
+    t.stale += o.stale
 }
 
 /// Runs on the interpreter alone.
@@ -61,7 +64,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
     let .Some(t) = total else { return 2 }
 
     say("total: pass ${t.pass} fail ${t.fail} skip ${t.skip} known ${t.known}")
-    if t.fail > 0 { 1 } else { 0 }
+    if t.fail > 0 || t.stale > 0 { 1 } else { 0 }
 }
 
 // Runs every path; `.None` if one can't be read.
@@ -187,8 +190,7 @@ priv fn run_script(path: str, known: u64) -> Tally needs { wasm.Alloc, std.sys.F
     }
     if known != 0 {
         say("$path: ${t.fail} failures, $KNOWN_FILE lists $known")
-        // Also when fewer fail, or none do: the list is stale.
-        t.fail = std.num.max(t.fail, 1)
+        t.stale = if t.fail == 0 { 1 } else { 0 }
     }
     say("$path: pass ${t.pass} fail ${t.fail} skip ${t.skip}")
     t

@@ -72,6 +72,8 @@ pub enum Op {
     Call { func: u32, base: u32 }
     /// Calls `table[slot idx]`, checking it has type `ty`.
     CallIndirect { ty: u32, table: u32, idx: u32, base: u32 }
+    /// Calls the function slot `f` refers to.
+    CallRef { f: u32, base: u32 }
 
     // Slots.
     Const { d: u32, v: u64 }
@@ -85,8 +87,10 @@ pub enum Op {
     GlobalSet2 { g: u32, s: u32 }
 
     // References.
-    RefIsNull(Un)
+    /// Linking turns it into the `Const` of its store address.
     RefFunc { d: u32, f: u32 }
+    /// Traps: a reference that had to be non-null is null.
+    NullTrap
 
     // Tables. Bulk ops read their operands from consecutive slots at `base`.
     TableGet { d: u32, table: u32, idx: u32 }

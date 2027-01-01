@@ -192,7 +192,7 @@ priv struct Instance {
 priv struct Program {
     code: Vec<Op>
     funcs: Vec<FuncInst>
-    types: Vec<FuncType>
+    types: TypeTable
 }
 
 /// Mutable while code runs.
@@ -224,31 +224,20 @@ pub struct Store {
 
 pub fn Store.new() -> Store {
     Store {
-        p: Program { code: [], funcs: [], types: [] },
+        p: Program { code: [], funcs: [], types: TypeTable.new() },
         st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }
 }
 
-// The canonical id of a function type, adding it if new.
-priv fn Program.canon(mut p: Program, ft: FuncType) -> u32 {
-    for i in 0..p.types.len() {
-        if p.types[i].params == ft.params && p.types[i].results == ft.results {
-            return i.to_u32()
-        }
-    }
-    p.types.push(ft.clone())
-    (p.types.len() - 1).to_u32()
-}
-
 /// The type of function `f`.
 pub fn Store.func_type(s: Store, f: u32) -> FuncType {
-    s.p.types[s.p.funcs[f].ty].clone()
+    s.p.types.func(s.p.funcs[f].ty) ?? FuncType { params: [], results: [] }
 }
 
 pub fn Store.add_host_func(mut s: Store, ft: FuncType, id: u64) -> Extern {
-    let ty = s.p.canon(ft)
+    let ty = s.p.types.add_func(ft)
     s.p.funcs.push(FuncInst {
         kind: .Host,
         ty,
@@ -335,6 +324,7 @@ priv struct Reloc {
     globals: Vec<u32>
     elems: Vec<u32>
     datas: Vec<u32>
+    /// Store type id of each of the module's.
     types: Vec<u32>
 }
 
@@ -355,6 +345,17 @@ priv fn limits_match(have: Limits, want: Limits) -> bool {
     have.max is .Some(hmax) && hmax <= wmax
 }
 
+// A mutable global keeps its type; an immutable one may be narrower.
+priv fn Store.global_match(s: Store, have: GlobalType, want: GlobalType) -> bool {
+    if have.mutability != want.mutability {
+        return false
+    }
+    if want.mutability == .Var {
+        return have.val == want.val
+    }
+    val_sub(types_of(s.p.types), have.val, want.val)
+}
+
 /// Instantiates `c`, binding its imports to `imports` in order; returns the instance id.
 pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -> u32 needs { Host, Jit, Alloc } fails { LinkError, Trap } {
     let m = c.module
@@ -362,10 +363,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         fail link_error("unknown import")
     }
 
-    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], elems: [], datas: [], types: [] }
-    for ft in m.types {
-        r.types.push(s.p.canon(ft))
-    }
+    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], elems: [], datas: [], types: s.p.types.intern_all(c.types) }
 
     // Imports.
     for i in 0..imports.len() {
@@ -373,7 +371,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         match m.imports[i].desc {
             .Func(t) => {
                 let .Func(f) = x else { fail link_error(INCOMPATIBLE) }
-                if s.p.funcs[f].ty != r.types[t] {
+                if !def_sub(types_of(s.p.types), s.p.funcs[f].ty, r.types[t]) {
                     fail link_error(INCOMPATIBLE)
                 }
                 r.funcs.push(f)
@@ -381,7 +379,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
             .Table(want) => {
                 let .Table(t) = x else { fail link_error(INCOMPATIBLE) }
                 let have = s.table_type(t)
-                if have.elem != want.elem || !limits_match(have.limits, want.limits) {
+                if have.elem != rename_val(want.elem, r.types) || !limits_match(have.limits, want.limits) {
                     fail link_error(INCOMPATIBLE)
                 }
                 r.tables.push(t)
@@ -395,7 +393,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
             }
             .Global(want) => {
                 let .Global(g) = x else { fail link_error(INCOMPATIBLE) }
-                if s.st.global_types[g] != want {
+                if !s.global_match(s.st.global_types[g], GlobalType { val: rename_val(want.val, r.types), ..want }) {
                     fail link_error(INCOMPATIBLE)
                 }
                 r.globals.push(g)
@@ -408,24 +406,24 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
     for i in 0..c.funcs.len() {
         r.funcs.push(first_func + i.to_u32())
     }
-    for t in m.tables {
-        r.tables.push(s.st.tables.len().to_u32())
-        s.st.tables.push(Table.new(t, NULL_REF))
-    }
     for l in m.memories {
         r.mems.push(s.st.mems.len().to_u32())
         s.st.mems.push(Memory.new(l)?)
     }
     for g in m.globals {
-        let lo = s.eval(r, g.init)
-        let hi = s.eval_hi(r, g.init)
+        let v = s.eval(r, g.init)
         r.globals.push(s.st.globals.len().to_u32())
-        push_global(mut s.st, g.ty, lo, hi)
+        push_global(mut s.st, GlobalType { val: rename_val(g.ty.val, r.types), ..g.ty }, v.lo, v.hi)
+    }
+    for t in m.tables {
+        let init = if t.init is .Some(e) { s.eval(r, e).lo } else { NULL_REF }
+        r.tables.push(s.st.tables.len().to_u32())
+        s.st.tables.push(Table.new(TableType { elem: rename_val(t.ty.elem, r.types), ..t.ty }, init))
     }
     for e in m.elems {
         let refs: Vec<u64> = []
         for item in e.items {
-            refs.push(s.eval(r, item))
+            refs.push(s.eval(r, item).lo)
         }
         r.elems.push(s.st.elems.len().to_u32())
         s.st.elems.push(refs)
@@ -444,7 +442,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         for op in f.code {
             s.p.code.push(relocate(op, r))
         }
-        let ft = m.types[f.ty]
+        let ft = c.types.func(f.ty) ?? fail link_error(INCOMPATIBLE)
         s.p.funcs.push(FuncInst {
             kind: .Wasm,
             ty: r.types[f.ty],
@@ -479,7 +477,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         let addr = r.elems[i]
         match e.mode {
             .Active { table, offset } => {
-                let at = s.eval(r, offset)
+                let at = s.eval(r, offset).lo
                 let n = s.st.elems[addr].len()
                 table_init(mut s.st, r.tables[table], addr, at, 0, n)?
                 s.st.elems[addr] = []
@@ -492,7 +490,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         let d = m.datas[i]
         let addr = r.datas[i]
         if d.mode is .Active { memory, offset } {
-            let at = s.eval(r, offset)
+            let at = s.eval(r, offset).lo
             let n = s.st.datas[addr].len()
             memory_init(mut s.st, r.mems[memory], addr, at, 0, n)?
             s.st.datas[addr] = []
@@ -614,11 +612,7 @@ priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
 // Serves a call native code can't make itself. Returns the callee's native
 // entry when native code can call it directly, or 0 once it's done here.
 priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> u64 needs { Host, Jit, Alloc } fails { Trap } {
-    let (f, base) = match op {
-        .Call { func, base } => (func.to_u64(), base),
-        .CallIndirect { ty, table, idx, base } => (indirect(p, st, table, get(slots, here.fp, idx).to_u32().to_u64(), ty)?, base),
-        _ => fail trap(TRAP_UNREACHABLE),
-    }
+    let (f, base) = callee_of(p, st, slots, here.fp, op)?
     let callee = p.funcs[f]
     let at = Nest { fp: here.fp + base.to_u64(), ..here }
     if callee.kind == .Host {
@@ -636,30 +630,49 @@ priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: O
     0
 }
 
-// Evaluates a validated constant expression.
-priv fn Store.eval(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> u64 {
-    match expr[0] {
+// Evaluates a validated constant expression. Only a v128 has a high half.
+priv fn Store.eval(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> V128 {
+    let stack: Vec<V128> = []
+    for i in expr {
+        let v: V128 = if i is .Arith(op) {
+            let b = stack.pop() ?? V128 { lo: 0, hi: 0 }
+            let a = stack.pop() ?? V128 { lo: 0, hi: 0 }
+            V128 { lo: const_arith(op, a.lo, b.lo), hi: 0 }
+        } else {
+            s.eval_one(r, i)
+        }
+        stack.push(v)
+    }
+    stack[0]
+}
+
+priv fn const_arith(op: ConstOp, a: u64, b: u64) -> u64 {
+    match op {
+        .I32Add => a.wrapping_add(b) & I32_ALL_ONES,
+        .I32Sub => a.wrapping_sub(b) & I32_ALL_ONES,
+        .I32Mul => a.wrapping_mul(b) & I32_ALL_ONES,
+        .I64Add => a.wrapping_add(b),
+        .I64Sub => a.wrapping_sub(b),
+        .I64Mul => a.wrapping_mul(b),
+    }
+}
+
+priv fn Store.eval_one(s: Store, r: Reloc, i: ConstInstr) -> V128 {
+    let lo: u64 = match i {
+        .V128 { lo, hi } => return V128 { lo, hi },
+        .GlobalGet(g) => {
+            let at = r.globals[g]
+            let hi = if s.st.global_types[at].val == .V128 { s.st.globals[at + 1] } else { 0 }
+            return V128 { lo: s.st.globals[at], hi }
+        }
         .I32(v) => v.to_u32().to_u64(),
         .I64(v) => v.to_u64(),
         .F32(v) => v.to_u64(),
         .F64(v) => v,
-        .V128 { lo, .. } => lo,
-        .RefNull(_) => NULL_REF,
+        .RefNull(_) | .Arith(_) => NULL_REF,
         .RefFunc(f) => r.funcs[f].to_u64() + 1,
-        .GlobalGet(g) => s.st.globals[r.globals[g]],
     }
-}
-
-// The high half of a v128 constant expression; 0 for other types.
-priv fn Store.eval_hi(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> u64 {
-    match expr[0] {
-        .V128 { hi, .. } => hi,
-        .GlobalGet(g) => {
-            let at = r.globals[g]
-            if s.st.global_types[at].val == .V128 { s.st.globals[at + 1] } else { 0 }
-        }
-        _ => 0,
-    }
+    V128 { lo, hi: 0 }
 }
 
 // Rewrites module-local indices to store addresses and branch targets to absolute op indices.
@@ -676,7 +689,7 @@ priv fn relocate(op: Op, r: Reloc) -> Op {
         .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },
         .GlobalGet2 { d, g } => .GlobalGet2 { d, g: r.globals[g] },
         .GlobalSet2 { g, s } => .GlobalSet2 { g: r.globals[g], s },
-        .RefFunc { d, f } => .RefFunc { d, f: r.funcs[f] },
+        .RefFunc { d, f } => .Const { d, v: r.funcs[f].to_u64() + 1 },
         .TableGet { d, table, idx } => .TableGet { d, table: r.tables[table], idx },
         .TableSet { table, idx, v } => .TableSet { table: r.tables[table], idx, v },
         .TableSize { d, table } => .TableSize { d, table: r.tables[table] },

@@ -11,7 +11,7 @@ pub struct ValidateError {
 
 /// A function lowered to register ops.
 pub struct Func {
-    /// Type index.
+    /// Id in `Compiled.types`.
     pub ty: u32
     pub code: Vec<Op>
     /// Slots taken by parameters.
@@ -25,6 +25,8 @@ pub struct Func {
 /// A validated module and its lowered functions (defined ones only, in order).
 pub struct Compiled {
     pub module: Module
+    /// The types the module's type indices and references name.
+    pub types: TypeTable
     pub funcs: Vec<Func>
 }
 
@@ -32,13 +34,14 @@ const MAX_PAGES: u32 = 65536
 
 /// The spec's validation context `C`, flattened over imports and definitions.
 pub struct Env {
-    /// Type index of every function, imported ones first.
+    pub types: TypeTable
+    /// The id in `types` of each of the binary's type indices.
+    pub type_ids: Vec<u32>
+    /// Type id of every function, imported ones first.
     pub funcs: Vec<u32>
     pub tables: Vec<TableType>
     pub mems: Vec<Limits>
     pub globals: Vec<GlobalType>
-    /// Globals visible to constant expressions: the imported ones.
-    pub const_globals: u64
     pub elems: Vec<ValType>
     pub data_count: Option<u32>
     /// Functions a `ref.func` in a body may name.
@@ -51,16 +54,20 @@ priv fn invalid(why: str) -> ValidateError {
 
 /// Validates `m` and lowers its function bodies.
 pub fn compile(move m: Module) -> Compiled fails { DecodeError, ValidateError } {
-    let env = environment(m)?
+    let types = TypeTable.new()
+    let type_ids = resolve_types(m, mut types)?
+    rename_types(mut m, type_ids)?
+
+    let env = environment(m, move types, move type_ids)?
     check_module(m, env)?
 
     let funcs: Vec<Func> = []
     let imported = env.funcs.len() - m.funcs.len()
     for i in 0..m.codes.len() {
         let ty = env.funcs[imported + i]
-        funcs.push(compile_func(m, env, ty, m.codes[i])?)
+        funcs.push(compile_func(env, ty, m.codes[i])?)
     }
-    Compiled { module: m, funcs }
+    Compiled { module: m, types: env.types, funcs }
 }
 
 /// Decodes, validates and lowers a module binary.
@@ -68,13 +75,116 @@ pub fn load(bytes: [u8]) -> Compiled fails { DecodeError, ValidateError } {
     compile(decode(bytes)?)?
 }
 
-priv fn environment(m: Module) -> Env fails { ValidateError } {
+// ── Types ───────────────────────────────────────────────────────────────
+
+// Checks the type section and adds its types to `types`, group by group.
+// Returns the id of each index.
+priv fn resolve_types(m: Module, mut types: TypeTable) -> Vec<u32> fails { ValidateError } {
+    let ids: Vec<u32> = []
+    for g in m.groups {
+        let end = g.start + g.len
+        for i in g.start..end {
+            check_refs(m.types[i], end)?
+            // A parent comes before its child.
+            if m.types[i].parent is .Some(.Def(p)) && p >= i {
+                fail invalid("unknown type $p")
+            }
+        }
+
+        types.intern(m.types, g, mut ids)
+        for i in g.start..end {
+            if !parent_ok(types_of(types), ids[i]) {
+                fail invalid("sub type $i")
+            }
+        }
+    }
+    ids
+}
+
+// A type may name types up to the end of its own group.
+priv fn check_refs(t: SubType, end: u32) fails { ValidateError } {
+    match t.comp {
+        .Func(ft) => {
+            for p in ft.params {
+                check_ref(p, end)?
+            }
+            for r in ft.results {
+                check_ref(r, end)?
+            }
+        }
+        .Struct(fs) => {
+            for f in fs {
+                check_field(f, end)?
+            }
+        }
+        .Array(f) => check_field(f, end)?,
+    }
+}
+
+priv fn check_field(f: FieldType, end: u32) fails { ValidateError } {
+    if f.store is .Val(t) {
+        check_ref(t, end)?
+    }
+}
+
+priv fn check_ref(t: ValType, end: u32) fails { ValidateError } {
+    if t is .Ref { heap: .Def(i), .. } && i >= end {
+        fail invalid("unknown type $i")
+    }
+}
+
+/// The id of the binary's type index `i`.
+pub fn type_id(ids: Vec<u32>, i: u32) -> u32 fails { ValidateError } {
+    if i.to_u64() >= ids.len() {
+        fail invalid("unknown type $i")
+    }
+    ids[i]
+}
+
+/// `t`, naming types by id.
+pub fn resolve_val(ids: Vec<u32>, t: ValType) -> ValType fails { ValidateError } {
+    if t is .Ref { null, heap } { .Ref { null, heap: resolve_heap(ids, heap)? } } else { t }
+}
+
+pub fn resolve_heap(ids: Vec<u32>, h: HeapType) -> HeapType fails { ValidateError } {
+    if h is .Def(i) { .Def(type_id(ids, i)?) } else { h }
+}
+
+// Turns the type indices of `m`'s declarations into ids. Function bodies
+// keep theirs: `compile_func` resolves them as it goes.
+priv fn rename_types(mut m: Module, ids: Vec<u32>) fails { ValidateError } {
+    for i in 0..m.imports.len() {
+        m.imports[i].desc = match m.imports[i].desc {
+            .Func(t) => .Func(type_id(ids, t)?),
+            .Table(t) => .Table(TableType { elem: resolve_val(ids, t.elem)?, ..t }),
+            .Global(g) => .Global(GlobalType { val: resolve_val(ids, g.val)?, ..g }),
+            .Memory(l) => .Memory(l),
+        }
+    }
+    for i in 0..m.funcs.len() {
+        m.funcs[i] = type_id(ids, m.funcs[i])?
+    }
+    for i in 0..m.tables.len() {
+        m.tables[i].ty.elem = resolve_val(ids, m.tables[i].ty.elem)?
+    }
+    for i in 0..m.globals.len() {
+        m.globals[i].ty.val = resolve_val(ids, m.globals[i].ty.val)?
+    }
+    for i in 0..m.elems.len() {
+        m.elems[i].ty = resolve_val(ids, m.elems[i].ty)?
+    }
+}
+
+// ── Declarations ────────────────────────────────────────────────────────
+
+priv fn environment(m: Module, move types: TypeTable, move type_ids: Vec<u32>) -> Env fails { ValidateError } {
     let env = Env {
+        types,
+        type_ids,
         funcs: [],
         tables: [],
         mems: [],
         globals: [],
-        const_globals: 0,
         elems: [],
         data_count: m.data_count,
         refs: Set.new(),
@@ -83,7 +193,7 @@ priv fn environment(m: Module) -> Env fails { ValidateError } {
     for imp in m.imports {
         match imp.desc {
             .Func(t) => {
-                check_type(m, t)?
+                check_func_type(env, t)?
                 env.funcs.push(t)
             }
             .Table(t) => env.tables.push(t),
@@ -91,14 +201,13 @@ priv fn environment(m: Module) -> Env fails { ValidateError } {
             .Global(g) => env.globals.push(g),
         }
     }
-    env.const_globals = env.globals.len()
 
     for t in m.funcs {
-        check_type(m, t)?
+        check_func_type(env, t)?
         env.funcs.push(t)
     }
     for t in m.tables {
-        env.tables.push(t)
+        env.tables.push(t.ty)
     }
     for l in m.memories {
         env.mems.push(l)
@@ -111,6 +220,11 @@ priv fn environment(m: Module) -> Env fails { ValidateError } {
     }
 
     // C.refs: functions named outside function bodies.
+    for t in m.tables {
+        if t.init is .Some(init) {
+            declare_refs(mut env, init)
+        }
+    }
     for g in m.globals {
         declare_refs(mut env, g.init)
     }
@@ -135,9 +249,9 @@ priv fn declare_refs(mut env: Env, expr: Vec<ConstInstr>) {
     }
 }
 
-priv fn check_type(m: Module, t: u32) fails { ValidateError } {
-    if t.to_u64() >= m.types.len() {
-        fail invalid("unknown type")
+priv fn check_func_type(env: Env, t: u32) fails { ValidateError } {
+    if env.types.func(t).is_none() {
+        fail invalid("type mismatch")
     }
 }
 
@@ -152,22 +266,35 @@ priv fn check_module(m: Module, env: Env) fails { ValidateError } {
         check_limits(l, MAX_PAGES)?
     }
 
-    for g in m.globals {
-        check_const(env, g.init, g.ty.val)?
+    // A global's initializer sees the globals before it, a table's the
+    // imported ones, others all.
+    let all = env.globals.len()
+    let imported = all - m.globals.len()
+    for i in 0..m.globals.len() {
+        let g = m.globals[i]
+        check_const(env, g.init, g.ty.val, imported + i)?
+    }
+
+    for t in m.tables {
+        if t.init is .Some(init) {
+            check_const(env, init, t.ty.elem, imported)?
+        } else if !t.ty.elem.has_default() {
+            fail invalid("type mismatch")
+        }
     }
 
     for e in m.elems {
         for item in e.items {
-            check_const(env, item, e.ty)?
+            check_const(env, item, e.ty, all)?
         }
         if e.mode is .Active { table, offset } {
             if table.to_u64() >= env.tables.len() {
                 fail invalid("unknown table")
             }
-            if env.tables[table].elem != e.ty {
+            if !val_sub(types_of(env.types), e.ty, env.tables[table].elem) {
                 fail invalid("type mismatch")
             }
-            check_const(env, offset, .I32)?
+            check_const(env, offset, .I32, all)?
         }
     }
 
@@ -176,7 +303,7 @@ priv fn check_module(m: Module, env: Env) fails { ValidateError } {
             if memory.to_u64() >= env.mems.len() {
                 fail invalid("unknown memory $memory")
             }
-            check_const(env, offset, .I32)?
+            check_const(env, offset, .I32, all)?
         }
     }
 
@@ -186,7 +313,7 @@ priv fn check_module(m: Module, env: Env) fails { ValidateError } {
         if f.to_u64() >= env.funcs.len() {
             fail invalid("unknown function")
         }
-        let ft = m.types[env.funcs[f]]
+        let ft = env.types.func(env.funcs[f]) ?? fail invalid("start function")
         if !ft.params.is_empty() || !ft.results.is_empty() {
             fail invalid("start function")
         }
@@ -233,26 +360,52 @@ priv fn check_exports(m: Module, env: Env) fails { ValidateError } {
     }
 }
 
-/// A constant expression must produce exactly one value of type `want`.
-pub fn check_const(env: Env, expr: Vec<ConstInstr>, want: ValType) fails { ValidateError } {
-    if expr.len() != 1 {
+/// A constant expression must produce exactly one value of type `want`. It
+/// may read the first `globals` globals.
+pub fn check_const(env: Env, expr: Vec<ConstInstr>, want: ValType, globals: u64) fails { ValidateError } {
+    let stack: Vec<ValType> = []
+    for i in expr {
+        if i is .Arith(op) {
+            let t = const_op_type(op)
+            let b = stack.pop() ?? fail invalid("type mismatch")
+            let a = stack.pop() ?? fail invalid("type mismatch")
+            if a != t || b != t {
+                fail invalid("type mismatch")
+            }
+            stack.push(t)
+            continue
+        }
+        stack.push(const_type(env, i, globals)?)
+    }
+    if stack.len() != 1 || !val_sub(types_of(env.types), stack[0], want) {
         fail invalid("type mismatch")
     }
-    let got: ValType = match expr[0] {
+}
+
+priv fn const_op_type(op: ConstOp) -> ValType {
+    match op {
+        .I32Add | .I32Sub | .I32Mul => .I32,
+        .I64Add | .I64Sub | .I64Mul => .I64,
+    }
+}
+
+// The type of the value `i` pushes.
+priv fn const_type(env: Env, i: ConstInstr, globals: u64) -> ValType fails { ValidateError } {
+    match i {
         .I32(_) => .I32,
         .I64(_) => .I64,
         .F32(_) => .F32,
         .F64(_) => .F64,
         .V128 { .. } => .V128,
-        .RefNull(t) => t,
+        .RefNull(h) => .Ref { null: .Nullable, heap: resolve_heap(env.type_ids, h)? },
         .RefFunc(f) => {
             if f.to_u64() >= env.funcs.len() {
                 fail invalid("unknown function $f")
             }
-            .FuncRef
+            .Ref { null: .NonNull, heap: .Def(env.funcs[f]) }
         }
         .GlobalGet(g) => {
-            if g.to_u64() >= env.const_globals {
+            if g.to_u64() >= globals {
                 fail invalid("unknown global $g")
             }
             let gt = env.globals[g]
@@ -261,8 +414,6 @@ pub fn check_const(env: Env, expr: Vec<ConstInstr>, want: ValType) fails { Valid
             }
             gt.val
         }
-    }
-    if got != want {
-        fail invalid("type mismatch")
+        .Arith(op) => const_op_type(op),
     }
 }

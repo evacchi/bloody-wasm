@@ -163,10 +163,28 @@ priv fn indirect(p: Program, st: State, table: u32, i: u64, ty: u32) -> u64 fail
     if r == NULL_REF {
         fail trap(TRAP_UNINITIALIZED)
     }
-    if p.funcs[r - 1].ty != ty {
+    let have = p.funcs[r - 1].ty
+    if have != ty && !def_sub(types_of(p.types), have, ty) {
         fail trap(TRAP_SIGNATURE)
     }
     r - 1
+}
+
+/// The function a call op names, and its frame's slot.
+@inline(always)
+priv fn callee_of(p: Program, st: State, s: Vec<u64>, fp: u64, op: Op) -> (u64, u32) fails { Trap } {
+    match op {
+        .Call { func, base } => (func.to_u64(), base),
+        .CallIndirect { ty, table, idx, base } => (indirect(p, st, table, g32(s, fp, idx), ty)?, base),
+        .CallRef { f, base } => {
+            let r = get(s, fp, f)
+            if r == NULL_REF {
+                fail trap(TRAP_NULL_FUNC)
+            }
+            (r - 1, base)
+        }
+        _ => fail trap(TRAP_UNREACHABLE),
+    }
 }
 
 /// Interprets from op `start` until its frame returns or it reaches op `stop`.
@@ -229,8 +247,9 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                     mem = callee.mem
                 }
             }
-            .CallIndirect { ty, table, idx, base } => {
-                let callee = p.funcs[indirect(p, st, table, g32(s, fp, idx), ty)?]
+            .CallIndirect { .. } | .CallRef { .. } => {
+                let (f, base) = callee_of(p, st, s, fp, op)?
+                let callee = p.funcs[f]
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
@@ -311,8 +330,8 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
             }
 
             // References.
-            .RefIsNull(x) => put(mut s, fp, x.d, if get(s, fp, x.a) == NULL_REF { 1 } else { 0 }),
             .RefFunc { d, f: fn_addr } => put(mut s, fp, d, fn_addr.to_u64() + 1),
+            .NullTrap => fail trap(TRAP_NULL),
 
             // Tables.
             .TableGet { d, table, idx } => put(mut s, fp, d, st.tables[table].get(g32(s, fp, idx))?),

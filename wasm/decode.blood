@@ -106,10 +106,10 @@ pub fn decode(bytes: [u8]) -> Module fails { DecodeError } {
 priv fn section(mut r: Reader, id: SectionId, mut m: Module) fails { DecodeError } {
     match id {
         .Custom => custom(mut r)?,
-        .Type => m.types = func_type_vec(mut r)?,
+        .Type => type_section(mut r, mut m)?,
         .Import => m.imports = import_vec(mut r)?,
         .Function => m.funcs = index_vec(mut r)?,
-        .Table => m.tables = table_type_vec(mut r)?,
+        .Table => m.tables = table_def_vec(mut r)?,
         .Memory => m.memories = limits_vec(mut r)?,
         .Global => m.globals = global_vec(mut r)?,
         .Export => m.exports = export_vec(mut r)?,
@@ -140,33 +140,152 @@ priv fn name(mut r: Reader) -> str fails { DecodeError } {
     }
 }
 
+// Binary codes of types.
+const CODE_I32: u8 = 0x7f
+const CODE_I64: u8 = 0x7e
+const CODE_F32: u8 = 0x7d
+const CODE_F64: u8 = 0x7c
+const CODE_V128: u8 = 0x7b
+const CODE_I8: u8 = 0x78
+const CODE_I16: u8 = 0x77
+const CODE_REF: u8 = 0x64
+const CODE_REF_NULL: u8 = 0x63
+const CODE_FUNC: u8 = 0x60
+const CODE_STRUCT: u8 = 0x5f
+const CODE_ARRAY: u8 = 0x5e
+const CODE_SUB: u8 = 0x50
+const CODE_SUB_FINAL: u8 = 0x4f
+const CODE_REC: u8 = 0x4e
+
+// The abstract heap type a one-byte code names.
+priv fn abstract_heap(b: u8) -> Option<HeapType> {
+    match b {
+        0x74 => .Some(.NoExn),
+        0x73 => .Some(.NoFunc),
+        0x72 => .Some(.NoExtern),
+        0x71 => .Some(.NoAny),
+        0x70 => .Some(.Func),
+        0x6f => .Some(.Extern),
+        0x6e => .Some(.Any),
+        0x6d => .Some(.Eq),
+        0x6c => .Some(.I31),
+        0x6b => .Some(.Struct),
+        0x6a => .Some(.Array),
+        0x69 => .Some(.Exn),
+        _ => .None,
+    }
+}
+
+/// An abstract heap type, or a type index.
+pub fn heap_type(mut r: Reader) -> HeapType fails { DecodeError } {
+    let .Some(b) = r.peek() else {
+        fail r.fail(UNEXPECTED_END)
+    }
+    if abstract_heap(b) is .Some(h) {
+        let _ = r.byte()?
+        return h
+    }
+    let i = r.s33()?
+    if i < 0 {
+        fail r.fail("malformed heap type")
+    }
+    .Def(i.to_u32())
+}
+
 pub fn val_type(mut r: Reader) -> ValType fails { DecodeError } {
     let b = r.byte()?
     match b {
-        0x7f => .I32,
-        0x7e => .I64,
-        0x7d => .F32,
-        0x7c => .F64,
-        0x7b => .V128,
-        0x70 => .FuncRef,
-        0x6f => .ExternRef,
-        _ => fail r.fail("malformed value type"),
+        CODE_I32 => .I32,
+        CODE_I64 => .I64,
+        CODE_F32 => .F32,
+        CODE_F64 => .F64,
+        CODE_V128 => .V128,
+        CODE_REF => .Ref { null: .NonNull, heap: heap_type(mut r)? },
+        CODE_REF_NULL => .Ref { null: .Nullable, heap: heap_type(mut r)? },
+        _ => {
+            // A bare heap type is a nullable reference to it.
+            let .Some(heap) = abstract_heap(b) else {
+                fail r.fail("malformed value type")
+            }
+            .Ref { null: .Nullable, heap }
+        }
     }
 }
 
 pub fn ref_type(mut r: Reader) -> ValType fails { DecodeError } {
+    let t = val_type(mut r)?
+    if !t.is_ref() {
+        fail r.fail("malformed reference type")
+    }
+    t
+}
+
+// rectype: a group of subtypes, or one alone.
+priv fn type_section(mut r: Reader, mut m: Module) fails { DecodeError } {
+    let n = r.u32()?
+    for _ in 0..n {
+        let start = m.types.len().to_u32()
+        let len: u32 = 1
+        if r.peek() is .Some(CODE_REC) {
+            let _ = r.byte()?
+            len = r.u32()?
+        }
+        for _ in 0..len {
+            m.types.push(sub_type(mut r)?)
+        }
+        m.groups.push(RecGroup { start, len })
+    }
+}
+
+priv fn sub_type(mut r: Reader) -> SubType fails { DecodeError } {
     let b = r.byte()?
-    match b {
-        0x70 => .FuncRef,
-        0x6f => .ExternRef,
-        _ => fail r.fail("malformed reference type"),
+    if b != CODE_SUB && b != CODE_SUB_FINAL {
+        return SubType { finality: .Final, parent: .None, comp: comp_type(mut r, b)? }
+    }
+
+    let finality: Finality = if b == CODE_SUB { .Open } else { .Final }
+    let parents = index_vec(mut r)?
+    if parents.len() > 1 {
+        fail r.fail("sub type")
+    }
+    let parent: Option<HeapType> = if parents.is_empty() { .None } else { .Some(.Def(parents[0])) }
+    let code = r.byte()?
+    SubType { finality, parent, comp: comp_type(mut r, code)? }
+}
+
+priv fn comp_type(mut r: Reader, code: u8) -> CompType fails { DecodeError } {
+    match code {
+        CODE_FUNC => .Func(func_type(mut r)?),
+        CODE_STRUCT => .Struct(field_vec(mut r)?),
+        CODE_ARRAY => .Array(field(mut r)?),
+        _ => fail r.fail("integer representation too long"),
+    }
+}
+
+priv fn field(mut r: Reader) -> FieldType fails { DecodeError } {
+    let packed: Option<FieldStore> = match r.peek() {
+        .Some(CODE_I8) => .Some(.I8),
+        .Some(CODE_I16) => .Some(.I16),
+        _ => .None,
+    }
+    let store: FieldStore = if packed is .Some(p) {
+        let _ = r.byte()?
+        p
+    } else {
+        .Val(val_type(mut r)?)
+    }
+    FieldType { store, mutability: mutability(mut r)? }
+}
+
+priv fn mutability(mut r: Reader) -> Mutability fails { DecodeError } {
+    match r.byte()? {
+        0 => .Const,
+        1 => .Var,
+        _ => fail r.fail("malformed mutability"),
     }
 }
 
 priv fn func_type(mut r: Reader) -> FuncType fails { DecodeError } {
-    if r.byte()? != 0x60 {
-        fail r.fail("integer representation too long")
-    }
     let params = val_type_vec(mut r)?
     let results = val_type_vec(mut r)?
     FuncType { params, results }
@@ -189,15 +308,24 @@ priv fn table_type(mut r: Reader) -> TableType fails { DecodeError } {
     TableType { elem, limits: limits(mut r)? }
 }
 
+// `0x40 0x00` marks a table type followed by its entries' initial value.
+const TABLE_INIT: u8 = 0x40
+
+priv fn table_def(mut r: Reader) -> TableDef fails { DecodeError } {
+    if !(r.peek() is .Some(TABLE_INIT)) {
+        return TableDef { ty: table_type(mut r)?, init: .None }
+    }
+    let _ = r.byte()?
+    if r.byte()? != 0 {
+        fail r.fail("zero byte expected")
+    }
+    let ty = table_type(mut r)?
+    TableDef { ty, init: .Some(const_expr(mut r)?) }
+}
+
 priv fn global_type(mut r: Reader) -> GlobalType fails { DecodeError } {
     let val = val_type(mut r)?
-    let b = r.byte()?
-    let mutability: Mutability = match b {
-        0 => .Const,
-        1 => .Var,
-        _ => fail r.fail("malformed mutability"),
-    }
-    GlobalType { val, mutability }
+    GlobalType { val, mutability: mutability(mut r)? }
 }
 
 priv fn import(mut r: Reader) -> Import fails { DecodeError } {
@@ -243,9 +371,15 @@ pub fn const_expr(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
             0x42 => .I64(r.s64()?),
             0x43 => .F32(r.u32_le()?),
             0x44 => .F64(r.u64_le()?),
-            0xd0 => .RefNull(ref_type(mut r)?),
+            0xd0 => .RefNull(heap_type(mut r)?),
             0xd2 => .RefFunc(r.u32()?),
             0x23 => .GlobalGet(r.u32()?),
+            0x6a => .Arith(.I32Add),
+            0x6b => .Arith(.I32Sub),
+            0x6c => .Arith(.I32Mul),
+            0x7c => .Arith(.I64Add),
+            0x7d => .Arith(.I64Sub),
+            0x7e => .Arith(.I64Mul),
             0xfd => v128_const(mut r)?,
             _ => fail r.fail("constant expression required"),
         }
@@ -261,12 +395,15 @@ priv fn v128_const(mut r: Reader) -> ConstInstr fails { DecodeError } {
     ConstInstr.V128 { lo, hi: r.u64_le()? }
 }
 
-// The legacy `elemkind` byte: only funcref exists.
+// Segments of function indices hold no null.
+const FUNC_ITEMS: ValType = ValType.Ref { null: .NonNull, heap: .Func }
+
+// The legacy `elemkind` byte: only functions exist.
 priv fn elem_kind(mut r: Reader) -> ValType fails { DecodeError } {
     if r.byte()? != 0x00 {
         fail r.fail("malformed element kind")
     }
-    .FuncRef
+    FUNC_ITEMS
 }
 
 priv fn func_ref_item(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
@@ -284,7 +421,7 @@ priv fn elem(mut r: Reader) -> Elem fails { DecodeError } {
     match flags {
         0 => {
             let offset = const_expr(mut r)?
-            Elem { ty: .FuncRef, mode: .Active { table: 0, offset }, items: func_ref_item_vec(mut r)? }
+            Elem { ty: FUNC_ITEMS, mode: .Active { table: 0, offset }, items: func_ref_item_vec(mut r)? }
         }
         1 => {
             let ty = elem_kind(mut r)?
@@ -302,7 +439,7 @@ priv fn elem(mut r: Reader) -> Elem fails { DecodeError } {
         }
         4 => {
             let offset = const_expr(mut r)?
-            Elem { ty: .FuncRef, mode: .Active { table: 0, offset }, items: const_expr_vec(mut r)? }
+            Elem { ty: FUNC_REF, mode: .Active { table: 0, offset }, items: const_expr_vec(mut r)? }
         }
         5 => {
             let ty = ref_type(mut r)?
@@ -423,11 +560,11 @@ priv fn func_ref_item_vec(mut r: Reader) -> Vec<Vec<ConstInstr>> fails { DecodeE
     out
 }
 
-priv fn func_type_vec(mut r: Reader) -> Vec<FuncType> fails { DecodeError } {
+priv fn field_vec(mut r: Reader) -> Vec<FieldType> fails { DecodeError } {
     let n = r.u32()?
-    let out: Vec<FuncType> = []
+    let out: Vec<FieldType> = []
     for _ in 0..n {
-        out.push(func_type(mut r)?)
+        out.push(field(mut r)?)
     }
     out
 }
@@ -468,11 +605,11 @@ priv fn limits_vec(mut r: Reader) -> Vec<Limits> fails { DecodeError } {
     out
 }
 
-priv fn table_type_vec(mut r: Reader) -> Vec<TableType> fails { DecodeError } {
+priv fn table_def_vec(mut r: Reader) -> Vec<TableDef> fails { DecodeError } {
     let n = r.u32()?
-    let out: Vec<TableType> = []
+    let out: Vec<TableDef> = []
     for _ in 0..n {
-        out.push(table_type(mut r)?)
+        out.push(table_def(mut r)?)
     }
     out
 }

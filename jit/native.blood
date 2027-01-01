@@ -14,7 +14,8 @@ const ARCH_ARM64: u32 = 1
 const ARCH_X64: u32 = 2
 
 pub layer jit.Native: wasm.Jit needs { Rt } {
-    fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> { compile(code, funcs) }
+    fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode { compile(code, funcs) }
+    fn call_at(ret: u64) -> u64 { Rt.call_at(ret).to_u64() }
     fn run(at: u64, how: wasm.JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 {
         let start: u32 = if how == .Start { 1 } else { 0 }
         Rt.run(at, start, mut slots, mut mem, mut globals, mut shadow, table, funcs, mut ctx)
@@ -39,9 +40,9 @@ pub layer jit.Heap: wasm.Alloc needs { wasm.Alloc } {
     fn move_bytes(mut s: wasm.Storage, to: u64, from: u64, n: u64) { wasm.Alloc.move_bytes(mut s, to, from, n) }
 }
 
-priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
+priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode needs { Rt } {
     if Rt.supported() == 0 || funcs.is_empty() {
-        return []
+        return no_code()
     }
     if Rt.arch() == ARCH_X64 {
         return compile_x64(code, funcs)
@@ -71,7 +72,7 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt }
 
     let (words, at) = link(low, native, batch, CALL_REACH)
     if words.is_empty() {
-        return []
+        return no_code()
     }
 
     let base = Rt.install(words)
@@ -79,5 +80,18 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt }
     for i in 0..low.len() {
         entries.push(if native[i] && base != 0 { base + at[i] * 4 } else { 0 })
     }
-    entries
+    let landings: Vec<wasm.JitLanding> = []
+    for i in 0..low.len() {
+        if entries[i] == 0 {
+            continue
+        }
+        if low[i] is .Some(l) {
+            for x in l.landings {
+                landings.push(wasm.JitLanding { pc: x.pc, at: entries[i] + x.at * 4 })
+            }
+        }
+    }
+    wasm.JitCode { entries, landings }
 }
+
+priv fn no_code() -> wasm.JitCode { wasm.JitCode { entries: [], landings: [] } }

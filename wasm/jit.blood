@@ -8,7 +8,8 @@ namespace wasm
 //                          ▲                     ├─ trap
 //                          └──── resume ◀────────┼─ JIT_STEP: interpret one op
 //                                                ├─ JIT_CALL: a call native code can't make
-//                                                └─ JIT_TAIL: the same, a tail call
+//                                                ├─ JIT_TAIL: the same, a tail call
+//                                                └─ JIT_THROW: a throw op
 //
 // Native code keeps its return addresses in `shadow`, a stack Blood owns,
 // so it can pause at an exit and resume where it left off.
@@ -47,6 +48,8 @@ pub const JIT_CALL: u32 = 8
 /// As `JIT_CALL`, for a tail call: if its callee is code native code can't
 /// jump to and this is the run's first frame, the callee's run replaces it.
 pub const JIT_TAIL: u32 = 9
+/// Throw op `JIT_CTX_PC`'s exception; resumes at a handler's landing, if any.
+pub const JIT_THROW: u32 = 10
 
 // The context `Jit.run` reads and updates, one u64 each.
 /// Frame pointer, as a slot index.
@@ -80,9 +83,25 @@ pub const JIT_TABLE: u32 = 0
 pub const JIT_FUNC_WORDS: u64 = 2
 pub const JIT_NO_TYPE: u64 = 0xffff_ffff_ffff_ffff
 
+/// What a backend compiled.
+pub struct JitCode {
+    /// An entry per function, 0 where it declined.
+    pub entries: Vec<u64>
+    pub landings: Vec<JitLanding>
+}
+
+/// `Landing` op `pc` is at native address `at`.
+@derive(Copy)
+pub struct JitLanding {
+    pub pc: u64
+    pub at: u64
+}
+
 pub service Jit default Jit.None {
-    /// Compiles what it can of one instance's functions; returns an entry per function, 0 where it declined.
-    fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64>
+    /// Compiles what it can of one instance's functions.
+    fn compile(code: [Op], funcs: [JitFunc]) -> JitCode
+    /// The call op that pushed return address `ret` on `shadow`.
+    fn call_at(ret: u64) -> u64
     /// Runs native code from `at`: a function entry, or `JIT_CTX_RESUME` after an exit.
     /// Frames may use slots up to the end of `slots`. `table` is `JIT_TABLE`'s references, `funcs` the words its calls read. Returns a `JIT_*` code.
     fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32
@@ -90,7 +109,8 @@ pub service Jit default Jit.None {
 
 /// No backend: everything is interpreted.
 pub layer Jit.None: Jit {
-    fn compile(code: [Op], funcs: [JitFunc]) -> Vec<u64> { [] }
+    fn compile(code: [Op], funcs: [JitFunc]) -> JitCode { JitCode { entries: [], landings: [] } }
+    fn call_at(ret: u64) -> u64 { 0 }
     fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 { JIT_UNREACHABLE }
 }
 

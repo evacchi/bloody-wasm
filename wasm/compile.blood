@@ -51,6 +51,8 @@ priv struct Ctl {
     else_fixup: Option<u32>
     /// Length of `Fc.newly_set` on entry.
     set_height: u64
+    /// A `try_table`'s clauses, their ranges open until its end.
+    catches: Vec<Handler>
 }
 
 priv struct Fc {
@@ -67,6 +69,7 @@ priv struct Fc {
     local_set: Vec<bool>
     /// Locals the open blocks set first: unset again when their block ends.
     newly_set: Vec<u64>
+    handlers: Vec<Handler>
     max: u32
 }
 
@@ -95,6 +98,7 @@ pub fn compile_func(env: Env, ty: u32, body: Code) -> Func fails { DecodeError, 
         local_slots: [],
         local_set: [],
         newly_set: [],
+        handlers: [],
         types: types_of(env.types),
         max: 0,
     }
@@ -135,6 +139,7 @@ pub fn compile_func(env: Env, ty: u32, body: Code) -> Func fails { DecodeError, 
         fixups: [],
         else_fixup: .None,
         set_height: 0,
+        catches: [],
     })
 
     while !c.ctls.is_empty() {
@@ -144,7 +149,7 @@ pub fn compile_func(env: Env, ty: u32, body: Code) -> Func fails { DecodeError, 
         fail c.r.fail("section size mismatch")
     }
 
-    Func { ty, code: c.code, params, locals: next, frame: c.max }
+    Func { ty, code: c.code, params, locals: next, frame: c.max, handlers: c.handlers }
 }
 
 // ── Stack and emission helpers ──────────────────────────────────────────
@@ -450,6 +455,7 @@ priv fn Fc.open(mut c: Fc, kind: CtlKind, move bt: FuncType, base: u32, floor: u
         fixups: [],
         else_fixup: .None,
         set_height,
+        catches: [],
     })
 }
 
@@ -544,6 +550,10 @@ priv fn Fc.end(mut c: Fc) fails { ValidateError } {
 
     c.close_values()?
     let here = c.pc()
+    let catches = c.ctls[t].catches.clone()
+    for h in catches {
+        c.handlers.push(Handler { start: c.ctls[t].start, end: here, ..h })
+    }
     if c.ctls[t].else_fixup is .Some(pc) {
         c.patch(pc, here)
     }
@@ -556,6 +566,119 @@ priv fn Fc.end(mut c: Fc) fails { ValidateError } {
     let base = c.ctls[t].base
     c.ctls.truncate(t)
     c.push_all(rs, base)
+}
+
+// ── Exceptions ──────────────────────────────────────────────────────────
+
+priv fn Fc.tag_type(mut c: Fc, env: Env) -> (u32, FuncType) fails { DecodeError, ValidateError } {
+    let i = c.r.u32()?
+    if i.to_u64() >= env.tags.len() {
+        fail c.invalid("unknown tag $i")
+    }
+    (i, need_func_type(env, env.tags[i])?)
+}
+
+priv fn Fc.throw(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let (tag, ft) = c.tag_type(env)?
+    let base = c.pop_all(ft.params)?
+    c.emit(.Throw { tag, base })
+    c.set_unreachable()
+}
+
+const EXN_REF: ValType = ValType.Ref { null: .Nullable, heap: .Exn }
+/// What a clause that gives a reference pushes.
+const CAUGHT_REF: ValType = ValType.Ref { null: .NonNull, heap: .Exn }
+
+// Clause kinds.
+const CATCH: u8 = 0
+const CATCH_REF: u8 = 1
+const CATCH_ALL: u8 = 2
+const CATCH_ALL_REF: u8 = 3
+
+// Each clause gets a stub that jumps to its label; the unwinder has put the
+// payload in the label's slots by then.
+//   jump body
+//   stub0: landing; jump L0
+//   stub1: landing; jump L1
+//   body:  ...                   the clauses cover body..end
+priv fn Fc.try_table(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let bt = block_type(mut c, env)?
+    let base = c.pop_all(bt.params)?
+    let n = c.r.u32()?
+    let over = c.pc()
+    if n > 0 {
+        c.emit(.Jump(0))
+    }
+    let catches: Vec<Handler> = []
+    for _ in 0..n {
+        catches.push(c.catch_clause(env)?)
+    }
+    let body = c.pc()
+    let live = c.live()
+    if n > 0 && live {
+        c.patch(over, body)
+    }
+
+    let ps = bt.params.clone()
+    c.open(.Block, move bt, base, base)
+    c.push_all(ps, base)
+    // Dead code emits nothing to cover.
+    if live {
+        let t = c.top()
+        c.ctls[t].catches = catches
+    }
+}
+
+priv fn Fc.catch_clause(mut c: Fc, env: Env) -> Handler fails { DecodeError, ValidateError } {
+    let kind = c.r.byte()?
+    if kind > CATCH_ALL_REF {
+        fail c.r.fail("malformed catch clause")
+    }
+
+    let carried: Vec<ValType> = []
+    let catches = Catches.All
+    if kind == CATCH || kind == CATCH_REF {
+        let (tag, ft) = c.tag_type(env)?
+        catches = .Tag(tag)
+        carried = ft.params.clone()
+    }
+    let gives = CatchRef.NoRef
+    if kind == CATCH_REF || kind == CATCH_ALL_REF {
+        gives = .Ref
+        carried.push(CAUGHT_REF)
+    }
+
+    let depth = c.r.u32()?
+    if !vals_sub(c.types, carried, c.label_types(depth)?) {
+        fail c.invalid("type mismatch")
+    }
+
+    let label = c.top() - depth.to_u64()
+    let d = c.ctls[label].base
+    let n = widths(carried)
+    c.max = std.num.max(c.max, d + n)
+    let target = c.pc()
+    c.emit(.Landing)
+    c.jump_label(label, n)
+    Handler { start: 0, end: 0, target, d, catches, gives }
+}
+
+// Jumps to a label whose values are in place.
+priv fn Fc.jump_label(mut c: Fc, label: u64, n: u32) {
+    if !c.live() {
+        return
+    }
+    let kind = c.ctls[label].kind
+    if kind == .Func {
+        c.emit(.Return { from: c.ctls[label].base, n })
+        return
+    }
+    if kind == .Loop {
+        c.emit(.Jump(c.ctls[label].start))
+        return
+    }
+    c.ctls[label].fixups.push(c.pc())
+    c.emit(.Jump(0))
 }
 
 priv fn Fc.br_table(mut c: Fc) fails { DecodeError, ValidateError } {
@@ -788,6 +911,13 @@ priv fn instr(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             c.branch(l)?
             c.set_unreachable()
         }
+        0x08 => c.throw(env)?,
+        0x0a => {
+            let x = c.pop(EXN_REF)?
+            c.emit(.ThrowRef(x))
+            c.set_unreachable()
+        }
+        0x1f => c.try_table(env)?,
         0x0d => {
             let l = c.r.u32()?
             let cond = c.pop(.I32)?

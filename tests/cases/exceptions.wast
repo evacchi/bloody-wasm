@@ -1,0 +1,167 @@
+;; Exceptions across frames, instances and tail calls.
+
+(module $lib
+  (memory 1)
+  (tag $e (export "e") (param i32 i64))
+  (tag $v (export "v") (param v128 f64))
+  (func (export "throw") (param i32) (result i32)
+    (throw $e (local.get 0) (i64.const 7)))
+  (func (export "throw_v") (param f64)
+    (throw $v (v128.const i32x4 1 2 3 4) (local.get 0)))
+  ;; Throws from $n frames down.
+  (func $down (export "down") (param i32 i32) (result i32)
+    (if (i32.eqz (local.get 0))
+      (then (throw $e (local.get 1) (i64.const 9))))
+    (i32.add (i32.const 1)
+      (call $down (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))
+)
+(register "lib" $lib)
+
+;; Its own memory: calls into lib nest a native run.
+(module $main
+  (type $f (func (param i32) (result i32)))
+  (import "lib" "e" (tag $e (param i32 i64)))
+  (import "lib" "v" (tag $v (param v128 f64)))
+  (import "lib" "throw" (func $lib_throw (type $f)))
+  (import "lib" "throw_v" (func $lib_throw_v (param f64)))
+  (import "lib" "down" (func $lib_down (param i32 i32) (result i32)))
+  (memory 1)
+  (tag $own (param i32))
+  (table funcref (elem $local_throw $lib_throw))
+
+  (func $local_throw (type $f) (throw $own (local.get 0)))
+  (func $down (param i32 i32) (result i32)
+    (if (i32.eqz (local.get 0)) (then (throw $own (local.get 1))))
+    (i32.add (i32.const 1)
+      (call $down (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))
+
+  ;; A payload of two types, from another instance.
+  (func (export "across") (param i32) (result i32 i64)
+    (block $h (result i32 i64)
+      (try_table (catch $e $h) (drop (call $lib_throw (local.get 0))))
+      (i32.const -1) (i64.const -1)))
+
+  (func (export "vector") (param f64) (result i32 f64)
+    (local $f f64)
+    (block $h (result v128 f64)
+      (try_table (catch $v $h) (call $lib_throw_v (local.get 0)))
+      (unreachable))
+    (local.set $f)
+    (i32x4.extract_lane 3)
+    (local.get $f))
+
+  ;; Through many frames, here and there; the same name, another tag.
+  (func (export "deep") (param i32 i32) (result i32)
+    (block $h (result i32)
+      (try_table (result i32) (catch $own $h)
+        (call $down (local.get 0) (local.get 1)))))
+  (func (export "deep_across") (param i32 i32) (result i32)
+    (block $h (result i32 i64)
+      (try_table (catch $own 1) (catch $e $h)
+        (drop (call $lib_down (local.get 0) (local.get 1))))
+      (unreachable))
+    (drop))
+
+  ;; Table calls: one callee is native here, the other is not.
+  (func (export "indirect") (param i32 i32) (result i32)
+    (block $all
+      (block $h (result i32)
+        (try_table (catch $own $h) (catch_all $all)
+          (drop (call_indirect (type $f) (local.get 1) (local.get 0))))
+        (unreachable))
+      (return))
+    (i32.const 1000))
+
+  ;; Locals set before the throw survive it; a loop throws often enough
+  ;; that anything leaked per throw overflows.
+  (func (export "loop") (param $n i32) (result i64)
+    (local $i i32) (local $acc i64) (local $x f64)
+    (loop $next
+      (block $h (result i32)
+        (try_table (catch $own $h)
+          (local.set $acc (i64.add (local.get $acc) (i64.const 1)))
+          (local.set $x (f64.add (local.get $x) (f64.const 2)))
+          (drop (call $down (i32.const 3) (local.get $i))))
+        (unreachable))
+      (local.set $acc (i64.add (i64.extend_i32_u) (local.get $acc)))
+      (br_if $next (i32.lt_u
+        (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+    (i64.add (local.get $acc) (i64.trunc_f64_s (local.get $x))))
+
+  ;; Values below the try survive too.
+  (func (export "operands") (param i32) (result i32)
+    (i32.add (i32.mul (local.get 0) (i32.const 10))
+      (block $h (result i32)
+        (try_table (result i32) (catch $own $h)
+          (i32.add (i32.const 500) (call $local_throw (i32.const 3)))))))
+
+  ;; A tail call leaves the try: its caller's handler sees the exception.
+  (func $tail (param i32 i32) (result i32)
+    (block $h (result i32)
+      (try_table (catch $own $h) (return_call $down (local.get 0) (local.get 1)))
+      (unreachable))
+    (drop) (i32.const -1))
+  (func $tail_across (param i32) (result i32)
+    (block $h
+      (try_table (catch_all $h) (return_call $lib_throw (local.get 0))))
+    (i32.const -1))
+  (func (export "tail") (param i32 i32) (result i32)
+    (block $h (result i32)
+      (try_table (result i32) (catch $own $h)
+        (call $tail (local.get 0) (local.get 1)))))
+  (func (export "tail_across") (param i32) (result i32)
+    (block $h (result i32 i64)
+      (try_table (catch $e $h) (drop (call $tail_across (local.get 0))))
+      (unreachable))
+    (drop))
+  (func (export "tail_first") (param i32) (result i32)
+    (return_call $tail_across (local.get 0)))
+
+  ;; Caught by reference, rethrown from a handler, caught again.
+  (func (export "rethrow") (param i32) (result i32)
+    (local $r exnref)
+    (block $outer (result i32)
+      (block $h (result exnref)
+        (try_table (catch_all_ref $h) (drop (call $local_throw (local.get 0))))
+        (unreachable))
+      (local.set $r)
+      (try_table (catch $own $outer) (throw_ref (local.get $r)))
+      (unreachable)))
+
+  ;; A handler that is a loop, and one that returns.
+  (func (export "to_loop") (param $n i32) (result i32)
+    (local $seen i32)
+    (i32.const 0)
+    (loop $l (param i32)
+      (local.set $seen (i32.add (local.get $seen)))
+      (if (i32.gt_u (local.get $seen) (local.get $n)) (then (return (local.get $seen))))
+      (try_table (catch $own $l) (throw $own (i32.const 5))))
+    (unreachable))
+  (func (export "to_func") (param i32) (result i32)
+    (try_table (catch $own 0) (drop (call $local_throw (local.get 0))))
+    (unreachable))
+
+  (func (export "uncaught") (drop (call $lib_throw (i32.const 1))))
+  (func (export "trap") (result i32)
+    (block $h (try_table (catch_all $h) (unreachable)))
+    (i32.const 1))
+)
+(assert_return (invoke "across" (i32.const 42)) (i32.const 42) (i64.const 7))
+(assert_return (invoke "vector" (f64.const 2.5)) (i32.const 4) (f64.const 2.5))
+(assert_return (invoke "deep" (i32.const 1000) (i32.const 5)) (i32.const 5))
+(assert_return (invoke "deep_across" (i32.const 1000) (i32.const 6)) (i32.const 6))
+(assert_return (invoke "indirect" (i32.const 0) (i32.const 8)) (i32.const 8))
+(assert_return (invoke "indirect" (i32.const 1) (i32.const 8)) (i32.const 1000))
+(assert_return (invoke "loop" (i32.const 100000)) (i64.const 5000250000))
+(assert_return (invoke "operands" (i32.const 4)) (i32.const 43))
+(assert_return (invoke "tail" (i32.const 10) (i32.const 9)) (i32.const 9))
+(assert_return (invoke "tail_across" (i32.const 12)) (i32.const 12))
+(assert_exception (invoke "tail_first" (i32.const 12)))
+(assert_return (invoke "rethrow" (i32.const 77)) (i32.const 77))
+(assert_return (invoke "to_loop" (i32.const 12)) (i32.const 15))
+(assert_return (invoke "to_func" (i32.const 31)) (i32.const 31))
+(assert_exception (invoke "uncaught"))
+(assert_trap (invoke "trap") "unreachable")
+(assert_exception (invoke $lib "throw" (i32.const 1)))
+;; After all that, every frame is back.
+(assert_return (invoke "deep" (i32.const 60000) (i32.const 5)) (i32.const 5))

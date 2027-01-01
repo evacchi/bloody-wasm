@@ -21,9 +21,11 @@ priv enum SectionId {
     Code
     Data
     DataCount
+    Tag
 }
 
-// Position in the mandated section order. `DataCount` (id 12) sits between `Element` and `Code`.
+// Position in the mandated section order. `DataCount` (id 12) sits between
+// `Element` and `Code`, `Tag` (id 13) between `Memory` and `Global`.
 priv fn SectionId.order(s: SectionId) -> u8 {
     match s {
         .Custom => 0,
@@ -32,13 +34,14 @@ priv fn SectionId.order(s: SectionId) -> u8 {
         .Function => 3,
         .Table => 4,
         .Memory => 5,
-        .Global => 6,
-        .Export => 7,
-        .Start => 8,
-        .Element => 9,
-        .DataCount => 10,
-        .Code => 11,
-        .Data => 12,
+        .Tag => 6,
+        .Global => 7,
+        .Export => 8,
+        .Start => 9,
+        .Element => 10,
+        .DataCount => 11,
+        .Code => 12,
+        .Data => 13,
     }
 }
 
@@ -57,6 +60,7 @@ priv fn section_id(r: Reader, b: u8) -> SectionId fails { DecodeError } {
         10 => .Code,
         11 => .Data,
         12 => .DataCount,
+        13 => .Tag,
         _ => fail r.fail("malformed section id"),
     }
 }
@@ -111,6 +115,12 @@ priv fn section(mut r: Reader, id: SectionId, mut m: Module) fails { DecodeError
         .Function => m.funcs = index_vec(mut r)?,
         .Table => m.tables = table_def_vec(mut r)?,
         .Memory => m.memories = limits_vec(mut r)?,
+        .Tag => {
+            let n = r.u32()?
+            for _ in 0..n {
+                m.tags.push(tag_type(mut r)?)
+            }
+        }
         .Global => m.globals = global_vec(mut r)?,
         .Export => m.exports = export_vec(mut r)?,
         .Start => m.start = .Some(r.u32()?),
@@ -328,6 +338,14 @@ priv fn global_type(mut r: Reader) -> GlobalType fails { DecodeError } {
     GlobalType { val, mutability: mutability(mut r)? }
 }
 
+// A tag: an attribute byte, only ever 0 for an exception, and a type index.
+priv fn tag_type(mut r: Reader) -> u32 fails { DecodeError } {
+    if r.byte()? != 0 {
+        fail r.fail("malformed tag attribute")
+    }
+    r.u32()?
+}
+
 priv fn import(mut r: Reader) -> Import fails { DecodeError } {
     let module = name(mut r)?
     let field = name(mut r)?
@@ -337,6 +355,7 @@ priv fn import(mut r: Reader) -> Import fails { DecodeError } {
         1 => .Table(table_type(mut r)?),
         2 => .Memory(limits(mut r)?),
         3 => .Global(global_type(mut r)?),
+        4 => .Tag(tag_type(mut r)?),
         _ => fail r.fail("malformed import kind"),
     }
     Import { module, name: field, desc }
@@ -355,6 +374,7 @@ priv fn export(mut r: Reader) -> Export fails { DecodeError } {
         1 => .Table,
         2 => .Memory,
         3 => .Global,
+        4 => .Tag,
         _ => fail r.fail("malformed export kind"),
     }
     Export { name: field, kind, index: r.u32()? }

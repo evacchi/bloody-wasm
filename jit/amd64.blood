@@ -117,6 +117,7 @@ priv struct XFix {
 priv struct X64 {
     b: Vec<u8>
     fixes: Vec<XFix>
+    landings: Vec<wasm.JitLanding>
     /// The slot each cache register holds, or `NO_SLOT`.
     held: Vec<u32>
     /// Whether it differs from memory.
@@ -173,7 +174,7 @@ priv fn X64.new() -> X64 {
     for _ in 0..XG_N + XF_N {
         used.push(0)
     }
-    X64 { b: [], fixes: [], held, dirty, half, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
+    X64 { b: [], fixes: [], landings: [], held, dirty, half, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, pc: 0, block_end: 0 }
 }
 
 priv fn X64.here(a: X64) -> u64 { a.b.len() }
@@ -467,10 +468,12 @@ priv fn slot_at(slot: u32) -> i64 { slot.to_i64() * 8 }
 priv struct XLowered {
     b: Vec<u8>
     calls: Vec<CallSite>
+    /// `Landing` ops, at byte offsets.
+    landings: Vec<wasm.JitLanding>
 }
 
 /// Lowers every function and installs them; returns their entries, 0 for none.
-priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { Rt } {
+priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode needs { Rt } {
     let batch = Batch { first: funcs[0].addr, n: funcs.len().to_u32() }
     let native: Vec<bool> = []
     for _ in funcs {
@@ -497,11 +500,18 @@ priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> Vec<u64> needs { 
     }
 
     let base = Rt.install_bytes(a.b)
-    let entries: Vec<u64> = []
-    for i in 0..low.len() {
-        entries.push(if base != 0 { base + at[i] } else { 0 })
+    if base == 0 {
+        return no_code()
     }
-    entries
+    let entries: Vec<u64> = []
+    let landings: Vec<wasm.JitLanding> = []
+    for i in 0..low.len() {
+        entries.push(base + at[i])
+        for x in low[i].landings {
+            landings.push(wasm.JitLanding { pc: x.pc, at: entries[i] + x.at })
+        }
+    }
+    wasm.JitCode { entries, landings }
 }
 
 // As on arm64: a dry run, then the real run.
@@ -583,7 +593,7 @@ priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         }
         a.patch(fx.at, to)
     }
-    XLowered { b: a.b.clone(), calls }
+    XLowered { b: a.b.clone(), calls, landings: a.landings.clone() }
 }
 
 /// Float compares.
@@ -646,6 +656,12 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .TailCallIndirect { ty, table, idx, base, n } => {
             a.indirect_target(pc, ty, table, idx, wasm.JIT_TAIL)
             a.tail_target(base, n)
+        }
+        .Throw { .. } | .ThrowRef(_) => a.exit(wasm.JIT_THROW, pc),
+        // Blood resumes here, the slots in memory.
+        .Landing => {
+            a.landings.push(wasm.JitLanding { pc, at: a.here() })
+            a.reload()
         }
         .TailCallRef { f, base, n } => {
             a.ref_target(pc, f, wasm.JIT_TAIL)
@@ -1332,6 +1348,7 @@ priv fn X64.br_table(mut a: X64, pc: u64, idx: u32, count: u32) {
 
 // Calls a function in this batch: pushes the return address on the shadow
 // stack and moves the frame to slot `base`; its `Return` jumps back here.
+// As on arm64, the 4 bytes before the return address name this op.
 priv fn X64.call(mut a: X64, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.flush()
     a.spill()
@@ -1341,6 +1358,7 @@ priv fn X64.call(mut a: X64, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.byte(0xe9)
     calls.push(CallSite { at: a.here(), callee: func })
     a.imm32(0)
+    a.imm32(a.pc.to_u32())
     a.bind(ret)
     a.frame_by(base, .Sub)
     a.reload()
@@ -1404,6 +1422,7 @@ priv fn X64.call_rax(mut a: X64, base: u32) {
     let ret = a.push_return()
     a.frame_by(base, .Add)
     a.jmp_reg(XT0)
+    a.imm32(a.pc.to_u32())
     a.bind(ret)
     a.frame_by(base, .Sub)
     a.bind(skip)

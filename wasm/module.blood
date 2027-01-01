@@ -13,6 +13,8 @@ pub struct Module {
     pub funcs: Vec<u32>
     pub tables: Vec<TableDef>
     pub memories: Vec<Limits>
+    /// Type index of each defined exception tag.
+    pub tags: Vec<u32>
     pub globals: Vec<Global>
     pub exports: Vec<Export>
     pub start: Option<u32>
@@ -30,6 +32,7 @@ pub fn Module.empty() -> Module {
         funcs: [],
         tables: [],
         memories: [],
+        tags: [],
         globals: [],
         exports: [],
         start: .None,
@@ -76,6 +79,7 @@ pub enum ExternKind {
     Table
     Memory
     Global
+    Tag
 }
 
 @derive(Copy)
@@ -84,6 +88,7 @@ pub enum ImportDesc {
     Table(TableType)
     Memory(Limits)
     Global(GlobalType)
+    Tag(u32)
 }
 
 pub struct Import {

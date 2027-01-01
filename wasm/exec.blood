@@ -29,10 +29,12 @@ pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host,
 
     if fi.kind == .Host {
         host_call(mut s.st, mut s.slots, fi, 0, NO_MEMORY)?
-    } else if fi.native != 0 {
-        native_call(s.p, mut s.st, mut s.slots, fi, Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 })?
     } else {
-        run(s.p, mut s.st, mut s.slots, f, Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 })?
+        let at = Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 }
+        let ended = if fi.native != 0 { native_call(s.p, mut s.st, mut s.slots, fi, at)? } else { run(s.p, mut s.st, mut s.slots, f, at)? }
+        if ended == .Threw {
+            fail trap(TRAP_EXCEPTION)
+        }
     }
     s.slots.view_of()[0..fi.results.to_u64()].to_vec()
 }
@@ -147,11 +149,121 @@ priv struct Nest {
 /// Interpretation that never stops at a given op.
 const NO_STOP: u64 = 0xffff_ffff_ffff_ffff
 
-/// Runs Wasm function `f` until it returns.
-priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) needs { Host, Jit, Alloc } fails { Trap } {
+/// How a run ended: an exception nothing in it caught is in `State.thrown`.
+@derive(Copy, Eq)
+priv enum Ended {
+    Returned
+    Threw
+}
+
+/// Runs Wasm function `f` until it returns or throws.
+priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
     let fi = p.funcs[f]
     enter(mut s, fi, at.fp)?
     interp(p, mut st, mut s, fi.entry, fi.mem, NO_STOP, at)?
+}
+
+// ── Exceptions ──────────────────────────────────────────────────────────
+
+/// Sets `st.thrown` to what throw op `op` throws.
+priv fn raise(p: Program, mut st: State, s: Vec<u64>, fp: u64, op: Op) fails { Trap } {
+    match op {
+        .Throw { tag, base } => {
+            let at = fp + base.to_u64()
+            let args = s.view_of()[at..at + p.tags[tag].n.to_u64()].to_vec()
+            st.thrown = Exn { tag, args, id: NULL_REF }
+        }
+        .ThrowRef(x) => {
+            let r = get(s, fp, x)
+            if r == NULL_REF {
+                fail trap(TRAP_NULL_EXN)
+            }
+            st.thrown = st.exns[r - 1].clone()
+        }
+        _ => fail trap(TRAP_UNREACHABLE),
+    }
+}
+
+/// The innermost clause that catches `tag` out of op `pc`.
+priv fn handler_of(p: Program, pc: u64, tag: u32) -> Option<HandlerInst> {
+    // A tail call's frame is gone by the time its callee throws.
+    if p.code[pc] is .TailCall { .. } | .TailCallIndirect { .. } | .TailCallRef { .. } {
+        return .None
+    }
+
+    // The last function to start at or before `pc`.
+    let lo: u64 = 0
+    let hi = p.tries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.tries[mid].entry <= pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 || pc >= p.tries[lo - 1].end {
+        return .None
+    }
+
+    let t = p.tries[lo - 1]
+    for k in t.first..t.first + t.n {
+        let h = p.handlers[k].h
+        if pc < h.start.to_u64() || pc >= h.end.to_u64() {
+            continue
+        }
+        if h.catches == .All || h.catches == .Tag(tag) {
+            return .Some(p.handlers[k])
+        }
+    }
+    .None
+}
+
+/// Puts what clause `h` takes of `st.thrown` in its label's slots.
+priv fn deliver(mut st: State, mut s: Vec<u64>, fp: u64, h: Handler) {
+    let d = h.d
+    if h.catches != .All {
+        for v in st.thrown.args {
+            put(mut s, fp, d, v)
+            d += 1
+        }
+    }
+    if h.gives == .NoRef {
+        return
+    }
+    if st.thrown.id == NULL_REF {
+        st.thrown.id = st.exns.len() + 1
+        st.exns.push(st.thrown.clone())
+    }
+    put(mut s, fp, d, st.thrown.id)
+}
+
+/// Finds the handler for `st.thrown`, out of op `at.pc`: in that frame, then
+/// in those of `frames`, dropping them. Returns where to go on.
+priv fn unwind(p: Program, mut st: State, mut s: Vec<u64>, mut frames: Vec<Frame>, at: Frame) -> Option<Frame> {
+    let f = at
+    while true {
+        if handler_of(p, f.pc, st.thrown.tag) is .Some(h) {
+            deliver(mut st, mut s, f.fp, h.h)
+            return .Some(Frame { pc: h.h.target.to_u64(), ..f })
+        }
+        if frames.is_empty() {
+            return .None
+        }
+        // A caller resumes after its call.
+        let fr = frames[frames.len() - 1]
+        frames.truncate(frames.len() - 1)
+        f = Frame { pc: fr.pc - 1, ..fr }
+    }
+    .None
+}
+
+/// The slot where a call op's callee has its frame.
+priv fn call_base(op: Op) -> u32 {
+    match op {
+        .Call { base, .. } | .CallIndirect { base, .. } | .CallRef { base, .. } => base,
+        _ => 0,
+    }
 }
 
 /// The function `table[i]` names, checked to have type `ty`.
@@ -187,8 +299,8 @@ priv fn callee_of(p: Program, st: State, s: Vec<u64>, fp: u64, op: Op) -> (u64, 
     }
 }
 
-/// Interprets from op `start` until its frame returns or it reaches op `stop`.
-priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) needs { Host, Jit, Alloc } fails { Trap } {
+/// Interprets from op `start` until its frame returns or throws, or it reaches op `stop`.
+priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
     let frames: Vec<Frame> = []
     let pc = start
     let fp = nest.fp
@@ -221,7 +333,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
             .Return { from, n } => {
                 copy_slots(mut s, fp, from, 0, n)
                 if frames.is_empty() {
-                    return
+                    return .Returned
                 }
                 let fr = frames[frames.len() - 1]
                 frames.truncate(frames.len() - 1)
@@ -235,7 +347,13 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
                 } else if callee.native != 0 {
-                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    if ended == .Threw {
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        pc = to.pc
+                        fp = to.fp
+                        mem = to.mem
+                    }
                 } else {
                     if frames.len() >= nest.depth {
                         fail trap(TRAP_STACK)
@@ -254,7 +372,13 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
                 } else if callee.native != 0 {
-                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    if ended == .Threw {
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        pc = to.pc
+                        fp = to.fp
+                        mem = to.mem
+                    }
                 } else {
                     if frames.len() >= nest.depth {
                         fail trap(TRAP_STACK)
@@ -274,7 +398,13 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
                 } else if callee.native != 0 {
-                    native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
+                    if ended == .Threw {
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        pc = to.pc
+                        fp = to.fp
+                        mem = to.mem
+                    }
                 } else {
                     copy_slots(mut s, fp, base, 0, n)
                     enter(mut s, callee, fp)?
@@ -282,6 +412,16 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                     mem = callee.mem
                 }
             }
+
+            // Exceptions.
+            .Throw { .. } | .ThrowRef(_) => {
+                raise(p, mut st, s, fp, op)?
+                let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                pc = to.pc
+                fp = to.fp
+                mem = to.mem
+            }
+            .Landing => {}
 
             // Slots.
             .Const { d, v } => put(mut s, fp, d, v),
@@ -572,6 +712,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
             .I64TruncSatF64U(x) => put(mut s, fp, x.d, i64_trunc_sat_f64_u(get(s, fp, x.a))),
         }
     }
+    .Returned
 }
 
 // Copies between (possibly the same) tables, in the direction that keeps overlaps intact.

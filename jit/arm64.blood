@@ -94,6 +94,7 @@ priv struct Fix {
 priv struct Asm {
     words: Vec<u32>
     fixes: Vec<Fix>
+    landings: Vec<wasm.JitLanding>
     /// The slot each cache register holds, or `NO_SLOT`; see `Asm.load`.
     held: Vec<u32>
     /// Whether it differs from memory.
@@ -166,7 +167,7 @@ priv fn Asm.new() -> Asm {
     for _ in 0..GP_N + FP_N {
         used.push(0)
     }
-    Asm { words: [], fixes: [], held, dirty, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, form: .Short, pc: 0, block_end: 0 }
+    Asm { words: [], fixes: [], landings: [], held, dirty, used, clock: 0, consts: no_consts(), bounds: [], aliases: [], stack: NO_SLOT, busy, pinned: [], homes_at: [], home, pending: NO_ENTRY, pend_home: NO_ENTRY, uses: [], fuses: [], weight: 0, spills: 0, reads: no_reads(), trace: .Off, form: .Short, pc: 0, block_end: 0 }
 }
 
 priv fn Asm.here(a: Asm) -> u64 { a.words.len() }
@@ -675,6 +676,8 @@ priv struct CallSite {
 priv struct Lowered {
     words: Vec<u32>
     calls: Vec<CallSite>
+    /// `Landing` ops, at word offsets.
+    landings: Vec<wasm.JitLanding>
 }
 
 /// The functions native code may call: store addresses `first..first + n`.
@@ -806,7 +809,7 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
             return .None
         }
     }
-    .Some(Lowered { words: a.words.clone(), calls })
+    .Some(Lowered { words: a.words.clone(), calls, landings: a.landings.clone() })
 }
 
 priv fn position(xs: Vec<u32>, x: u32) -> Option<u64> {
@@ -986,6 +989,12 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .TailCallIndirect { ty, table, idx, base, n } => {
             a.indirect_target(pc, ty, table, idx, wasm.JIT_TAIL)
             a.tail_target(base, n)
+        }
+        .Throw { .. } | .ThrowRef(_) => a.exit(wasm.JIT_THROW, pc),
+        // Blood resumes here, the slots in memory.
+        .Landing => {
+            a.landings.push(wasm.JitLanding { pc, at: a.here() })
+            a.reload()
         }
         .TailCallRef { f, base, n } => {
             a.ref_target(pc, f, wasm.JIT_TAIL)
@@ -1652,6 +1661,7 @@ priv fn targets(code: [wasm.Op], f: wasm.JitFunc) -> Vec<bool> {
                     t[pc + 1 + k - f.entry] = true
                 }
             }
+            .Landing => t[pc - f.entry] = true,
             _ => {}
         }
     }
@@ -1779,6 +1789,9 @@ priv fn Asm.br_table(mut a: Asm, pc: u64, idx: u32, count: u32) {
 
 // Calls a function in this batch: pushes the return address on the shadow
 // stack and moves the frame to slot `base`; its `Return` pops back here.
+// The word before the return address never runs: it names this op, for the
+// unwinder.
+//   adr x30, ret; str x30, [x25], #8; add fp, base; b callee; .word pc; ret:
 priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.flush()
     a.spill()
@@ -1788,6 +1801,7 @@ priv fn Asm.call(mut a: Asm, func: u32, base: u32, mut calls: Vec<CallSite>) {
     a.frame_by(base, .Add)
     calls.push(CallSite { at: a.here(), callee: func })
     a.b_site()
+    a.put(a.pc.to_u32())
     a.adr_bind(ret)
     a.frame_by(base, .Sub)
     a.reload()
@@ -1935,6 +1949,7 @@ priv fn Asm.cbz_ahead(mut a: Asm, target: u32, base: u32) {
     a.push8(LINK, SHADOW)
     a.frame_by(base, .Add)
     a.br(target)
+    a.put(a.pc.to_u32())
     a.adr_bind(ret)
     a.frame_by(base, .Sub)
     let _ = a.patch(skip, .Imm19, a.here())

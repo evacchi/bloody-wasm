@@ -2,14 +2,9 @@ v2/data.json 2
 v2/elem.json 2
 v2/global.json 2
 core/binary-leb128.json 1
-core/imports.json 20
-core/instance.json 21
+core/instance.json 15
 core/table.json 11
 core/table_grow.json 43
-exceptions/tag.json 8
-exceptions/throw.json 3
-exceptions/throw_ref.json 6
-exceptions/try_table.json 47
 gc/array.json 46
 gc/array_copy.json 31
 gc/array_fill.json 14

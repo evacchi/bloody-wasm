@@ -23,6 +23,7 @@ pub enum Extern {
     Table(u32)
     Memory(u32)
     Global(u32)
+    Tag(u32)
 }
 
 /// Instantiation failed before running anything.
@@ -193,6 +194,43 @@ priv struct Program {
     code: Vec<Op>
     funcs: Vec<FuncInst>
     types: TypeTable
+    tags: Vec<Tag>
+    handlers: Vec<HandlerInst>
+    /// Functions with handlers, by `entry`.
+    tries: Vec<Tries>
+}
+
+/// An exception tag: its address is its identity.
+@derive(Copy)
+priv struct Tag {
+    ty: u32
+    /// Slots its payload takes.
+    n: u32
+}
+
+/// A handler, its op indices and tag store-wide.
+@derive(Copy)
+priv struct HandlerInst {
+    h: Handler
+    /// Native address of its landing, or 0 when interpreted.
+    native: u64
+}
+
+/// The function at ops `entry..end` has `n` handlers from `first` on.
+@derive(Copy)
+priv struct Tries {
+    entry: u64
+    end: u64
+    first: u64
+    n: u64
+}
+
+/// An exception: in flight, or kept for the references to it.
+priv struct Exn {
+    tag: u32
+    args: Vec<u64>
+    /// Its reference, or 0 if it has none yet.
+    id: u64
 }
 
 /// Mutable while code runs.
@@ -203,6 +241,11 @@ priv struct State {
     global_types: Vec<GlobalType>
     elems: Vec<Vec<u64>>
     datas: Vec<Vec<u8>>
+    /// The exception a run ended with, or is unwinding.
+    thrown: Exn
+    /// Exceptions with references: `exns[ref - 1]`. Kept until the store
+    /// goes, for want of a collector.
+    exns: Vec<Exn>
     /// Return addresses of native frames; see `Jit`.
     shadow: Vec<u64>
     /// Per memory, the `funcs` words `Jit.run` takes (`JIT_FUNC_WORDS`),
@@ -224,8 +267,8 @@ pub struct Store {
 
 pub fn Store.new() -> Store {
     Store {
-        p: Program { code: [], funcs: [], types: TypeTable.new() },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
+        p: Program { code: [], funcs: [], types: TypeTable.new(), tags: [], handlers: [], tries: [] },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], thrown: Exn { tag: 0, args: [], id: NULL_REF }, exns: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }
@@ -322,6 +365,7 @@ priv struct Reloc {
     tables: Vec<u32>
     mems: Vec<u32>
     globals: Vec<u32>
+    tags: Vec<u32>
     elems: Vec<u32>
     datas: Vec<u32>
     /// Store type id of each of the module's.
@@ -363,7 +407,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         fail link_error("unknown import")
     }
 
-    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], elems: [], datas: [], types: s.p.types.intern_all(c.types) }
+    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], tags: [], elems: [], datas: [], types: s.p.types.intern_all(c.types) }
 
     // Imports.
     for i in 0..imports.len() {
@@ -398,6 +442,13 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
                 }
                 r.globals.push(g)
             }
+            .Tag(t) => {
+                let .Tag(g) = x else { fail link_error(INCOMPATIBLE) }
+                if s.p.tags[g].ty != r.types[t] {
+                    fail link_error(INCOMPATIBLE)
+                }
+                r.tags.push(g)
+            }
         }
     }
 
@@ -409,6 +460,11 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
     for l in m.memories {
         r.mems.push(s.st.mems.len().to_u32())
         s.st.mems.push(Memory.new(l)?)
+    }
+    for t in m.tags {
+        let ft = c.types.func(t) ?? fail link_error(INCOMPATIBLE)
+        r.tags.push(s.p.tags.len().to_u32())
+        s.p.tags.push(Tag { ty: r.types[t], n: widths(ft.params) })
     }
     for g in m.globals {
         let v = s.eval(r, g.init)
@@ -435,6 +491,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
 
     // Code: copy each function's ops, patching indices.
     let mem = if r.mems.is_empty() { NO_MEMORY } else { r.mems[0] }
+    let first_handler = s.p.handlers.len()
     for i in 0..c.funcs.len() {
         let f = c.funcs[i]
         let entry = s.p.code.len()
@@ -442,6 +499,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         for op in f.code {
             s.p.code.push(relocate(op, r))
         }
+        add_handlers(mut s.p, f.handlers, entry, r.tags)
         let ft = c.types.func(f.ty) ?? fail link_error(INCOMPATIBLE)
         s.p.funcs.push(FuncInst {
             kind: .Wasm,
@@ -456,7 +514,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
             native: 0,
         })
     }
-    compile_native(mut s.p, first_func)
+    compile_native(mut s.p, first_func, first_handler)
 
     let exports: Map<str, Extern> = Map.new()
     for x in m.exports {
@@ -465,6 +523,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
             .Table => .Table(r.tables[x.index]),
             .Memory => .Memory(r.mems[x.index]),
             .Global => .Global(r.globals[x.index]),
+            .Tag => .Tag(r.tags[x.index]),
         }
         exports.insert(x.name.clone(), e)
     }
@@ -503,8 +562,23 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
     id
 }
 
-// Offers an instance's functions, `first..`, to the native backend.
-priv fn compile_native(mut p: Program, first: u32) needs { Jit } {
+// Adds the handlers of the function whose ops are `entry..`, the last so far.
+priv fn add_handlers(mut p: Program, hs: Vec<Handler>, entry: u64, tags: Vec<u32>) {
+    if hs.is_empty() {
+        return
+    }
+    p.tries.push(Tries { entry, end: p.code.len(), first: p.handlers.len(), n: hs.len() })
+    let b = entry.to_u32()
+    for h in hs {
+        let catches: Catches = if h.catches is .Tag(t) { .Tag(tags[t]) } else { .All }
+        let moved = Handler { start: b + h.start, end: b + h.end, target: b + h.target, catches, ..h }
+        p.handlers.push(HandlerInst { h: moved, native: 0 })
+    }
+}
+
+// Offers an instance's functions, `first..`, to the native backend, which
+// also places its handlers, `first_handler..`.
+priv fn compile_native(mut p: Program, first: u32, first_handler: u64) needs { Jit } {
     let fs: Vec<JitFunc> = []
     for i in first.to_u64()..p.funcs.len() {
         let fi = p.funcs[i]
@@ -515,17 +589,25 @@ priv fn compile_native(mut p: Program, first: u32) needs { Jit } {
         return
     }
 
-    let entries = Jit.compile(p.code, fs)
-    for k in 0..entries.len() {
-        p.funcs[first.to_u64() + k].native = entries[k]
+    let out = Jit.compile(p.code, fs)
+    for k in 0..out.entries.len() {
+        p.funcs[first.to_u64() + k].native = out.entries[k]
+    }
+
+    let at: Map<u64, u64> = Map.new()
+    for x in out.landings {
+        at.insert(x.pc, x.at)
+    }
+    for k in first_handler..p.handlers.len() {
+        p.handlers[k].native = at.lookup(p.handlers[k].h.target.to_u64()) ?? 0
     }
 }
 
 /// Shadow stack entries: one per native frame, plus one per native entry.
 const SHADOW_SIZE: u64 = 2 * MAX_FRAMES
 
-// Runs native function `fi`, serving its exits until it returns.
-priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst, at: Nest) needs { Host, Jit, Alloc } fails { Trap } {
+// Runs native function `fi`, serving its exits until it returns or throws.
+priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst, at: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
     reserve(mut slots, MAX_SLOTS)
     reserve(mut st.shadow, SHADOW_SIZE)
     let ctx: Vec<u64> = []
@@ -542,7 +624,7 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
     while true {
         let code = jit_run(mut st, mut slots, mem, funcs, from, how, mut ctx)
         if code == JIT_OK {
-            return
+            return .Returned
         }
         from = ctx[JIT_CTX_RESUME]
         how = .Resume
@@ -551,17 +633,23 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
         if code == JIT_STEP {
             // A shuffle's mask rides in the next two ops.
             let n: u64 = if p.code[pc] is .VShuffle { .. } { 3 } else { 1 }
-            interp(p, mut st, mut slots, pc, mem, pc + n, here)?
+            let _ = interp(p, mut st, mut slots, pc, mem, pc + n, here)?
         } else if code == JIT_CALL {
-            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, mem, p.code[pc], here)?
+            if call_out(p, mut st, mut slots, mem, p.code[pc], here)? is .Some(target) {
+                ctx[JIT_CTX_TARGET] = target
+                continue
+            }
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
+        } else if code == JIT_THROW {
+            raise(p, mut st, slots, here.fp, p.code[pc])?
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
         } else if code == JIT_TAIL {
             // The first frame's tail call to code it can't jump to ends this
             // run and starts the callee's: taking turns, the two never nest.
             if here.shadow == at.shadow + 1 && takes_over(p, st, mut slots, mem, p.code[pc], here.fp)? is .Some(f) {
                 let next = p.funcs[f]
                 if next.native == 0 {
-                    run(p, mut st, mut slots, f, at)?
-                    return
+                    return run(p, mut st, mut slots, f, at)?
                 }
                 ctx[JIT_CTX_FRAME] = at.fp
                 ctx[JIT_CTX_DEPTH] = at.depth
@@ -572,11 +660,49 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
                 funcs = jit_funcs_at(p, mut st, mem)
                 continue
             }
-            ctx[JIT_CTX_TARGET] = call_out(p, mut st, mut slots, mem, p.code[pc], here)?
+            if call_out(p, mut st, mut slots, mem, p.code[pc], here)? is .Some(target) {
+                ctx[JIT_CTX_TARGET] = target
+                continue
+            }
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
         } else {
             fail jit_trap(code)
         }
     }
+    .Returned
+}
+
+// Finds the handler for `st.thrown`, out of op `pc` in frame `here`, in the
+// run that started at `at`: that frame, then its callers. Every slot is in
+// memory: native code stores them before a call or an exit.
+//
+//   shadow: [ done | ret to f | ret to g ]     done ─▶ not caught in this run
+//                       │ Jit.call_at
+//                       ▼
+//              f's call op: its `base` gives f's frame, its pc f's handlers
+//
+// Returns where to resume, `ctx` set to match. Out of line: inlined, it slows
+// every host call by about 2%.
+@inline(never)
+priv fn native_catch(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, pc: u64, here: Nest, mut ctx: Vec<u64>) -> Option<u64> needs { Jit } {
+    let op = pc
+    let f = here
+    while true {
+        if handler_of(p, op, st.thrown.tag) is .Some(h) {
+            deliver(mut st, mut slots, f.fp, h.h)
+            ctx[JIT_CTX_FRAME] = f.fp
+            ctx[JIT_CTX_DEPTH] = f.depth
+            ctx[JIT_CTX_SHADOW] = f.shadow
+            return .Some(h.native)
+        }
+        if f.shadow == at.shadow + 1 {
+            return .None
+        }
+        let ret = f.shadow - 1
+        op = Jit.call_at(st.shadow[ret])
+        f = Nest { fp: f.fp - call_base(p.code[op]).to_u64(), depth: f.depth + 1, shadow: ret }
+    }
+    .None
 }
 
 // Enters native code; `k` is where `st.jit_funcs` keeps memory `mem`'s words.
@@ -646,24 +772,25 @@ priv fn takes_over(p: Program, st: State, mut slots: Vec<u64>, mem: u32, op: Op,
 }
 
 // Serves a call native code can't make itself. Returns the callee's native
-// entry when native code can call it directly, or 0 once it's done here.
-priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> u64 needs { Host, Jit, Alloc } fails { Trap } {
+// entry when native code can call it directly, 0 once it's done here, or
+// `.None` if it threw.
+priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> Option<u64> needs { Host, Jit, Alloc } fails { Trap } {
     let (f, base) = callee_of(p, st, slots, here.fp, op)?
     let callee = p.funcs[f]
     let at = Nest { fp: here.fp + base.to_u64(), ..here }
     if callee.kind == .Host {
         host_call(mut st, mut slots, callee, at.fp, mem)?
-        return 0
+        return .Some(0)
     }
     if callee.native != 0 && callee.mem == mem {
-        return callee.native
+        return .Some(callee.native)
     }
-    if callee.native != 0 {
+    let ended = if callee.native != 0 {
         native_call(p, mut st, mut slots, callee, at)?
-        return 0
+    } else {
+        run(p, mut st, mut slots, f.to_u32(), at)?
     }
-    run(p, mut st, mut slots, f.to_u32(), at)?
-    0
+    if ended == .Threw { .None } else { .Some(0) }
 }
 
 // Evaluates a validated constant expression. Only a v128 has a high half.
@@ -723,6 +850,7 @@ priv fn relocate(op: Op, r: Reloc) -> Op {
         .CallIndirect { ty, table, idx, base } => .CallIndirect { ty: r.types[ty], table: r.tables[table], idx, base },
         .TailCall { func, base, n } => .TailCall { func: r.funcs[func], base, n },
         .TailCallIndirect { ty, table, idx, base, n } => .TailCallIndirect { ty: r.types[ty], table: r.tables[table], idx, base, n },
+        .Throw { tag, base } => .Throw { tag: r.tags[tag], base },
         .GlobalGet { d, g } => .GlobalGet { d, g: r.globals[g] },
         .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },
         .GlobalGet2 { d, g } => .GlobalGet2 { d, g: r.globals[g] },

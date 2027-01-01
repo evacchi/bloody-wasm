@@ -175,6 +175,13 @@ uint64_t bw_jit_install(const uint32_t *words, size_t n) {
     return bw_jit_install_bytes((const uint8_t *)words, n * sizeof(uint32_t));
 }
 
+// The op index a call site stores in the 4 bytes before its return address.
+uint32_t bw_jit_call_at(uint64_t ret) {
+    uint32_t pc;
+    memcpy(&pc, (const uint8_t *)ret - sizeof(pc), sizeof(pc));
+    return pc;
+}
+
 // Runs native code from `at` and converts the context's frame and shadow
 // stack top between indices (Blood's view) and addresses (native code's).
 uint32_t bw_jit_run(uint64_t at, uint32_t start, uint64_t *slots, size_t n_slots,

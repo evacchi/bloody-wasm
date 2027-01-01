@@ -11,7 +11,7 @@ priv fn caller(n: u64, callee: u32) -> Option<Lowered> {
     for _ in 1..n {
         words.push(NOP)
     }
-    .Some(Lowered { words, calls: [CallSite { at: 0, callee }] })
+    .Some(Lowered { words, calls: [CallSite { at: 0, callee }], landings: [] })
 }
 
 priv fn leaf(n: u64) -> Option<Lowered> {
@@ -19,7 +19,7 @@ priv fn leaf(n: u64) -> Option<Lowered> {
     for _ in 0..n {
         words.push(NOP)
     }
-    .Some(Lowered { words, calls: [] })
+    .Some(Lowered { words, calls: [], landings: [] })
 }
 
 priv fn sext(v: u64, bits: u64) -> i64 {

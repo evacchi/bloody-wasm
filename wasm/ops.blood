@@ -83,6 +83,14 @@ pub enum Op {
     TailCallIndirect { ty: u32, table: u32, idx: u32, base: u32, n: u32 }
     TailCallRef { f: u32, base: u32, n: u32 }
 
+    // Exceptions.
+    /// Throws tag `tag` with the payload at slot `base`.
+    Throw { tag: u32, base: u32 }
+    /// Throws the exception a slot refers to.
+    ThrowRef(u32)
+    /// Where a catch clause resumes: no fallthrough, only the unwinder gets here.
+    Landing
+
     // Slots.
     Const { d: u32, v: u64 }
     Copy(Un)

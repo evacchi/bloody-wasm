@@ -20,6 +20,33 @@ pub struct Func {
     pub locals: u32
     /// Slots the frame needs, operand stack included.
     pub frame: u32
+    /// `try_table` clauses, inner blocks' first.
+    pub handlers: Vec<Handler>
+}
+
+/// A catch clause: an exception out of ops `start..end` resumes at
+/// `target`, its payload, then its reference, in slots from `d` on.
+@derive(Copy)
+pub struct Handler {
+    pub start: u32
+    pub end: u32
+    pub target: u32
+    pub d: u32
+    pub catches: Catches
+    pub gives: CatchRef
+}
+
+@derive(Copy, Eq)
+pub enum Catches {
+    Tag(u32)
+    All
+}
+
+/// Whether a clause delivers the exception's reference too.
+@derive(Copy, Eq)
+pub enum CatchRef {
+    NoRef
+    Ref
 }
 
 /// A validated module and its lowered functions (defined ones only, in order).
@@ -42,6 +69,8 @@ pub struct Env {
     pub tables: Vec<TableType>
     pub mems: Vec<Limits>
     pub globals: Vec<GlobalType>
+    /// Type id of every tag.
+    pub tags: Vec<u32>
     pub elems: Vec<ValType>
     pub data_count: Option<u32>
     /// Functions a `ref.func` in a body may name.
@@ -159,10 +188,14 @@ priv fn rename_types(mut m: Module, ids: Vec<u32>) fails { ValidateError } {
             .Table(t) => .Table(TableType { elem: resolve_val(ids, t.elem)?, ..t }),
             .Global(g) => .Global(GlobalType { val: resolve_val(ids, g.val)?, ..g }),
             .Memory(l) => .Memory(l),
+            .Tag(t) => .Tag(type_id(ids, t)?),
         }
     }
     for i in 0..m.funcs.len() {
         m.funcs[i] = type_id(ids, m.funcs[i])?
+    }
+    for i in 0..m.tags.len() {
+        m.tags[i] = type_id(ids, m.tags[i])?
     }
     for i in 0..m.tables.len() {
         m.tables[i].ty.elem = resolve_val(ids, m.tables[i].ty.elem)?
@@ -185,6 +218,7 @@ priv fn environment(m: Module, move types: TypeTable, move type_ids: Vec<u32>) -
         tables: [],
         mems: [],
         globals: [],
+        tags: [],
         elems: [],
         data_count: m.data_count,
         refs: Set.new(),
@@ -199,12 +233,20 @@ priv fn environment(m: Module, move types: TypeTable, move type_ids: Vec<u32>) -
             .Table(t) => env.tables.push(t),
             .Memory(l) => env.mems.push(l),
             .Global(g) => env.globals.push(g),
+            .Tag(t) => {
+                check_tag_type(env, t)?
+                env.tags.push(t)
+            }
         }
     }
 
     for t in m.funcs {
         check_func_type(env, t)?
         env.funcs.push(t)
+    }
+    for t in m.tags {
+        check_tag_type(env, t)?
+        env.tags.push(t)
     }
     for t in m.tables {
         env.tables.push(t.ty)
@@ -252,6 +294,13 @@ priv fn declare_refs(mut env: Env, expr: Vec<ConstInstr>) {
 priv fn check_func_type(env: Env, t: u32) fails { ValidateError } {
     if env.types.func(t).is_none() {
         fail invalid("type mismatch")
+    }
+}
+
+priv fn check_tag_type(env: Env, t: u32) fails { ValidateError } {
+    let ft = env.types.func(t) ?? fail invalid("type mismatch")
+    if !ft.results.is_empty() {
+        fail invalid("non-empty tag result type")
     }
 }
 
@@ -353,6 +402,7 @@ priv fn check_exports(m: Module, env: Env) fails { ValidateError } {
             .Table => env.tables.len(),
             .Memory => env.mems.len(),
             .Global => env.globals.len(),
+            .Tag => env.tags.len(),
         }
         if x.index.to_u64() >= count {
             fail invalid("unknown ${x.kind}")

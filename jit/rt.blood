@@ -6,5 +6,7 @@ extern service Rt {
     fn arch() -> u32 = "bw_jit_arch"
     fn install(words: [u32]) -> u64 = "bw_jit_install"
     fn install_bytes(code: [u8]) -> u64 = "bw_jit_install_bytes"
+    /// The word before a return address: see `Asm.call`.
+    fn call_at(ret: u64) -> u32 = "bw_jit_call_at"
     fn run(at: u64, start: u32, mut slots: [u64], mut mem: [u8], @ptr mut globals: [u64], mut shadow: [u64], table: [u64], @ptr funcs: [u64], @ptr mut ctx: [u64]) -> u32 = "bw_jit_run"
 }

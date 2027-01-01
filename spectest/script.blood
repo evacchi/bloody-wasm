@@ -210,6 +210,17 @@ priv fn run_command(mut s: Script, c: std.json.Cursor) needs { wasm.Alloc, std.s
         return
     }
 
+    if kind == "assert_exception" {
+        let why = try { let _ = s.act(action)?; "" } catch {
+            wasm.Trap { why } => why,
+            e => fail e,
+        }
+        if why != wasm.TRAP_EXCEPTION {
+            fail mismatch("want an exception, got: '$why'")
+        }
+        return
+    }
+
     if kind == "assert_trap" || kind == "assert_exhaustion" {
         let want = c.str_or("text", "")?
         let why = try { let _ = s.act(action)?; "" } catch {

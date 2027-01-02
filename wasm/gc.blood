@@ -186,8 +186,10 @@ priv fn put_cell(mut s: Vec<u64>, fp: u64, i: u32, c: Cell, v: V128) {
 
 /// A new array of `n` zeroed elements.
 priv fn new_array(p: Program, mut st: State, live: [u64], ty: u32, n: u64) -> u64 needs { Alloc } fails { Trap } {
-    new_object(p, mut st, live, ty, n, HEADER + n * cell_size(elem_of(p, ty)))?
+    new_object(p, mut st, live, ty, n, array_size(p, ty, n))?
 }
+
+priv fn array_size(p: Program, ty: u32, n: u64) -> u64 { HEADER + n * cell_size(elem_of(p, ty)) }
 
 priv fn elem_of(p: Program, ty: u32) -> Cell { p.layouts[ty].fields[0].cell }
 
@@ -304,17 +306,37 @@ priv fn i31_at(s: Vec<u64>, fp: u64, a: u32) -> u64 fails { Trap } {
 // callers' frames, then locals and the operand stack up to there.
 priv fn live_slots(s: Vec<u64>, fp: u64, top: u32) -> [u64] { s.view_of()[0..fp + top.to_u64()] }
 
+// Where the slots of a struct's fields end, if they start at `base`.
+priv fn fields_end(lay: Layout, base: u32) -> u32 {
+    let end = base
+    for f in lay.fields {
+        end += cell_slots(f.cell)
+    }
+    end
+}
+
+/// Makes the heap's chunk fit what `op`, in native code's frame at `fp`,
+/// allocates.
+@inline(never)
+priv fn make_room(p: Program, mut st: State, s: Vec<u64>, fp: u64, op: Op) needs { Alloc } fails { Trap } {
+    let (end, size) = match op {
+        .StructNew { ty, base } => (fields_end(p.layouts[ty], base), p.layouts[ty].size),
+        .StructNewDefault { ty, d } => (d, p.layouts[ty].size),
+        .ArrayNew { ty, n, .. } => (n + 1, array_size(p, ty, g32(s, fp, n))),
+        .ArrayNewDefault { ty, d } => (d, array_size(p, ty, g32(s, fp, d))),
+        .ArrayNewFixed { ty, base, n } => (base + n * cell_slots(elem_of(p, ty)), array_size(p, ty, n.to_u64())),
+        _ => fail trap(TRAP_UNREACHABLE),
+    }
+    let _ = room_for(p, mut st, live_slots(s, fp, end), size)?
+}
+
 /// Runs op `op`, one of this file's, in the frame at `fp`.
 priv fn gc_op(p: Program, mut st: State, mut s: Vec<u64>, fp: u64, op: Op) needs { Alloc } fails { Trap } {
     match op {
         // Structs.
         .StructNew { ty, base } => {
             let lay = p.layouts[ty]
-            let end = base
-            for f in lay.fields {
-                end += cell_slots(f.cell)
-            }
-            let r = new_object(p, mut st, live_slots(s, fp, end), ty, 0, lay.size)?
+            let r = new_object(p, mut st, live_slots(s, fp, fields_end(lay, base)), ty, 0, lay.size)?
             let slot = base
             for f in lay.fields {
                 store_cell(mut st.heap, r + f.at.to_u64(), f.cell, get_cell(s, fp, slot, f.cell))

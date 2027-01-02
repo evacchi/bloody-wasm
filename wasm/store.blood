@@ -252,6 +252,8 @@ priv struct State {
     /// built when first needed for `jit_funcs_n` functions.
     jit_funcs: Vec<Vec<u64>>
     jit_funcs_n: u64
+    /// The `types` words it takes, built when there are more types.
+    jit_types: Vec<u64>
     /// Reused by every host call, which would otherwise allocate its
     /// results and, without a memory, an empty one: half its cost.
     host_out: Vec<u64>
@@ -268,7 +270,7 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: TypeTable.new(), layouts: [], tags: [], handlers: [], tries: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, shadow: [], jit_funcs: [], jit_funcs_n: 0, jit_types: [], host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }
@@ -598,7 +600,7 @@ priv fn compile_native(mut p: Program, first: u32, first_handler: u64) needs { J
         return
     }
 
-    let out = Jit.compile(p.code, fs)
+    let out = Jit.compile(p.code, fs, jit_layouts(p))
     for k in 0..out.entries.len() {
         p.funcs[first.to_u64() + k].native = out.entries[k]
     }
@@ -631,7 +633,7 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
     // `p` can't change while this runs: the words hold for every resume.
     let funcs = jit_funcs_at(p, mut st, mem)
     while true {
-        let code = jit_run(mut st, mut slots, mem, funcs, from, how, mut ctx)
+        let code = jit_run(p, mut st, mut slots, mem, funcs, from, how, mut ctx)
         if code == JIT_OK {
             return .Returned
         }
@@ -674,6 +676,8 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
                 continue
             }
             from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
+        } else if code == JIT_REFILL {
+            make_room(p, mut st, slots, here.fp, p.code[pc])?
         } else {
             fail jit_trap(code)
         }
@@ -714,8 +718,24 @@ priv fn native_catch(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, p
     .None
 }
 
+// Runs native code, lending it the heap's chunk. Most programs have no
+// objects, and this runs at every resume: they skip it.
+priv fn jit_run(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
+    if st.heap.len == 0 {
+        return jit_enter(mut st, mut slots, mem, k, from, how, mut ctx)
+    }
+
+    jit_types_for(p, mut st)
+    Jit.set_heap(mut st.heap.s.bytes, st.jit_types, mut ctx)
+    ctx[JIT_CTX_TOP] = st.heap.top
+    ctx[JIT_CTX_TOP_MAX] = st.heap.limit
+    let code = jit_enter(mut st, mut slots, mem, k, from, how, mut ctx)
+    st.heap.top = ctx[JIT_CTX_TOP]
+    code
+}
+
 // Enters native code; `k` is where `st.jit_funcs` keeps memory `mem`'s words.
-priv fn jit_run(mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
+priv fn jit_enter(mut st: State, mut slots: Vec<u64>, mem: u32, k: u64, from: u64, how: JitEntry, mut ctx: Vec<u64>) -> u32 needs { Jit } {
     // One call per case: this runs at every resume.
     let has_table = st.tables.len() > JIT_TABLE.to_u64()
     if mem != NO_MEMORY && has_table {
@@ -762,6 +782,45 @@ priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
         w.push(if direct { f.native } else { 0 })
     }
     w
+}
+
+// The `types` words: each type's parent, or its kind.
+priv fn jit_types_for(p: Program, mut st: State) {
+    let n = JIT_TYPE_FIRST + p.layouts.len()
+    if st.jit_types.len() == n {
+        return
+    }
+    let w: Vec<u64> = [0, 0, 0]
+    let ts = types_of(p.types)
+    for id in 0..p.layouts.len().to_u32() {
+        w.push(match parent_of(ts, id) {
+            .Some(up) => JIT_TYPE_FIRST + up.to_u64(),
+            .None => match ts[id].comp {
+                .Func(_) => 0,
+                .Struct(_) => JIT_TYPE_STRUCT,
+                .Array(_) => JIT_TYPE_ARRAY,
+            },
+        })
+    }
+    st.jit_types = w
+}
+
+priv fn jit_layouts(p: Program) -> Vec<JitLayout> {
+    let all: Vec<JitLayout> = []
+    let ts = types_of(p.types)
+    for id in 0..p.layouts.len() {
+        let kind: JitKind = match ts[id].comp {
+            .Func(_) => .Func,
+            .Struct(_) => .Struct,
+            .Array(_) => .Array,
+        }
+        let fields: Vec<JitField> = []
+        for f in p.layouts[id].fields {
+            fields.push(JitField { at: f.at, cell: f.cell })
+        }
+        all.push(JitLayout { kind, size: p.layouts[id].size, fields })
+    }
+    all
 }
 
 // The Wasm function a tail call in the frame at `fp` names, if native code

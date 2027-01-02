@@ -119,6 +119,15 @@ pub fn Store.release(mut s: Store, r: u64) {
 /// A zeroed object of `size` bytes, header included. `live` are the slots
 /// that may hold references: others don't survive this.
 priv fn new_object(p: Program, mut st: State, live: [u64], ty: u32, length: u64, size: u64) -> u64 needs { Alloc } fails { Trap } {
+    let n = room_for(p, mut st, live, size)?
+    let r = st.heap.top
+    st.heap.top += n
+    put_header(mut st.heap, r, ty, length)
+    r
+}
+
+// Makes the chunk fit an object of `size` bytes; returns what it takes.
+priv fn room_for(p: Program, mut st: State, live: [u64], size: u64) -> u64 needs { Alloc } fails { Trap } {
     if size > HEAP_MAX {
         fail trap(TRAP_OUT_OF_MEMORY)
     }
@@ -126,11 +135,7 @@ priv fn new_object(p: Program, mut st: State, live: [u64], ty: u32, length: u64,
     if n > st.heap.limit - st.heap.top {
         refill(p, mut st, live, n)?
     }
-
-    let r = st.heap.top
-    st.heap.top += n
-    put_header(mut st.heap, r, ty, length)
-    r
+    n
 }
 
 priv fn put_header(mut h: Heap, r: u64, ty: u32, length: u64) needs { Alloc } {

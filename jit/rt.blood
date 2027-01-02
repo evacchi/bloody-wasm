@@ -9,4 +9,6 @@ extern service Rt {
     /// The word before a return address: see `Asm.call`.
     fn call_at(ret: u64) -> u32 = "bw_jit_call_at"
     fn run(at: u64, start: u32, mut slots: [u64], mut mem: [u8], @ptr mut globals: [u64], mut shadow: [u64], table: [u64], @ptr funcs: [u64], @ptr mut ctx: [u64]) -> u32 = "bw_jit_run"
+    /// Points `ctx` at the object heap and its types, for the next `run`.
+    fn set_heap(@ptr mut heap: [u8], @ptr types: [u64], @ptr mut ctx: [u64]) = "bw_jit_set_heap"
 }

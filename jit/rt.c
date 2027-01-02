@@ -26,7 +26,8 @@
 
 // Context layout, in u64s; must match wasm.JIT_CTX_*.
 enum { CTX_FRAME = 0, CTX_MEM = 1, CTX_MEM_LEN = 2, CTX_GLOBALS = 3, CTX_LIMIT = 4,
-       CTX_DEPTH = 5, CTX_SHADOW = 6, CTX_TABLE = 10, CTX_TABLE_LEN = 11, CTX_FUNCS = 12 };
+       CTX_DEPTH = 5, CTX_SHADOW = 6, CTX_TABLE = 10, CTX_TABLE_LEN = 11, CTX_FUNCS = 12,
+       CTX_HEAP = 13, CTX_TYPES = 14 };
 
 #ifdef __APPLE__
 #define SYM(x) "_" #x
@@ -180,6 +181,12 @@ uint32_t bw_jit_call_at(uint64_t ret) {
     uint32_t pc;
     memcpy(&pc, (const uint8_t *)ret - sizeof(pc), sizeof(pc));
     return pc;
+}
+
+// Points the context at the object heap and its types.
+void bw_jit_set_heap(uint8_t *heap, const uint64_t *types, uint64_t *ctx) {
+    ctx[CTX_HEAP] = (uint64_t)heap;
+    ctx[CTX_TYPES] = (uint64_t)types;
 }
 
 // Runs native code from `at` and converts the context's frame and shadow

@@ -9,7 +9,8 @@ namespace wasm
 //                          └──── resume ◀────────┼─ JIT_STEP: interpret one op
 //                                                ├─ JIT_CALL: a call native code can't make
 //                                                ├─ JIT_TAIL: the same, a tail call
-//                                                └─ JIT_THROW: a throw op
+//                                                ├─ JIT_THROW: a throw op
+//                                                └─ JIT_REFILL: the heap's chunk is full
 //
 // Native code keeps its return addresses in `shadow`, a stack Blood owns,
 // so it can pause at an exit and resume where it left off.
@@ -51,6 +52,15 @@ pub const JIT_TAIL: u32 = 9
 /// Throw op `JIT_CTX_PC`'s exception; resumes at a handler's landing, if any.
 pub const JIT_THROW: u32 = 10
 
+/// Allocation op `JIT_CTX_PC` doesn't fit the heap's chunk: get one it fits,
+/// then resume, and it tries again.
+pub const JIT_REFILL: u32 = 11
+pub const JIT_NULL_STRUCT: u32 = 12
+pub const JIT_NULL_ARRAY: u32 = 13
+pub const JIT_NULL_I31: u32 = 14
+pub const JIT_ARRAY: u32 = 15
+pub const JIT_CAST: u32 = 16
+
 // The context `Jit.run` reads and updates, one u64 each.
 /// Frame pointer, as a slot index.
 pub const JIT_CTX_FRAME: u64 = 0
@@ -68,7 +78,14 @@ pub const JIT_CTX_TARGET: u64 = 9
 pub const JIT_CTX_TABLE: u64 = 10
 pub const JIT_CTX_TABLE_LEN: u64 = 11
 pub const JIT_CTX_FUNCS: u64 = 12
-pub const JIT_CTX_SIZE: u64 = 13
+/// The object heap and the `types` words: see `Jit.set_heap`.
+pub const JIT_CTX_HEAP: u64 = 13
+pub const JIT_CTX_TYPES: u64 = 14
+/// The heap's chunk, as offsets in it: native code allocates by moving
+/// the top, up to the limit. Both 0 while there are no objects.
+pub const JIT_CTX_TOP: u64 = 15
+pub const JIT_CTX_TOP_MAX: u64 = 16
+pub const JIT_CTX_SIZE: u64 = 17
 
 // call_indirect without an exit: native code reads `JIT_TABLE` and the
 // `funcs` words `Jit.run` takes; anything else, a trap included, exits.
@@ -82,6 +99,59 @@ pub const JIT_CTX_SIZE: u64 = 13
 pub const JIT_TABLE: u32 = 0
 pub const JIT_FUNC_WORDS: u64 = 2
 pub const JIT_NO_TYPE: u64 = 0xffff_ffff_ffff_ffff
+
+// Casts without an exit: the `types` words link each type to its parent,
+// and a root to what kind of type it is.
+//
+//   types[JIT_TYPE_FIRST + id]  ─▶  JIT_TYPE_FIRST + its parent's id ─▶ ...
+//                               ─▶  JIT_TYPE_STRUCT or JIT_TYPE_ARRAY ─▶ 0
+//
+// `ref.test $t` walks from the object's type until it meets `$t`, or 0.
+
+pub const JIT_TYPE_STRUCT: u64 = 1
+pub const JIT_TYPE_ARRAY: u64 = 2
+pub const JIT_TYPE_FIRST: u64 = 3
+
+// An object, as native code makes and reads it:
+//
+//   [ type id: u32 | array length: u32 ][ fields or elements ]
+//
+// It starts zeroed and takes a multiple of `JIT_OBJECT_ALIGN` bytes.
+
+pub const JIT_LENGTH_AT: u32 = 4
+pub const JIT_ELEMS_AT: u32 = 8
+pub const JIT_OBJECT_ALIGN: u64 = OBJECT_ALIGN
+
+// A reference: 0 is null; the low bits tell the others apart.
+//
+//   x1  an i31, shifted left by 1   00  an object, at that offset in the heap
+//                                   10  a host value
+
+pub const JIT_TAG_BITS: u32 = 2
+pub const JIT_HOST_TAG: u32 = 2
+
+/// The objects of a type; no fields for a function type.
+pub struct JitLayout {
+    pub kind: JitKind
+    /// Bytes before the elements: of a struct, all.
+    pub size: u64
+    /// A struct's fields, or an array's first element.
+    pub fields: Vec<JitField>
+}
+
+@derive(Copy, Eq)
+pub enum JitKind {
+    Func
+    Struct
+    Array
+}
+
+@derive(Copy)
+pub struct JitField {
+    /// Offset from the object's start.
+    pub at: u32
+    pub cell: Cell
+}
 
 /// What a backend compiled.
 pub struct JitCode {
@@ -98,10 +168,13 @@ pub struct JitLanding {
 }
 
 pub service Jit default Jit.None {
-    /// Compiles what it can of one instance's functions.
-    fn compile(code: [Op], funcs: [JitFunc]) -> JitCode
+    /// Compiles what it can of one instance's functions. `layouts` is by type id.
+    fn compile(code: [Op], funcs: [JitFunc], layouts: [JitLayout]) -> JitCode
     /// The call op that pushed return address `ret` on `shadow`.
     fn call_at(ret: u64) -> u64
+    /// Points `ctx` at the object heap and the `types` words. Needed before a
+    /// `run` once there are objects, as either may have moved.
+    fn set_heap(mut heap: [u8], types: [u64], mut ctx: [u64])
     /// Runs native code from `at`: a function entry, or `JIT_CTX_RESUME` after an exit.
     /// Frames may use slots up to the end of `slots`. `table` is `JIT_TABLE`'s references, `funcs` the words its calls read. Returns a `JIT_*` code.
     fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32
@@ -109,8 +182,9 @@ pub service Jit default Jit.None {
 
 /// No backend: everything is interpreted.
 pub layer Jit.None: Jit {
-    fn compile(code: [Op], funcs: [JitFunc]) -> JitCode { JitCode { entries: [], landings: [] } }
+    fn compile(code: [Op], funcs: [JitFunc], layouts: [JitLayout]) -> JitCode { JitCode { entries: [], landings: [] } }
     fn call_at(ret: u64) -> u64 { 0 }
+    fn set_heap(mut heap: [u8], types: [u64], mut ctx: [u64]) {}
     fn run(at: u64, how: JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 { JIT_UNREACHABLE }
 }
 
@@ -121,6 +195,11 @@ priv fn jit_trap(code: u32) -> Trap {
         JIT_OVERFLOW => trap(TRAP_OVERFLOW),
         JIT_CONVERSION => trap(TRAP_INVALID_CONVERSION),
         JIT_MEMORY => trap(TRAP_MEMORY),
+        JIT_NULL_STRUCT => trap(TRAP_NULL_STRUCT),
+        JIT_NULL_ARRAY => trap(TRAP_NULL_ARRAY),
+        JIT_NULL_I31 => trap(TRAP_NULL_I31),
+        JIT_ARRAY => trap(TRAP_ARRAY),
+        JIT_CAST => trap(TRAP_CAST),
         _ => trap(TRAP_STACK),
     }
 }

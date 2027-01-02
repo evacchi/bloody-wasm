@@ -473,7 +473,7 @@ priv struct XLowered {
 }
 
 /// Lowers every function and installs them; returns their entries, 0 for none.
-priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode needs { Rt } {
+priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc], lay: [wasm.JitLayout]) -> wasm.JitCode needs { Rt } {
     let batch = Batch { first: funcs[0].addr, n: funcs.len().to_u32() }
     let native: Vec<bool> = []
     for _ in funcs {
@@ -481,7 +481,7 @@ priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode need
     }
     let low: Vec<XLowered> = []
     for f in funcs {
-        low.push(lower_x64(code, f, batch, native))
+        low.push(lower_x64(code, f, batch, native, lay))
     }
 
     // Back to back; calls are rel32, so every function is in reach.
@@ -515,17 +515,17 @@ priv fn compile_x64(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode need
 }
 
 // As on arm64: a dry run, then the real run.
-priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> XLowered {
-    let dry = xdry_run(code, f, batch, native)
+priv fn lower_x64(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout]) -> XLowered {
+    let dry = xdry_run(code, f, batch, native, lay)
     let a = X64.new()
     a.set_homes(xpick_homes(dry, code, f))
     a.reads = dry.reads
     reads_rewind(mut a.reads)
-    xlower_in(code, f, batch, native, mut a)
+    xlower_in(code, f, batch, native, lay, mut a)
 }
 
 // Lowers `f` with `a`'s homes; counts uses if `a.uses` is sized.
-priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], mut a: X64) -> XLowered {
+priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout], mut a: X64) -> XLowered {
     let calls: Vec<CallSite> = []
 
     // Prologue: count the call, check the frame fits, zero the locals.
@@ -555,7 +555,7 @@ priv fn xlower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]
         let at = a.here()
         a.unpin()
         a.weight = weight_of(depth[pc - f.entry])
-        let n = a.op(code, pc, batch, native, mut calls)
+        let n = a.op(code, pc, batch, native, lay, mut calls)
         for _ in 0..n {
             op_at.push(at)
         }
@@ -609,7 +609,7 @@ priv enum FCmp {
 
 /// Emits op `code[pc]`; returns how many ops it covered.
 /// Ops this backend lacks exit to the interpreter for one step.
-priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], mut calls: Vec<CallSite>) -> u64 {
+priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], lay: [wasm.JitLayout], mut calls: Vec<CallSite>) -> u64 {
     match code[pc] {
         // Control.
         .Unreachable => a.jmp(.Trap(wasm.JIT_UNREACHABLE)),
@@ -890,6 +890,47 @@ priv fn X64.op(mut a: X64, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .I64TruncF32U(x) => a.to_int(.X, .W, x, F32_I64_U, .Unsigned, .Trap),
         .I64TruncF64S(x) => a.to_int(.X, .X, x, F64_I64_S, .Signed, .Trap),
         .I64TruncF64U(x) => a.to_int(.X, .X, x, F64_I64_U, .Unsigned, .Trap),
+
+        // Structs, arrays and casts; what's missing exits.
+        .StructNew { ty, base } => a.struct_new(pc, ty, lay[ty], base),
+        .StructNewDefault { ty, d } => {
+            a.bump(pc, .Fixed(lay[ty].size))
+            a.header(ty, 0)
+            a.store_reg(XT2, d)
+        }
+        .StructGet { d, a: x, at, cell } => {
+            a.object(x, wasm.JIT_NULL_STRUCT)
+            a.get_cell(d, at, cell)
+        }
+        .StructSet { a: x, v, at, cell } => {
+            a.object(x, wasm.JIT_NULL_STRUCT)
+            a.set_cell(at, v, cell)
+        }
+        .ArrayNew { ty, base, n } => a.array_new(pc, ty, lay[ty].fields[0].cell, base, n),
+        .ArrayNewDefault { ty, d } => {
+            a.bump(pc, .Elems { n: d, cell: lay[ty].fields[0].cell })
+            a.header(ty, 0)
+            a.set_length(d)
+            a.store_reg(XT2, d)
+        }
+        .ArrayNewFixed { ty, base, n } => a.array_fixed(pc, ty, lay[ty].fields[0].cell, base, n),
+        .ArrayGet { d, a: x, i, cell } => {
+            a.element(x, i, cell)
+            a.get_cell(d, wasm.JIT_ELEMS_AT, cell)
+        }
+        .ArraySet { a: x, i, v, cell } => {
+            a.element(x, i, cell)
+            a.set_cell(wasm.JIT_ELEMS_AT, v, cell)
+        }
+        .ArrayLen(x) => {
+            a.object(x.a, wasm.JIT_NULL_ARRAY)
+            a.get_cell(x.d, wasm.JIT_LENGTH_AT, .W32)
+        }
+        .RefI31(x) => a.ref_i31(x),
+        .I31GetS(x) => a.i31_get(x, .Signed),
+        .I31GetU(x) => a.i31_get(x, .Unsigned),
+        .RefTest { d, a: x, null, heap } => a.ref_test(pc, d, x, null, heap, lay),
+        .RefCast { a: x, null, heap } => a.ref_cast(pc, x, null, heap, lay),
 
         _ => a.step(pc),
     }
@@ -1182,6 +1223,11 @@ priv fn X64.flush(mut a: X64) {
             a.dirty[i] = false
         }
     }
+    a.store_consts()
+    consts_clean(mut a.consts)
+}
+
+priv fn X64.store_consts(mut a: X64) {
     for k in a.consts.list {
         if !k.dirty {
             continue
@@ -1193,7 +1239,6 @@ priv fn X64.flush(mut a: X64) {
             a.store(.X, XFRAME, slot_at(k.slot), XLINK)
         }
     }
-    consts_clean(mut a.consts)
 }
 
 // The frame dies at a return, but for its results below `n`: what the
@@ -1517,6 +1562,10 @@ priv fn X64.exit(mut a: X64, code: u32, pc: u64) {
     a.flush()
     a.spill()
     a.forget()
+    a.leave(code, pc)
+}
+
+priv fn X64.leave(mut a: X64, code: u32, pc: u64) {
     a.mov_imm(XT0, pc)
     a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_PC), XT0)
     let resume = a.lea_ahead(XLINK)
@@ -1546,14 +1595,14 @@ priv fn xpick_homes(dry: X64, code: [wasm.Op], f: wasm.JitFunc) -> Vec<Home> {
     best_homes(dry.uses, dry.fuses, dry.spills, XG_HOMES, XF_HOMES)
 }
 
-priv fn xdry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> X64 {
+priv fn xdry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout]) -> X64 {
     let a = X64.new()
     for _ in 0..f.locals {
         a.uses.push(0)
         a.fuses.push(0)
     }
     a.trace = .Record
-    let _ = xlower_in(code, f, batch, native, mut a)
+    let _ = xlower_in(code, f, batch, native, lay, mut a)
     a
 }
 
@@ -4071,4 +4120,335 @@ priv fn X64.vstore(mut a: X64, x: wasm.St) {
     a.vsrc(x.v, XQ0)
     let o = a.ea(x.a, x.off, V128_BYTES)
     a.rx(PF3, .W, MOVDQU_STORE, XQ0, XMEM, XT0, o, .IfNeeded)
+}
+
+// ── Objects ─────────────────────────────────────────────────────────────
+//
+// As on arm64. Templates keep an object's address in rax; a new one's
+// reference in rdx.
+
+/// rax = the address of the object slot `r` names, or trap `null`.
+priv fn X64.object(mut a: X64, r: u32, null: u32) {
+    let ra = a.src(r, XT0)
+    a.test(.X, ra, ra)
+    a.jcc(CC_E, .Trap(null))
+    a.mov(.X, XT0, ra)
+    a.add_ctx(XT0, wasm.JIT_CTX_HEAP)
+}
+
+// r += context word `i`.
+priv fn X64.add_ctx(mut a: X64, r: u32, i: u64) { a.rm(NO_PRE, .X, ADD_LOAD, r, XCTX, ctx_at(i), .IfNeeded) }
+
+/// add r, [m] and cmp r32, [m]
+const ADD_LOAD: u32 = 0x03
+const CMP_LOAD: u32 = 0x3b
+/// movq [m], xmm
+const MOVQ_STORE: u32 = 0x0fd6
+
+/// rax = the address of element `i` of array `r`, less `wasm.JIT_ELEMS_AT`.
+//   cmp i, [rax + 4]; jae trap; mov ecx, i; shl rcx, shift; add rax, rcx
+priv fn X64.element(mut a: X64, r: u32, i: u32, c: wasm.Cell) {
+    a.object(r, wasm.JIT_NULL_ARRAY)
+    let ri = a.src(i, XT1)
+    a.rm(NO_PRE, .W, CMP_LOAD, ri, XT0, wasm.JIT_LENGTH_AT.to_i64(), .IfNeeded)
+    a.jcc(CC_AE, .Trap(wasm.JIT_ARRAY))
+    a.mov(.W, XT1, ri)
+    a.shift_imm(SH_SHL, .X, XT1, cell_shift(c))
+    a.alu(ALU_ADD, .X, XT0, XT1)
+}
+
+/// Slot `d` = the cell at rax + `at`.
+priv fn X64.get_cell(mut a: X64, d: u32, at: u32, c: wasm.Cell) {
+    let o = at.to_i64()
+    if c == .V128 {
+        a.rm(PF3, .W, MOVQ_XMM, a.fdst(d, .X), XT0, o, .IfNeeded)
+        a.settle()
+        a.rm(PF3, .W, MOVQ_XMM, a.fdst(d + 1, .X), XT0, o + 8, .IfNeeded)
+        return
+    }
+    let rd = a.dst(d)
+    match c {
+        .I8S => a.rm(NO_PRE, .W, 0x0fbe, rd, XT0, o, .IfNeeded),
+        .I8U => a.rm(NO_PRE, .W, 0x0fb6, rd, XT0, o, .IfNeeded),
+        .I16S => a.rm(NO_PRE, .W, 0x0fbf, rd, XT0, o, .IfNeeded),
+        .I16U => a.rm(NO_PRE, .W, 0x0fb7, rd, XT0, o, .IfNeeded),
+        .W32 => a.load(.W, rd, XT0, o),
+        _ => a.load(.X, rd, XT0, o),
+    }
+}
+
+/// The cell at rax + `at` = slot `v`.
+// A byte store from sil, dil or bpl needs a REX prefix.
+priv fn X64.set_cell(mut a: X64, at: u32, v: u32, c: wasm.Cell) {
+    let o = at.to_i64()
+    if c == .V128 {
+        a.rm(P66, .W, MOVQ_STORE, a.fsrc(v, XV0), XT0, o, .IfNeeded)
+        a.rm(P66, .W, MOVQ_STORE, a.fsrc(v + 1, XV0), XT0, o + 8, .IfNeeded)
+        return
+    }
+    let rv = a.src(v, XT1)
+    match c {
+        .I8S | .I8U => a.rm(NO_PRE, .W, 0x88, rv, XT0, o, .Always),
+        .I16S | .I16U => a.rm(P66, .W, MOV_STORE, rv, XT0, o, .IfNeeded),
+        .W32 => a.store(.W, XT0, o, rv),
+        _ => a.store(.X, XT0, o, rv),
+    }
+}
+
+// `set_cell` in a new object: it's zeroed, so a 0 needs no store.
+priv fn X64.init_cell(mut a: X64, at: u32, v: u32, c: wasm.Cell) {
+    if c != .V128 && a.const_of(a.resolve(v)) is .Some(0) {
+        a.popped(v)
+        return
+    }
+    a.set_cell(at, v, c)
+    // An object can have more fields than there are registers to pin.
+    a.unpin()
+}
+
+// Allocates, as on arm64: rdx = the new object's reference, rax its address.
+//
+//   retry: rax = top; lea rcx, [rax + size]; cmp rcx, limit; jbe fits
+//          exit JIT_REFILL; jmp retry
+//   fits:  top = rcx; rdx = rax; rax += heap
+priv fn X64.bump(mut a: X64, pc: u64, room: Room) {
+    if a.consts.list.len() > KNOWN_MAX || a.aliases.len() > KNOWN_MAX {
+        a.flush()
+        a.aliases = []
+    }
+    if room is .Elems { n, .. } {
+        a.read(.W, XT1, n)
+    }
+
+    let retry = a.here()
+    a.load(.X, XT0, XCTX, ctx_at(wasm.JIT_CTX_TOP))
+    match room {
+        .Fixed(size) => a.lea(XT1, XT0, object_size(size).to_i64()),
+        .Elems { cell, .. } => {
+            let align = wasm.JIT_OBJECT_ALIGN.to_u32()
+            a.shift_imm(SH_SHL, .X, XT1, cell_shift(cell))
+            a.alu_imm(EXT_ADD, .X, XT1, wasm.JIT_ELEMS_AT + align - 1)
+            // Sign-extended: clears only the low bits.
+            a.alu_imm(EXT_AND, .X, XT1, 0xffff_ffff - (align - 1))
+            a.alu(ALU_ADD, .X, XT1, XT0)
+        }
+    }
+    a.cmp_mem(XT1, XCTX, ctx_at(wasm.JIT_CTX_TOP_MAX))
+    let fits = a.jcc_ahead(CC_BE)
+    a.refill(pc)
+    if room is .Elems { n, .. } {
+        a.load(.W, XT1, XFRAME, slot_at(n))
+    }
+    let back = a.jmp_ahead()
+    a.patch(back, retry)
+
+    a.bind(fits)
+    a.store(.X, XCTX, ctx_at(wasm.JIT_CTX_TOP), XT1)
+    a.mov(.X, XT2, XT0)
+    a.add_ctx(XT0, wasm.JIT_CTX_HEAP)
+}
+
+// Exits for a chunk, as on arm64: the cache is the same after as before.
+priv fn X64.refill(mut a: X64, pc: u64) {
+    a.store_aliases()
+    for i in 0..a.held.len() {
+        if a.home[i] || a.dirty[i] {
+            a.write_back(i)
+        }
+    }
+    a.store_consts()
+
+    a.leave(wasm.JIT_REFILL, pc)
+    for i in 0..a.held.len() {
+        if a.held[i] == NO_SLOT {
+            continue
+        }
+        let at = slot_at(a.held[i])
+        match xclass(i) {
+            .Gp => a.load(.X, xreg(i), XFRAME, at),
+            .Fp => a.rm(PF3, .W, MOVQ_XMM, xreg(i), XFRAME, at, .IfNeeded),
+        }
+    }
+}
+
+// The header at rax: type and array length.
+priv fn X64.header(mut a: X64, ty: u32, n: u32) {
+    a.store_imm(.W, XT0, 0, ty)
+    a.store_imm(.W, XT0, wasm.JIT_LENGTH_AT.to_i64(), n)
+}
+
+// The length of the array at rax = slot `n`.
+priv fn X64.set_length(mut a: X64, n: u32) {
+    a.store(.W, XT0, wasm.JIT_LENGTH_AT.to_i64(), a.src(n, XT1))
+}
+
+priv fn X64.struct_new(mut a: X64, pc: u64, ty: u32, lay: wasm.JitLayout, base: u32) {
+    a.bump(pc, .Fixed(lay.size))
+    a.header(ty, 0)
+    let v = base
+    for f in lay.fields {
+        a.init_cell(f.at, v, f.cell)
+        v += slots_of(f.cell)
+    }
+    a.store_reg(XT2, base)
+}
+
+priv fn X64.array_fixed(mut a: X64, pc: u64, ty: u32, c: wasm.Cell, base: u32, n: u32) {
+    let size = 1u32 << cell_shift(c)
+    a.bump(pc, .Fixed((wasm.JIT_ELEMS_AT + n * size).to_u64()))
+    a.header(ty, n)
+    for k in 0..n {
+        a.init_cell(wasm.JIT_ELEMS_AT + k * size, base + k * slots_of(c), c)
+    }
+    a.store_reg(XT2, base)
+}
+
+// As on arm64: 8 bytes at a time, up to the chunk's top.
+//   rax = elements; r10 = top; jmp check
+//   next: mov [rax], rcx; add rax, 8; check: cmp rax, r10; jb next
+priv fn X64.array_new(mut a: X64, pc: u64, ty: u32, c: wasm.Cell, v: u32, n: u32) {
+    if c == .V128 {
+        a.step(pc)
+        return
+    }
+    a.bump(pc, .Elems { n, cell: c })
+    a.header(ty, 0)
+    a.set_length(n)
+    if a.const_of(a.resolve(v)) is .Some(0) {
+        a.popped(v)
+        a.store_reg(XT2, v)
+        return
+    }
+
+    let rv = a.src(v, XT1)
+    let unused = 64 - (8u32 << cell_shift(c))
+    if unused > 0 {
+        a.mov(.X, XT1, rv)
+        a.shift_imm(SH_SHL, .X, XT1, unused)
+        a.shift_imm(SH_SHR, .X, XT1, unused)
+        a.mov_imm(XLINK, repeat_of(c))
+        a.imul(.X, XT1, XLINK)
+        rv = XT1
+    }
+    a.load(.X, XLINK, XCTX, ctx_at(wasm.JIT_CTX_TOP))
+    a.add_ctx(XLINK, wasm.JIT_CTX_HEAP)
+    a.alu_imm(EXT_ADD, .X, XT0, wasm.JIT_ELEMS_AT)
+    let check = a.jmp_ahead()
+    let next = a.here()
+    a.store(.X, XT0, 0, rv)
+    a.alu_imm(EXT_ADD, .X, XT0, 8)
+    a.bind(check)
+    a.alu(ALU_CMP, .X, XT0, XLINK)
+    let again = a.jcc_ahead(CC_B)
+    a.patch(again, next)
+    a.store_reg(XT2, v)
+}
+
+priv fn X64.ref_i31(mut a: X64, x: wasm.Un) {
+    let ra = a.src(x.a, XT0)
+    a.mov(.W, XT0, ra)
+    a.alu(ALU_ADD, .W, XT0, XT0)
+    a.alu_imm(EXT_OR, .W, XT0, 1)
+    a.store_reg(XT0, x.d)
+}
+
+priv fn X64.i31_get(mut a: X64, x: wasm.Un, s: Sign) {
+    let ra = a.src(x.a, XT0)
+    a.test(.X, ra, ra)
+    a.jcc(CC_E, .Trap(wasm.JIT_NULL_I31))
+    a.mov(.W, XT0, ra)
+    a.shift_imm(if s == .Signed { SH_SAR } else { SH_SHR }, .W, XT0, 1)
+    a.store_reg(XT0, x.d)
+}
+
+priv fn X64.ref_test(mut a: X64, pc: u64, d: u32, r: u32, null: wasm.Nullness, heap: wasm.HeapType, lay: [wasm.JitLayout]) {
+    let what = seek_of(heap, lay)
+    if what == .Func {
+        a.step(pc)
+        return
+    }
+    a.load_slot(.X, XT0, r)
+    let no = a.unless_is(what, null)
+    a.mov_imm(XT0, 1)
+    let done = a.jmp_ahead()
+    for at in no {
+        a.bind(at)
+    }
+    a.mov_imm(XT0, 0)
+    a.bind(done)
+    a.store_reg(XT0, d)
+}
+
+// The reference stays in its slot.
+priv fn X64.ref_cast(mut a: X64, pc: u64, r: u32, null: wasm.Nullness, heap: wasm.HeapType, lay: [wasm.JitLayout]) {
+    let what = seek_of(heap, lay)
+    if what == .Func {
+        a.step(pc)
+        return
+    }
+    a.read(.X, XT0, r)
+    let no = a.unless_is(what, null)
+    if no.is_empty() {
+        return
+    }
+    let done = a.jmp_ahead()
+    for at in no {
+        a.bind(at)
+    }
+    a.jmp(.Trap(wasm.JIT_CAST))
+    a.bind(done)
+}
+
+// Goes on if reference rax is what's sought; returns the jumps taken if it
+// isn't, to `bind`. As on arm64, an object's type is in rcx.
+priv fn X64.unless_is(mut a: X64, what: Seek, null: wasm.Nullness) -> Vec<u64> {
+    let no: Vec<u64> = []
+    let yes: Vec<u64> = []
+    a.test(.X, XT0, XT0)
+    let none = a.jcc_ahead(CC_E)
+    if null == .Nullable {
+        yes.push(none)
+    } else {
+        no.push(none)
+    }
+
+    let tags = (1u32 << wasm.JIT_TAG_BITS) - 1
+    match what {
+        .Always | .Func => {}
+        .Never => no.push(a.jmp_ahead()),
+        .I31 => {
+            a.mov(.W, XT1, XT0)
+            a.alu_imm(EXT_AND, .W, XT1, 1)
+            no.push(a.jcc_ahead(CC_E))
+        }
+        .NotHost => {
+            a.mov(.W, XT1, XT0)
+            a.alu_imm(EXT_AND, .W, XT1, tags)
+            a.alu_imm(EXT_CMP, .W, XT1, wasm.JIT_HOST_TAG)
+            no.push(a.jcc_ahead(CC_E))
+        }
+        .Type(to) => {
+            a.mov(.W, XT1, XT0)
+            a.alu_imm(EXT_AND, .W, XT1, tags)
+            no.push(a.jcc_ahead(CC_NE))
+
+            a.load(.X, XT1, XCTX, ctx_at(wasm.JIT_CTX_HEAP))
+            a.rx(NO_PRE, .W, MOV_LOAD, XT1, XT1, XT0, 0, .IfNeeded)
+            a.alu_imm(EXT_ADD, .X, XT1, wasm.JIT_TYPE_FIRST.to_u32())
+            a.load(.X, XT2, XCTX, ctx_at(wasm.JIT_CTX_TYPES))
+            let next = a.here()
+            a.alu_imm(EXT_CMP, .X, XT1, to.to_u32())
+            yes.push(a.jcc_ahead(CC_E))
+            a.shift_imm(SH_SHL, .X, XT1, 3)
+            a.rx(NO_PRE, .X, MOV_LOAD, XT1, XT2, XT1, 0, .IfNeeded)
+            a.test(.X, XT1, XT1)
+            let again = a.jcc_ahead(CC_NE)
+            a.patch(again, next)
+            no.push(a.jmp_ahead())
+        }
+    }
+    for at in yes {
+        a.bind(at)
+    }
+    no
 }

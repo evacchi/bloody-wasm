@@ -14,8 +14,9 @@ const ARCH_ARM64: u32 = 1
 const ARCH_X64: u32 = 2
 
 pub layer jit.Native: wasm.Jit needs { Rt } {
-    fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode { compile(code, funcs) }
+    fn compile(code: [wasm.Op], funcs: [wasm.JitFunc], layouts: [wasm.JitLayout]) -> wasm.JitCode { compile(code, funcs, layouts) }
     fn call_at(ret: u64) -> u64 { Rt.call_at(ret).to_u64() }
+    fn set_heap(mut heap: [u8], types: [u64], mut ctx: [u64]) { Rt.set_heap(mut heap, types, mut ctx) }
     fn run(at: u64, how: wasm.JitEntry, mut slots: [u64], mut mem: [u8], mut globals: [u64], mut shadow: [u64], table: [u64], funcs: [u64], mut ctx: [u64]) -> u32 {
         let start: u32 = if how == .Start { 1 } else { 0 }
         Rt.run(at, start, mut slots, mut mem, mut globals, mut shadow, table, funcs, mut ctx)
@@ -40,12 +41,12 @@ pub layer jit.Heap: wasm.Alloc needs { wasm.Alloc } {
     fn move_bytes(mut s: wasm.Storage, to: u64, from: u64, n: u64) { wasm.Alloc.move_bytes(mut s, to, from, n) }
 }
 
-priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode needs { Rt } {
+priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc], layouts: [wasm.JitLayout]) -> wasm.JitCode needs { Rt } {
     if Rt.supported() == 0 || funcs.is_empty() {
         return no_code()
     }
     if Rt.arch() == ARCH_X64 {
-        return compile_x64(code, funcs)
+        return compile_x64(code, funcs, layouts)
     }
 
     // Lower all; a function whose branches don't reach stays interpreted,
@@ -61,7 +62,7 @@ priv fn compile(code: [wasm.Op], funcs: [wasm.JitFunc]) -> wasm.JitCode needs { 
         changed = false
         low = []
         for i in 0..funcs.len() {
-            let l = if native[i] { lower(code, funcs[i], batch, native) } else { Option<Lowered>.None }
+            let l = if native[i] { lower(code, funcs[i], batch, native, layouts) } else { Option<Lowered>.None }
             if native[i] && l.is_none() {
                 native[i] = false
                 changed = true

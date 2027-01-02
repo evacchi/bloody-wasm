@@ -711,17 +711,17 @@ priv enum IntOp {
 /// whether batch function `i` is native code, which calls can branch to.
 // Lowers twice: a dry run counts uses, for homes, and records reads, for
 // eviction; then the real run.
-priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Option<Lowered> {
-    let dry = dry_run(code, f, batch, native)
+priv fn lower(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout]) -> Option<Lowered> {
+    let dry = dry_run(code, f, batch, native, lay)
     let homes = pick_homes(dry, code, f)
     let short = asm_for(dry.reads, homes, .Short)
-    if lower_in(code, f, batch, native, mut short) is .Some(l) {
+    if lower_in(code, f, batch, native, lay, mut short) is .Some(l) {
         return .Some(l)
     }
 
     // A conditional branch out of reach: again, all in the long form.
     let long = asm_for(short.reads, homes, .Long)
-    lower_in(code, f, batch, native, mut long)
+    lower_in(code, f, batch, native, lay, mut long)
 }
 
 // An assembler for the real run, with the dry run's `reads`.
@@ -735,7 +735,7 @@ priv fn asm_for(move reads: Reads, homes: [Home], form: BranchForm) -> Asm {
 }
 
 // Lowers `f` with `a`'s homes; counts uses if `a.uses` is sized.
-priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], mut a: Asm) -> Option<Lowered> {
+priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout], mut a: Asm) -> Option<Lowered> {
     let calls: Vec<CallSite> = []
 
     // Prologue: count the call, check the frame fits, zero the locals.
@@ -768,7 +768,7 @@ priv fn lower_in(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool],
         let at = a.here()
         a.unpin()
         a.weight = weight_of(depth[pc - f.entry])
-        let n = a.op(code, pc, batch, native, mut calls)
+        let n = a.op(code, pc, batch, native, lay, mut calls)
         for _ in 0..n {
             op_at.push(at)
         }
@@ -942,7 +942,7 @@ const CALL_REACH: u64 = 1 << 25
 
 /// Emits op `code[pc]`; returns how many ops it covered.
 /// Ops this backend lacks exit to the interpreter for one step.
-priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], mut calls: Vec<CallSite>) -> u64 {
+priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool], lay: [wasm.JitLayout], mut calls: Vec<CallSite>) -> u64 {
     match code[pc] {
         // Control.
         .Unreachable => a.b(.Trap(wasm.JIT_UNREACHABLE)),
@@ -1221,6 +1221,47 @@ priv fn Asm.op(mut a: Asm, code: [wasm.Op], pc: u64, batch: Batch, native: [bool
         .I64TruncF32U(x) => a.trunc(FCVTZU, .X, .W, x, F32_I64_U),
         .I64TruncF64S(x) => a.trunc(FCVTZS, .X, .X, x, F64_I64_S),
         .I64TruncF64U(x) => a.trunc(FCVTZU, .X, .X, x, F64_I64_U),
+
+        // Structs, arrays and casts; what's missing exits.
+        .StructNew { ty, base } => a.struct_new(pc, ty, lay[ty], base),
+        .StructNewDefault { ty, d } => {
+            a.bump(pc, .Fixed(lay[ty].size))
+            a.header(ty, 0)
+            a.store(T2, d)
+        }
+        .StructGet { d, a: x, at, cell } => {
+            a.object(x, wasm.JIT_NULL_STRUCT)
+            a.get_cell(d, at, cell)
+        }
+        .StructSet { a: x, v, at, cell } => {
+            a.object(x, wasm.JIT_NULL_STRUCT)
+            a.set_cell(at, v, cell)
+        }
+        .ArrayNew { ty, base, n } => a.array_new(pc, ty, lay[ty].fields[0].cell, base, n),
+        .ArrayNewDefault { ty, d } => {
+            a.bump(pc, .Elems { n: d, cell: lay[ty].fields[0].cell })
+            a.header(ty, 0)
+            a.set_length(d)
+            a.store(T2, d)
+        }
+        .ArrayNewFixed { ty, base, n } => a.array_fixed(pc, ty, lay[ty].fields[0].cell, base, n),
+        .ArrayGet { d, a: x, i, cell } => {
+            a.element(x, i, cell)
+            a.get_cell(d, wasm.JIT_ELEMS_AT, cell)
+        }
+        .ArraySet { a: x, i, v, cell } => {
+            a.element(x, i, cell)
+            a.set_cell(wasm.JIT_ELEMS_AT, v, cell)
+        }
+        .ArrayLen(x) => {
+            a.object(x.a, wasm.JIT_NULL_ARRAY)
+            a.get_cell(x.d, wasm.JIT_LENGTH_AT, .W32)
+        }
+        .RefI31(x) => a.ref_i31(x),
+        .I31GetS(x) => a.i31_get(x, .Signed),
+        .I31GetU(x) => a.i31_get(x, .Unsigned),
+        .RefTest { d, a: x, null, heap } => a.ref_test(pc, d, x, null, heap, lay),
+        .RefCast { a: x, null, heap } => a.ref_cast(pc, x, null, heap, lay),
 
         _ => a.step(pc),
     }
@@ -1541,6 +1582,11 @@ priv fn Asm.flush(mut a: Asm) {
             a.dirty[i] = false
         }
     }
+    a.store_consts()
+    consts_clean(mut a.consts)
+}
+
+priv fn Asm.store_consts(mut a: Asm) {
     for k in a.consts.list {
         if !k.dirty {
             continue
@@ -1552,7 +1598,6 @@ priv fn Asm.flush(mut a: Asm) {
             a.mem_store(LINK, k.slot)
         }
     }
-    consts_clean(mut a.consts)
 }
 
 /// Empties the cache. Flush first, unless memory is already current.
@@ -1977,6 +2022,10 @@ priv fn Asm.exit(mut a: Asm, code: u32, pc: u64) {
     a.flush()
     a.spill()
     a.forget()
+    a.leave(code, pc)
+}
+
+priv fn Asm.leave(mut a: Asm, code: u32, pc: u64) {
     a.mov_imm(T0, pc)
     a.str_x(T0, CTX, wasm.JIT_CTX_PC.to_u32())
     let resume = a.adr_ahead(RESUME)
@@ -2081,14 +2130,14 @@ priv fn pick_homes(dry: Asm, code: [wasm.Op], f: wasm.JitFunc) -> Vec<Home> {
     best_homes(dry.uses, dry.fuses, dry.spills, GP_HOMES, FP_HOMES)
 }
 
-priv fn dry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool]) -> Asm {
+priv fn dry_run(code: [wasm.Op], f: wasm.JitFunc, batch: Batch, native: [bool], lay: [wasm.JitLayout]) -> Asm {
     let a = Asm.new()
     for _ in 0..f.locals {
         a.uses.push(0)
         a.fuses.push(0)
     }
     a.trace = .Record
-    let _ = lower_in(code, f, batch, native, mut a)
+    let _ = lower_in(code, f, batch, native, lay, mut a)
     a
 }
 
@@ -3945,4 +3994,337 @@ priv fn Asm.vstore(mut a: Asm, x: wasm.St) {
     a.vsrc(x.v, Q0)
     a.ea(x.a, x.off, V128_BYTES)
     a.access(STR_Q, V128_BYTES, Q0, x.off)
+}
+
+// ── Objects ─────────────────────────────────────────────────────────────
+//
+// The heap's base and chunk are in the context: see `wasm.JIT_CTX_HEAP`.
+// Templates keep an object's address in x9; a new one's reference in x11.
+
+/// x9 = the address of the object slot `r` names, or trap `null`.
+priv fn Asm.object(mut a: Asm, r: u32, null: u32) {
+    let ra = a.src(r, T0)
+    a.cbz(.X, ra, .Trap(null))
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_HEAP.to_u32())
+    a.add(.X, T0, T1, ra)
+}
+
+/// x9 = the address of element `i` of array `r`, less `wasm.JIT_ELEMS_AT`.
+//   ldr w11, [x9, #4]; cmp w_i, w11; b.hs trap; add x9, x9, w_i, uxtw #shift
+priv fn Asm.element(mut a: Asm, r: u32, i: u32, c: wasm.Cell) {
+    a.object(r, wasm.JIT_NULL_ARRAY)
+    let ri = a.src(i, T1)
+    a.ldr_w(T2, T0, wasm.JIT_LENGTH_AT / 4)
+    a.cmp(.W, ri, T2)
+    a.b_cond(HS, .Trap(wasm.JIT_ARRAY))
+    a.add_uxtw(T0, T0, ri, cell_shift(c))
+}
+
+/// Slot `d` = the cell at x9 + `at`.
+priv fn Asm.get_cell(mut a: Asm, d: u32, at: u32, c: wasm.Cell) {
+    if c == .V128 {
+        a.access(LDR_FP[3], 8, a.fdst(d), at)
+        a.settle()
+        a.access(LDR_FP[3], 8, a.fdst(d + 1), at + 8)
+        return
+    }
+    let acc: Access = match c {
+        .I8S => .S8W,
+        .I8U => .U8,
+        .I16S => .S16W,
+        .I16U => .U16,
+        .W32 => .U32,
+        _ => .U64,
+    }
+    a.access(ldr_base(acc), 1 << cell_shift(c), a.dst(d), at)
+}
+
+/// The cell at x9 + `at` = slot `v`.
+priv fn Asm.set_cell(mut a: Asm, at: u32, v: u32, c: wasm.Cell) {
+    if c == .V128 {
+        a.access(STR_FP[3], 8, a.fsrc(v, V0), at)
+        a.access(STR_FP[3], 8, a.fsrc(v + 1, V0), at + 8)
+        return
+    }
+    let size = 1u32 << cell_shift(c)
+    a.access(str_base(size.to_u64()), size, a.src(v, T1), at)
+}
+
+// `set_cell` in a new object: it's zeroed, so a 0 needs no store.
+priv fn Asm.init_cell(mut a: Asm, at: u32, v: u32, c: wasm.Cell) {
+    if c != .V128 && a.const_of(a.resolve(v)) is .Some(0) {
+        a.popped(v)
+        return
+    }
+    a.set_cell(at, v, c)
+    // An object can have more fields than there are registers to pin.
+    a.unpin()
+}
+
+// Allocates: x11 = the new object's reference, x9 its address.
+//
+//   retry: x9 = top; x10 = x9 + size; cmp x10, limit; b.ls fits
+//          exit JIT_REFILL; b retry
+//   fits:  top = x10; x11 = x9; x9 += heap
+priv fn Asm.bump(mut a: Asm, pc: u64, room: Room) {
+    if a.consts.list.len() > KNOWN_MAX || a.aliases.len() > KNOWN_MAX {
+        a.flush()
+        a.aliases = []
+    }
+    if room is .Elems { n, .. } {
+        a.read(.W, T1, n)
+    }
+
+    let retry = a.here()
+    a.ldr_x(T0, CTX, wasm.JIT_CTX_TOP.to_u32())
+    match room {
+        .Fixed(size) => {
+            a.mov_imm(T1, object_size(size))
+            a.add(.X, T1, T0, T1)
+        }
+        // Rounded up, in units of 8 bytes.
+        .Elems { cell, .. } => {
+            a.mov_imm(T2, wasm.JIT_ELEMS_AT.to_u64() + wasm.JIT_OBJECT_ALIGN - 1)
+            a.add_lsl(T1, T2, T1, cell_shift(cell))
+            a.lsr_imm(T1, T1, OBJECT_SHIFT)
+            a.add_lsl(T1, T0, T1, OBJECT_SHIFT)
+        }
+    }
+    a.ldr_x(T2, CTX, wasm.JIT_CTX_TOP_MAX.to_u32())
+    a.cmp(.X, T1, T2)
+    let fits = a.here()
+    a.put(B_COND | LS)
+    a.refill(pc)
+    if room is .Elems { n, .. } {
+        a.mem_load(.W, T1, n)
+    }
+    let back = a.here()
+    a.put(B)
+    let _ = a.patch(back, .Imm26, retry)
+
+    let _ = a.patch(fits, .Imm19, a.here())
+    a.str_x(T1, CTX, wasm.JIT_CTX_TOP.to_u32())
+    a.mov(.X, T2, T0)
+    a.ldr_x(T1, CTX, wasm.JIT_CTX_HEAP.to_u32())
+    a.add(.X, T0, T0, T1)
+}
+
+/// `wasm.JIT_OBJECT_ALIGN`, as a shift.
+const OBJECT_SHIFT: u32 = 3
+
+// Exits for a chunk, every slot in memory for the collector to see. What
+// the cache holds is the same after as before: this is off the main path.
+priv fn Asm.refill(mut a: Asm, pc: u64) {
+    a.store_aliases()
+    for i in 0..a.held.len() {
+        if a.home[i] || a.dirty[i] {
+            a.write_back(i)
+        }
+    }
+    a.store_consts()
+
+    a.leave(wasm.JIT_REFILL, pc)
+    for i in 0..a.held.len() {
+        if a.held[i] == NO_SLOT {
+            continue
+        }
+        match class_of(i) {
+            .Gp => a.mem_load(.X, reg_of(i), a.held[i]),
+            .Fp => a.fmem_load(reg_of(i), a.held[i]),
+        }
+    }
+}
+
+// The header at x9: type and array length.
+priv fn Asm.header(mut a: Asm, ty: u32, n: u32) {
+    a.mov_imm(T1, ty.to_u64() | (n.to_u64() << 32))
+    a.str_x(T1, T0, 0)
+}
+
+// The length of the array at x9 = slot `n`.
+priv fn Asm.set_length(mut a: Asm, n: u32) {
+    a.access(str_base(4), 4, a.src(n, T1), wasm.JIT_LENGTH_AT)
+}
+
+priv fn Asm.struct_new(mut a: Asm, pc: u64, ty: u32, lay: wasm.JitLayout, base: u32) {
+    a.bump(pc, .Fixed(lay.size))
+    a.header(ty, 0)
+    let v = base
+    for f in lay.fields {
+        a.init_cell(f.at, v, f.cell)
+        v += slots_of(f.cell)
+    }
+    a.store(T2, base)
+}
+
+priv fn Asm.array_fixed(mut a: Asm, pc: u64, ty: u32, c: wasm.Cell, base: u32, n: u32) {
+    let size = 1u32 << cell_shift(c)
+    a.bump(pc, .Fixed((wasm.JIT_ELEMS_AT + n * size).to_u64()))
+    a.header(ty, n)
+    for k in 0..n {
+        a.init_cell(wasm.JIT_ELEMS_AT + k * size, base + k * slots_of(c), c)
+    }
+    a.store(T2, base)
+}
+
+// Fills 8 bytes at a time with the value repeated; the object's end is a
+// multiple of 8, and the chunk's top.
+//   x9 = elements; x17 = top; b check
+//   next: str x10, [x9], #8; check: cmp x9, x17; b.lo next
+priv fn Asm.array_new(mut a: Asm, pc: u64, ty: u32, c: wasm.Cell, v: u32, n: u32) {
+    if c == .V128 {
+        a.step(pc)
+        return
+    }
+    a.bump(pc, .Elems { n, cell: c })
+    a.header(ty, 0)
+    a.set_length(n)
+    if a.const_of(a.resolve(v)) is .Some(0) {
+        a.popped(v)
+        a.store(T2, v)
+        return
+    }
+
+    let rv = a.src(v, T1)
+    let unused = 64 - (8u32 << cell_shift(c))
+    if unused > 0 {
+        a.lsl_imm(.X, T1, rv, unused)
+        a.lsr_imm(T1, T1, unused)
+        a.mov_imm(LINK, repeat_of(c))
+        a.mul(.X, T1, T1, LINK)
+        rv = T1
+    }
+    a.ldr_x(LINK, CTX, wasm.JIT_CTX_TOP.to_u32())
+    a.ldr_x(ADDR, CTX, wasm.JIT_CTX_HEAP.to_u32())
+    a.add(.X, LINK, LINK, ADDR)
+    a.add_imm(.X, T0, T0, wasm.JIT_ELEMS_AT)
+    let check = a.always()
+    let next = a.here()
+    a.push8(rv, T0)
+    a.land(check)
+    a.cmp(.X, T0, LINK)
+    let again = a.here()
+    a.put(B_COND | LO)
+    let _ = a.patch(again, .Imm19, next)
+    a.store(T2, v)
+}
+
+// A branch ahead that `land` places: cbz xzr, which always jumps, so that
+// it is patched like the conditional ones.
+priv fn Asm.always(mut a: Asm) -> u64 {
+    a.put(CBZ_X | ZR)
+    a.here() - 1
+}
+
+priv fn Asm.land(mut a: Asm, at: u64) { let _ = a.patch(at, .Imm19, a.here()) }
+
+priv fn Asm.ref_i31(mut a: Asm, x: wasm.Un) {
+    let ra = a.src(x.a, T0)
+    a.add(.W, T0, ra, ra)
+    a.add_imm(.W, a.dst(x.d), T0, 1)
+}
+
+priv fn Asm.i31_get(mut a: Asm, x: wasm.Un, s: Sign) {
+    let ra = a.src(x.a, T0)
+    a.cbz(.X, ra, .Trap(wasm.JIT_NULL_I31))
+    match s {
+        .Signed => a.asr_imm(.W, a.dst(x.d), ra, 1),
+        .Unsigned => a.lsr_sf(.W, a.dst(x.d), ra, 1),
+    }
+}
+
+priv fn Asm.ref_test(mut a: Asm, pc: u64, d: u32, r: u32, null: wasm.Nullness, heap: wasm.HeapType, lay: [wasm.JitLayout]) {
+    let what = seek_of(heap, lay)
+    if what == .Func {
+        a.step(pc)
+        return
+    }
+    a.load(.X, T0, r)
+    let no = a.unless_is(what, null)
+    a.mov_imm(T0, 1)
+    let done = a.always()
+    for at in no {
+        a.land(at)
+    }
+    a.mov_imm(T0, 0)
+    a.land(done)
+    a.store(T0, d)
+}
+
+// The reference stays in its slot.
+priv fn Asm.ref_cast(mut a: Asm, pc: u64, r: u32, null: wasm.Nullness, heap: wasm.HeapType, lay: [wasm.JitLayout]) {
+    let what = seek_of(heap, lay)
+    if what == .Func {
+        a.step(pc)
+        return
+    }
+    a.read(.X, T0, r)
+    let no = a.unless_is(what, null)
+    if no.is_empty() {
+        return
+    }
+    let done = a.always()
+    for at in no {
+        a.land(at)
+    }
+    a.b(.Trap(wasm.JIT_CAST))
+    a.land(done)
+}
+
+// Goes on if reference x9 is what's sought; returns the branches taken if
+// it isn't, to `land`.
+//
+//   ldr w10, [heap, x9]; add x10, x10, #JIT_TYPE_FIRST; x17 = sought
+//   next: cmp x10, x17; b.eq yes; ldr x10, [types, x10, lsl #3]; cbnz x10, next
+//   b no; yes:
+priv fn Asm.unless_is(mut a: Asm, what: Seek, null: wasm.Nullness) -> Vec<u64> {
+    let no: Vec<u64> = []
+    let yes: Vec<u64> = []
+    if null == .Nullable {
+        yes.push(a.here())
+    } else {
+        no.push(a.here())
+    }
+    a.put(CBZ_X | T0)
+
+    match what {
+        .Always | .Func => {}
+        .Never => no.push(a.always()),
+        .I31 => {
+            a.lsl_imm(.X, T1, T0, 63)
+            no.push(a.here())
+            a.put(CBZ_X | T1)
+        }
+        .NotHost => {
+            a.lsl_imm(.X, T1, T0, 64 - wasm.JIT_TAG_BITS)
+            a.lsr_imm(T1, T1, 64 - wasm.JIT_TAG_BITS)
+            a.cmp_imm(.X, T1, wasm.JIT_HOST_TAG)
+            no.push(a.here())
+            a.put(B_COND | EQ)
+        }
+        .Type(to) => {
+            a.lsl_imm(.X, T1, T0, 64 - wasm.JIT_TAG_BITS)
+            no.push(a.here())
+            a.put(CBNZ_X | T1)
+
+            a.ldr_x(T1, CTX, wasm.JIT_CTX_HEAP.to_u32())
+            a.ldr_reg(.U32, T1, T1, T0)
+            a.add_imm(.X, T1, T1, wasm.JIT_TYPE_FIRST.to_u32())
+            a.ldr_x(T2, CTX, wasm.JIT_CTX_TYPES.to_u32())
+            a.mov_imm(LINK, to)
+            let next = a.here()
+            a.cmp(.X, T1, LINK)
+            yes.push(a.here())
+            a.put(B_COND | EQ)
+            a.put(ldr_base(.U64) | LDR_SCALED | (T1 << 16) | (T2 << 5) | T1)
+            let again = a.here()
+            a.put(CBNZ_X | T1)
+            let _ = a.patch(again, .Imm19, next)
+            no.push(a.always())
+        }
+    }
+    for at in yes {
+        a.land(at)
+    }
+    no
 }

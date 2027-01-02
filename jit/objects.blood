@@ -1,0 +1,72 @@
+namespace jit
+
+// What both backends need to know about objects and casts.
+
+/// What an allocation takes.
+@derive(Copy)
+priv enum Room {
+    Fixed(u64)
+    /// An array; slot `n` holds its length.
+    Elems { n: u32, cell: wasm.Cell }
+}
+
+/// A cell's size, as a shift.
+priv fn cell_shift(c: wasm.Cell) -> u32 {
+    match c {
+        .I8S | .I8U => 0,
+        .I16S | .I16U => 1,
+        .W32 => 2,
+        .W64 => 3,
+        .V128 => 4,
+    }
+}
+
+priv fn slots_of(c: wasm.Cell) -> u32 {
+    if c == .V128 { 2 } else { 1 }
+}
+
+priv fn object_size(n: u64) -> u64 {
+    let align = wasm.JIT_OBJECT_ALIGN
+    (n + align - 1) / align * align
+}
+
+/// Multiplied by a cell's value, repeats it over 8 bytes:
+///   0x7f * 0x0101_0101_0101_0101 = 0x7f7f_7f7f_7f7f_7f7f
+priv fn repeat_of(c: wasm.Cell) -> u64 {
+    match cell_shift(c) {
+        0 => 0x0101_0101_0101_0101,
+        1 => 0x0001_0001_0001_0001,
+        2 => 0x0000_0001_0000_0001,
+        _ => 1,
+    }
+}
+
+/// What tells whether a non-null reference has a heap type.
+@derive(Copy, Eq)
+priv enum Seek {
+    Always
+    Never
+    I31
+    /// Anything but a host value.
+    NotHost
+    /// An object whose type leads to this entry of the `types` words.
+    Type(u64)
+    /// A function's type: left to the interpreter.
+    Func
+}
+
+priv fn seek_of(heap: wasm.HeapType, lay: [wasm.JitLayout]) -> Seek {
+    match heap {
+        .Any | .Extern | .Func | .Exn => .Always,
+        .Eq => .NotHost,
+        .I31 => .I31,
+        .Struct => .Type(wasm.JIT_TYPE_STRUCT),
+        .Array => .Type(wasm.JIT_TYPE_ARRAY),
+        .Def(t) => if lay[t].kind == .Func { .Func } else { .Type(wasm.JIT_TYPE_FIRST + t.to_u64()) },
+        .NoAny | .NoFunc | .NoExtern | .NoExn | .Bot | .Rec(_) => .Never,
+    }
+}
+
+/// Known constants or aliases past which an allocation stores them first,
+/// so that a row of allocations doesn't store them all over each time.
+const KNOWN_MAX: u64 = 32

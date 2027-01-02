@@ -1,0 +1,206 @@
+namespace wasm
+
+// Runs that pause at host functions, for hosts that call back into Wasm.
+//
+// A `Host` layer can't: `invoke` needs `Host`. A function from
+// `add_served_func` instead hands control back to the embedder, which has
+// the whole `Store` until it answers:
+//
+//   embedder                      Wasm
+//     start, next ─────────────▶  f … calls import
+//     ◀──── Step.Call(id, args)   (paused)
+//     start, next ─────────────▶    g … returns
+//     ◀──── Step.Done(results)
+//     answer, next ────────────▶  f goes on
+//     ◀──── Step.Done(results)
+//
+// Runs nest on one slot stack, so the last started must end first.
+//
+// Only a run's own engine can pause. If it reached the function through
+// another instance that native code can't call directly, it traps.
+
+const TRAP_PAUSE: str = "can't pause here"
+const TRAP_RUN_STATE: str = "the run isn't waiting for that"
+
+/// A call the embedder serves: its arguments are at `fp`, and its results go there.
+@derive(Copy)
+priv struct Wanted {
+    id: u64
+    fp: u64
+    params: u32
+    results: u32
+}
+
+@derive(Copy, Eq)
+priv enum Engine {
+    Interp
+    Native
+}
+
+/// Where a run goes on, in `here.fp`'s frame.
+priv struct Paused {
+    engine: Engine
+    /// After the call op when interpreted, at it in native code.
+    pc: u64
+    mem: u32
+    here: Nest
+    /// Interpreted: the frame's callers.
+    frames: Vec<Frame>
+    /// Native: the address to resume at, and the context.
+    from: u64
+    ctx: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum RunState {
+    Fresh
+    Waiting
+    Answered
+    Throwing
+    Over
+}
+
+/// A call into Wasm that may pause.
+pub struct Run {
+    priv f: u32
+    priv at: Nest
+    priv state: RunState
+    priv call: Wanted
+    priv paused: Option<Paused>
+}
+
+/// What a run came to.
+pub enum Step {
+    /// It returned these.
+    Done(Vec<u64>)
+    /// It threw an exception nothing in it caught. `Store.throw` passes it
+    /// on to the run below; nothing else may run before.
+    Threw
+    /// It calls served function `id`: `Store.answer` it.
+    Call { id: u64, args: Vec<u64> }
+}
+
+/// Prepares a call of function `f`; `next` runs it.
+pub fn Store.start(mut s: Store, f: u32, args: [u64]) -> Run {
+    put_args(mut s, s.p.funcs[f], args)
+    Run { f, at: s.free, state: .Fresh, call: s.st.wanted, paused: .None }
+}
+
+/// Runs `r` until it ends or calls a function the embedder serves. The
+/// references returned live until the next run unless held: see `hold`.
+pub fn Store.next(mut s: Store, mut r: Run) -> Step needs { Host, Jit, Alloc } fails { Trap } {
+    s.free = r.at
+    let ended = advance(mut s, mut r)?
+    if ended == .Paused {
+        return wait(mut s, mut r)
+    }
+
+    r.state = .Over
+    if ended == .Threw {
+        return .Threw
+    }
+    .Done(results_at(s, s.p.funcs[r.f], r.at.fp))
+}
+
+/// Gives the results of the call `r` waits for.
+pub fn Store.answer(mut s: Store, mut r: Run, results: [u64]) fails { Trap } {
+    if r.state != .Waiting {
+        fail trap(TRAP_RUN_STATE)
+    }
+    if results.len() != r.call.results.to_u64() {
+        fail trap("host function returned ${results.len()} results, want ${r.call.results}")
+    }
+    for k in 0..results.len() {
+        s.slots[r.call.fp + k] = results[k]
+    }
+    r.state = .Answered
+}
+
+/// Makes the call `r` waits for throw the exception that ended the run above it.
+pub fn Store.throw(s: Store, mut r: Run) fails { Trap } {
+    if r.state != .Waiting {
+        fail trap(TRAP_RUN_STATE)
+    }
+    r.state = .Throwing
+}
+
+/// Gives up on a run that hasn't ended.
+pub fn Store.drop_run(mut s: Store, move r: Run) { s.free = r.at }
+
+// Hands the call `r` paused at to the embedder. Its runs start past the
+// slots of the arguments and results, which keeps what `r` uses alive.
+priv fn wait(mut s: Store, mut r: Run) -> Step {
+    r.state = .Waiting
+    r.call = s.st.wanted
+    r.paused = std.mem.take(mut s.st.paused)
+
+    let n = std.num.max(r.call.params, r.call.results).to_u64()
+    if r.paused is .Some(at) {
+        s.free = Nest { fp: r.call.fp + n, ..at.here }
+    } else {
+        // `r.f` itself is served.
+        s.free = Nest { fp: r.call.fp + n, ..r.at }
+    }
+    reserve(mut s.slots, s.free.fp)
+    .Call { id: r.call.id, args: s.slots.view_of()[r.call.fp..r.call.fp + r.call.params.to_u64()].to_vec() }
+}
+
+// Leaves the call of served function `fi`, its arguments at `fp`, for `wait`.
+priv fn ask(mut st: State, fi: FuncInst, fp: u64) -> Ended {
+    st.wanted = Wanted { id: fi.host, fp, params: fi.params, results: fi.results }
+    .Paused
+}
+
+priv fn advance(mut s: Store, mut r: Run) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let how = r.state
+    r.state = .Over
+    if how == .Fresh {
+        return call_at(s.p, mut s.st, mut s.slots, r.f, r.at)?
+    }
+    if how != .Answered && how != .Throwing {
+        fail trap(TRAP_RUN_STATE)
+    }
+
+    let .Some(p) = std.mem.take(mut r.paused) else {
+        return if how == .Throwing { .Threw } else { .Returned }
+    }
+    if p.engine == .Native {
+        return resume_native(s.p, mut s.st, mut s.slots, r.at, how, move p)?
+    }
+    resume_interp(s.p, mut s.st, mut s.slots, r.at, how, move p)?
+}
+
+priv fn resume_native(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, how: RunState, move w: Paused) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let from = w.from
+    // The call is done: no entry to jump to.
+    w.ctx[JIT_CTX_TARGET] = 0
+    if how == .Throwing {
+        from = native_catch(p, mut st, mut slots, at, w.pc, w.here, mut w.ctx)? ?? return .Threw
+    }
+    native_from(p, mut st, mut slots, at, from, w.mem, .Resume, mut w.ctx)?
+}
+
+priv fn resume_interp(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, how: RunState, move w: Paused) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let to = Frame { pc: w.pc, fp: w.here.fp, mem: w.mem }
+    if how == .Throwing {
+        to = unwind(p, mut st, mut slots, mut w.frames, Frame { pc: w.pc - 1, ..to })? ?? return .Threw
+    }
+    interp_from(p, mut st, mut slots, to, mut w.frames, NO_STOP, at)?
+}
+
+priv fn pause_interp(mut st: State, at: Frame, mut frames: Vec<Frame>, nest: Nest) {
+    let here = Nest { fp: at.fp, depth: nest.depth - frames.len(), shadow: nest.shadow }
+    st.paused = .Some(Paused { engine: .Interp, pc: at.pc, mem: at.mem, here, frames: std.mem.take(mut frames), from: 0, ctx: [] })
+}
+
+priv fn pause_native(mut st: State, pc: u64, from: u64, mem: u32, here: Nest, mut ctx: Vec<u64>) {
+    st.paused = .Some(Paused { engine: .Native, pc, mem, here, frames: [], from, ctx: std.mem.take(mut ctx) })
+}
+
+// For a run inside another's: only the outermost can pause.
+priv fn no_pause(ended: Ended) -> Ended fails { Trap } {
+    if ended == .Paused {
+        fail trap(TRAP_PAUSE)
+    }
+    ended
+}

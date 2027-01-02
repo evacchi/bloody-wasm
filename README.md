@@ -91,6 +91,40 @@ Return addresses live in a shadow stack Blood owns, not on the hardware stack. N
 
 Structs and arrays live in one heap per store, as offsets in a byte buffer, never addresses. `wasm/collect.blood` marks and sweeps it when allocation runs out of budget; objects don't move. Native code allocates from a 32 KiB chunk of it and exits with `JIT_REFILL` when that is full. The roots are globals, tables, element segments, and every live slot, taken for a reference if it names an object. A host that keeps a reference between calls must `Store.hold` it.
 
+### Embedding
+
+A host provides its functions in one of two ways:
+
+| | `Store.add_host_func` | `Store.add_served_func` |
+|---|---|---|
+| Runs in | a `wasm.Host` layer | the embedder, with the run paused |
+| Gets | arguments and the caller's memory | arguments and the whole `Store` |
+| May call Wasm | no | yes |
+| Cost | lower | higher: `next` returns at every call |
+| Example | `wasip1` | `jit/pause_tests.blood`, `bloody-mytunes` |
+
+`Store.invoke` runs a function to its end. For served functions, step through a `Run` instead:
+
+```blood
+let run = store.start(f, args)
+while true {
+    match store.next(mut run)? {
+        .Done(results) => return results,
+        .Threw => fail wasm.trap(wasm.TRAP_EXCEPTION),
+        .Call { id, args } => {
+            // May start runs of its own; they must end before this answers.
+            let results = serve(mut store, id, args)?
+            store.answer(mut run, results)?
+        }
+    }
+}
+```
+
+- `Store.throw` passes on the exception that ended a nested run, so Wasm can catch it across host frames.
+- `Store.drop_run` gives up on a run, after a trap in a nested one.
+- References are `u64`s. `wasm.host_ref(n)` makes an `externref` of any number; what it stands for is the host's business.
+- A run can't pause in an interpreted function called from native code of another instance, or the reverse: that traps.
+
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.25 and Clang 16 or newer.

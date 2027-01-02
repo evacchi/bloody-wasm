@@ -22,21 +22,40 @@ priv struct Frame {
 /// Calls function `f` with `args` (one slot each); returns its results.
 pub fn Store.invoke(mut s: Store, f: u32, args: [u64]) -> Vec<u64> needs { Host, Jit, Alloc } fails { Trap } {
     let fi = s.p.funcs[f]
-    reserve(mut s.slots, std.num.max(args.len(), fi.results.to_u64()))
-    for i in 0..args.len() {
-        s.slots[i] = args[i]
+    let at = s.free
+    put_args(mut s, fi, args)
+    let ended = call_at(s.p, mut s.st, mut s.slots, f, at)?
+    if no_pause(ended)? == .Threw {
+        fail trap(TRAP_EXCEPTION)
     }
+    results_at(s, fi, at.fp)
+}
 
-    if fi.kind == .Host {
-        host_call(mut s.st, mut s.slots, fi, 0, NO_MEMORY)?
-    } else {
-        let at = Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 }
-        let ended = if fi.native != 0 { native_call(s.p, mut s.st, mut s.slots, fi, at)? } else { run(s.p, mut s.st, mut s.slots, f, at)? }
-        if ended == .Threw {
-            fail trap(TRAP_EXCEPTION)
-        }
+// Puts a run's arguments where its first frame starts.
+priv fn put_args(mut s: Store, fi: FuncInst, args: [u64]) {
+    let fp = s.free.fp
+    reserve(mut s.slots, fp + std.num.max(args.len(), fi.results.to_u64()))
+    for i in 0..args.len() {
+        s.slots[fp + i] = args[i]
     }
-    s.slots.view_of()[0..fi.results.to_u64()].to_vec()
+}
+
+priv fn results_at(s: Store, fi: FuncInst, fp: u64) -> Vec<u64> { s.slots.view_of()[fp..fp + fi.results.to_u64()].to_vec() }
+
+// Runs function `f`, of any kind, its arguments at `at.fp`.
+priv fn call_at(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let fi = p.funcs[f]
+    if fi.kind == .Host {
+        host_call(mut st, mut s, fi, at.fp, NO_MEMORY)?
+        return .Returned
+    }
+    if fi.kind == .Served {
+        return ask(mut st, fi, at.fp)
+    }
+    if fi.native != 0 {
+        return native_call(p, mut st, mut s, fi, at)?
+    }
+    run(p, mut st, mut s, f, at)?
 }
 
 priv fn reserve(mut s: Vec<u64>, n: u64) {
@@ -49,7 +68,9 @@ priv fn reserve(mut s: Vec<u64>, n: u64) {
     }
 }
 
-// Calls a host function whose arguments are at `fp`; its results land there too.
+// Calls a host function whose arguments are at `fp`; its results land there
+// too. Inlined, as `call_out` is: otherwise host calls take 20% longer.
+@inline(always)
 priv fn host_call(mut st: State, mut slots: Vec<u64>, fi: FuncInst, fp: u64, mem: u32) needs { Host } fails { Trap } {
     let args = slots.view_of()[fp..fp + fi.params.to_u64()]
     st.host_out.clear()
@@ -150,10 +171,12 @@ priv struct Nest {
 const NO_STOP: u64 = 0xffff_ffff_ffff_ffff
 
 /// How a run ended: an exception nothing in it caught is in `State.thrown`.
+/// One that paused is in `State.paused`, to be resumed.
 @derive(Copy, Eq)
 priv enum Ended {
     Returned
     Threw
+    Paused
 }
 
 /// Runs Wasm function `f` until it returns or throws.
@@ -305,9 +328,14 @@ priv fn callee_of(p: Program, st: State, s: Vec<u64>, fp: u64, op: Op) -> (u64, 
 /// Interprets from op `start` until its frame returns or throws, or it reaches op `stop`.
 priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem: u32, stop: u64, nest: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
     let frames: Vec<Frame> = []
-    let pc = start
-    let fp = nest.fp
-    let mem = start_mem
+    interp_from(p, mut st, mut s, Frame { pc: start, fp: nest.fp, mem: start_mem }, mut frames, stop, nest)?
+}
+
+/// The same from `start`, called from `frames`.
+priv fn interp_from(p: Program, mut st: State, mut s: Vec<u64>, start: Frame, mut frames: Vec<Frame>, stop: u64, nest: Nest) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let pc = start.pc
+    let fp = start.fp
+    let mem = start.mem
 
     while pc != stop {
         let op = p.code[pc]
@@ -349,9 +377,12 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.kind == .Served {
+                    pause_interp(mut st, Frame { pc, fp, mem }, mut frames, nest)
+                    return ask(mut st, callee, at)
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
-                    if ended == .Threw {
+                    if no_pause(ended)? == .Threw {
                         let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp
@@ -374,9 +405,12 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 let at = fp + base.to_u64()
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.kind == .Served {
+                    pause_interp(mut st, Frame { pc, fp, mem }, mut frames, nest)
+                    return ask(mut st, callee, at)
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
-                    if ended == .Threw {
+                    if no_pause(ended)? == .Threw {
                         let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp
@@ -400,9 +434,12 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 // A plain call here: the `Return` that follows does the rest.
                 if callee.kind == .Host {
                     host_call(mut st, mut s, callee, at, mem)?
+                } else if callee.kind == .Served {
+                    pause_interp(mut st, Frame { pc, fp, mem }, mut frames, nest)
+                    return ask(mut st, callee, at)
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
-                    if ended == .Threw {
+                    if no_pause(ended)? == .Threw {
                         let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp

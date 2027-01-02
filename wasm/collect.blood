@@ -104,8 +104,11 @@ pub fn Store.hold(mut s: Store, r: u64) { s.st.heap.held.push(r) }
 
 /// Undoes one `hold` of `r`.
 pub fn Store.release(mut s: Store, r: u64) {
+    // From the end: the last held is the likeliest.
     let n = s.st.heap.held.len()
-    for i in 0..n {
+    let i = n
+    while i > 0 {
+        i -= 1
         if s.st.heap.held[i] == r {
             s.st.heap.held[i] = s.st.heap.held[n - 1]
             s.st.heap.held.truncate(n - 1)

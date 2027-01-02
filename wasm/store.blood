@@ -165,7 +165,10 @@ pub fn Table.grow(mut t: Table, delta: u64, init: u64) -> Option<u64> {
 @derive(Copy, Eq)
 priv enum FuncKind {
     Wasm
+    /// Run by the `Host` layer.
     Host
+    /// Run by the embedder, with the caller paused.
+    Served
 }
 
 /// A function instance. Wasm functions start at `entry` in `Store.code`.
@@ -258,6 +261,9 @@ priv struct State {
     /// results and, without a memory, an empty one: half its cost.
     host_out: Vec<u64>
     no_mem: Memory
+    /// The call a pausing run waits for, and where it goes on.
+    wanted: Wanted
+    paused: Option<Paused>
 }
 
 pub struct Store {
@@ -265,14 +271,17 @@ pub struct Store {
     priv st: State
     priv slots: Vec<u64>
     priv insts: Vec<Instance>
+    /// Where the next run starts: past the frames of paused ones.
+    priv free: Nest
 }
 
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: TypeTable.new(), layouts: [], tags: [], handlers: [], tries: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, shadow: [], jit_funcs: [], jit_funcs_n: 0, jit_types: [], host_out: [], no_mem: Memory.empty() },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, shadow: [], jit_funcs: [], jit_funcs_n: 0, jit_types: [], host_out: [], no_mem: Memory.empty(), wanted: Wanted { id: 0, fp: 0, params: 0, results: 0 }, paused: .None },
         slots: [],
         insts: [],
+        free: Nest { fp: 0, depth: MAX_FRAMES, shadow: 0 },
     }
 }
 
@@ -281,10 +290,26 @@ pub fn Store.func_type(s: Store, f: u32) -> FuncType {
     s.p.types.func(s.p.funcs[f].ty) ?? FuncType { params: [], results: [] }
 }
 
+/// A function `Host.call` runs.
 pub fn Store.add_host_func(mut s: Store, ft: FuncType, id: u64) -> Extern {
-    let ty = s.p.types.add_func(ft)
+    s.push_host(s.p.types.add_func(ft), id, .Host)
+}
+
+/// A function for import `i` of `c`, run by the embedder: a call to it pauses
+/// the run, and `Store.next` returns `id`. It may call Wasm.
+pub fn Store.add_served_func(mut s: Store, c: Compiled, i: u64, id: u64) -> Extern fails { LinkError } {
+    let .Func(t) = c.module.imports[i].desc else {
+        fail link_error(INCOMPATIBLE)
+    }
+    // The import's own type: it may name others of the module's.
+    let ids = s.p.types.intern_all(c.types)
+    s.push_host(ids[c.type_ids[t]], id, .Served)
+}
+
+priv fn Store.push_host(mut s: Store, ty: u32, id: u64, kind: FuncKind) -> Extern {
+    let ft = s.p.types.func(ty) ?? FuncType { params: [], results: [] }
     s.p.funcs.push(FuncInst {
-        kind: .Host,
+        kind,
         ty,
         entry: 0,
         params: widths(ft.params),
@@ -407,6 +432,10 @@ priv fn Store.global_match(s: Store, have: GlobalType, want: GlobalType) -> bool
 
 /// Instantiates `c`, binding its imports to `imports` in order; returns the instance id.
 pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -> u32 needs { Host, Jit, Alloc } fails { LinkError, Trap } {
+    // Initializers' operands aren't among the slots a paused run has live.
+    if s.free.fp != 0 {
+        fail link_error("a run is paused")
+    }
     let m = c.module
     if imports.len() != m.imports.len() {
         fail link_error("unknown import")
@@ -626,10 +655,14 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
     ctx[JIT_CTX_FRAME] = at.fp
     ctx[JIT_CTX_DEPTH] = at.depth
     ctx[JIT_CTX_SHADOW] = at.shadow
+    native_from(p, mut st, mut slots, at, fi.native, fi.mem, .Start, mut ctx)?
+}
 
-    let from = fi.native
-    let mem = fi.mem
-    let how = JitEntry.Start
+// The same, from native address `start` on, entered as `enter` says.
+priv fn native_from(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, start: u64, start_mem: u32, enter: JitEntry, mut ctx: Vec<u64>) -> Ended needs { Host, Jit, Alloc } fails { Trap } {
+    let from = start
+    let mem = start_mem
+    let how = enter
     // `p` can't change while this runs: the words hold for every resume.
     let funcs = jit_funcs_at(p, mut st, mem)
     while true {
@@ -646,9 +679,16 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
             let n: u64 = if p.code[pc] is .VShuffle { .. } { 3 } else { 1 }
             let _ = interp(p, mut st, mut slots, pc, mem, pc + n, here)?
         } else if code == JIT_CALL {
-            if call_out(p, mut st, mut slots, mem, p.code[pc], here)? is .Some(target) {
-                ctx[JIT_CTX_TARGET] = target
-                continue
+            match call_out(p, mut st, mut slots, mem, p.code[pc], here)? {
+                .Enter(target) => {
+                    ctx[JIT_CTX_TARGET] = target
+                    continue
+                }
+                .Paused => {
+                    pause_native(mut st, pc, from, mem, here, mut ctx)
+                    return .Paused
+                }
+                .Threw => {}
             }
             from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
         } else if code == JIT_THROW {
@@ -671,9 +711,16 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
                 funcs = jit_funcs_at(p, mut st, mem)
                 continue
             }
-            if call_out(p, mut st, mut slots, mem, p.code[pc], here)? is .Some(target) {
-                ctx[JIT_CTX_TARGET] = target
-                continue
+            match call_out(p, mut st, mut slots, mem, p.code[pc], here)? {
+                .Enter(target) => {
+                    ctx[JIT_CTX_TARGET] = target
+                    continue
+                }
+                .Paused => {
+                    pause_native(mut st, pc, from, mem, here, mut ctx)
+                    return .Paused
+                }
+                .Threw => {}
             }
             from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
         } else if code == JIT_REFILL {
@@ -777,7 +824,7 @@ priv fn jit_funcs_at(p: Program, mut st: State, mem: u32) -> u64 {
 priv fn jit_funcs(p: Program, mem: u32) -> Vec<u64> {
     let w: Vec<u64> = [JIT_NO_TYPE, 0]
     for f in p.funcs {
-        let direct = f.kind != .Host && f.native != 0 && f.mem == mem
+        let direct = f.kind == .Wasm && f.native != 0 && f.mem == mem
         w.push(f.ty.to_u64())
         w.push(if direct { f.native } else { 0 })
     }
@@ -832,33 +879,45 @@ priv fn takes_over(p: Program, st: State, mut slots: Vec<u64>, mem: u32, op: Op,
     }
     let (f, base) = callee_of(p, st, slots, fp, op)?
     let callee = p.funcs[f]
-    if callee.kind == .Host || callee.native != 0 && callee.mem == mem {
+    if callee.kind != .Wasm || callee.native != 0 && callee.mem == mem {
         return .None
     }
     copy_slots(mut slots, fp, base, 0, n)
     .Some(f.to_u32())
 }
 
-// Serves a call native code can't make itself. Returns the callee's native
-// entry when native code can call it directly, 0 once it's done here, or
-// `.None` if it threw.
-priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> Option<u64> needs { Host, Jit, Alloc } fails { Trap } {
+/// What became of a call native code left to Blood.
+@derive(Copy)
+priv enum CallOut {
+    /// Native code calls this entry itself; 0 if the call is done.
+    Enter(u64)
+    Threw
+    Paused
+}
+
+// Serves a call native code can't make itself.
+@inline(always)
+priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: Op, here: Nest) -> CallOut needs { Host, Jit, Alloc } fails { Trap } {
     let (f, base) = callee_of(p, st, slots, here.fp, op)?
     let callee = p.funcs[f]
     let at = Nest { fp: here.fp + base.to_u64(), ..here }
     if callee.kind == .Host {
         host_call(mut st, mut slots, callee, at.fp, mem)?
-        return .Some(0)
+        return .Enter(0)
     }
     if callee.native != 0 && callee.mem == mem {
-        return .Some(callee.native)
+        return .Enter(callee.native)
+    }
+    if callee.kind == .Served {
+        let _ = ask(mut st, callee, at.fp)
+        return .Paused
     }
     let ended = if callee.native != 0 {
         native_call(p, mut st, mut slots, callee, at)?
     } else {
         run(p, mut st, mut slots, f.to_u32(), at)?
     }
-    if ended == .Threw { .None } else { .Some(0) }
+    if no_pause(ended)? == .Threw { .Threw } else { .Enter(0) }
 }
 
 // Evaluates a validated constant expression. Only a v128 has a high half.

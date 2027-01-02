@@ -1,0 +1,147 @@
+namespace jit
+
+// Host functions the embedder serves: a run pauses at them (wasm/run.blood).
+//
+// (module
+//   (type $box (struct (field i32)))
+//   (type $un (func (param i32) (result i32)))
+//   (import "env" "down" (func $down (type $un)))
+//   (import "env" "boom" (func $boom (type $un)))
+//   (import "env" "box" (func $box (param i32) (result (ref null $box))))
+//   (tag $e (param i32))
+//   (table 1 funcref)
+//   (elem (i32.const 0) $down)
+//   ;; down(n) is sum(n - 1): sum(n) = n + ... + 1, a run per step.
+//   (func (export "sum") (type $un)
+//     (if (result i32) (i32.eqz (local.get 0))
+//       (then (i32.const 0))
+//       (else (i32.add (local.get 0) (call $down (local.get 0))))))
+//   (func (export "indirect") (type $un)
+//     (i32.add (local.get 0) (call_indirect (type $un) (local.get 0) (i32.const 0))))
+//   (func (export "tail") (type $un) (return_call $down (local.get 0)))
+//   (func (export "throw") (type $un) (throw $e (local.get 0)))
+//   ;; boom(n) runs throw(n).
+//   (func $call_boom (type $un) (i32.add (call $boom (local.get 0)) (i32.const 1000)))
+//   (func (export "catch") (type $un)
+//     (block $h (result i32)
+//       (try_table (result i32) (catch $e $h) (call $call_boom (local.get 0)))
+//       (i32.const 100) (i32.add)))
+//   (func (export "uncaught") (type $un) (call $call_boom (local.get 0)))
+//   (func (export "trap") (type $un) (unreachable))
+//   (func (export "make") (param i32) (result (ref null $box)) (struct.new $box (local.get 0)))
+//   ;; A box made before the host call outlives the collections in it.
+//   (func (export "keep") (type $un)
+//     (local $b (ref null $box))
+//     (local.set $b (struct.new $box (local.get 0)))
+//     (i32.add
+//       (struct.get $box 0 (call $box (local.get 0)))
+//       (struct.get $box 0 (local.get $b)))))
+const PAUSE: [u8; 373] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x14\x04\x5f\x01\x7f\x00\x60\x01\x7f\x01\x7f\x60\x01\x7f\x01\x63\x00\x60\x01\x7f\x00\x02\x21\x03\x03\x65\x6e\x76\x04\x64\x6f\x77\x6e\x00\x01\x03\x65\x6e\x76\x04\x62\x6f\x6f\x6d\x00\x01\x03\x65\x6e\x76\x03\x62\x6f\x78\x00\x02\x03\x0b\x0a\x01\x01\x01\x01\x01\x01\x01\x01\x02\x01\x04\x04\x01\x70\x00\x01\x0d\x03\x01\x00\x03\x07\x49\x09\x03\x73\x75\x6d\x00\x03\x08\x69\x6e\x64\x69\x72\x65\x63\x74\x00\x04\x04\x74\x61\x69\x6c\x00\x05\x05\x74\x68\x72\x6f\x77\x00\x06\x05\x63\x61\x74\x63\x68\x00\x08\x08\x75\x6e\x63\x61\x75\x67\x68\x74\x00\x09\x04\x74\x72\x61\x70\x00\x0a\x04\x6d\x61\x6b\x65\x00\x0b\x04\x6b\x65\x65\x70\x00\x0c\x09\x07\x01\x00\x41\x00\x0b\x01\x00\x0a\x7e\x0a\x12\x00\x20\x00\x45\x04\x7f\x41\x00\x05\x20\x00\x20\x00\x10\x00\x6a\x0b\x0b\x0c\x00\x20\x00\x20\x00\x41\x00\x11\x01\x00\x6a\x0b\x06\x00\x20\x00\x12\x00\x0b\x06\x00\x20\x00\x08\x00\x0b\x0a\x00\x20\x00\x10\x01\x41\xe8\x07\x6a\x0b\x14\x00\x02\x7f\x1f\x7f\x01\x00\x00\x00\x20\x00\x10\x07\x0b\x41\xe4\x00\x6a\x0b\x0b\x06\x00\x20\x00\x10\x07\x0b\x03\x00\x00\x0b\x07\x00\x20\x00\xfb\x00\x00\x0b\x1b\x01\x01\x63\x00\x20\x00\xfb\x00\x00\x21\x01\x20\x00\x10\x02\xfb\x02\x00\x00\x20\x01\xfb\x02\x00\x00\x6a\x0b\x00\x46\x04\x6e\x61\x6d\x65\x01\x1d\x04\x00\x04\x64\x6f\x77\x6e\x01\x04\x62\x6f\x6f\x6d\x02\x03\x62\x6f\x78\x07\x09\x63\x61\x6c\x6c\x5f\x62\x6f\x6f\x6d\x02\x06\x01\x0c\x01\x01\x01\x62\x03\x06\x01\x08\x01\x00\x01\x68\x04\x0a\x02\x00\x03\x62\x6f\x78\x01\x02\x75\x6e\x0b\x04\x01\x00\x01\x65"
+
+// Ids of the imports, in order.
+const DOWN: u64 = 0
+const BOOM: u64 = 1
+const BOX: u64 = 2
+
+priv struct Guest {
+    store: wasm.Store
+    inst: u32
+}
+
+priv fn open_guest(gc: wasm.Collect) -> Guest needs { wasm.Host, wasm.Jit, wasm.Alloc } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
+    let store = wasm.Store.new()
+    store.set_collect(gc)
+    let c = wasm.load(PAUSE)?
+    let imports: Vec<wasm.Extern> = []
+    for i in 0..c.module.imports.len() {
+        imports.push(store.add_served_func(c, i, i)?)
+    }
+    let inst = store.instantiate(move c, imports)?
+    Guest { store, inst }
+}
+
+priv fn Guest.find(g: Guest, name: str) -> u32 fails { wasm.Trap } {
+    let .Some(.Func(f)) = g.store.export(g.inst, name) else {
+        fail wasm.trap("no $name")
+    }
+    f
+}
+
+// Runs an export and serves its calls: a run each, inside it. `.None` if it threw.
+priv fn Guest.call(mut g: Guest, name: str, arg: u64) -> Option<u64> needs { wasm.Host, wasm.Jit, wasm.Alloc } fails { wasm.Trap } {
+    let f = g.find(name)?
+    let r = g.store.start(f, [arg])
+    while true {
+        match g.store.next(mut r)? {
+            .Done(out) => return .Some(out[0]),
+            .Threw => return .None,
+            .Call { id, args } => {
+                let got = serve(mut g, id, args[0]) catch {
+                    wasm.Trap { why } => {
+                        g.store.drop_run(move r)
+                        fail wasm.trap(why)
+                    }
+                }
+                if got is .Some(v) {
+                    g.store.answer(mut r, [v])?
+                } else {
+                    g.store.throw(mut r)?
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn serve(mut g: Guest, id: u64, x: u64) -> Option<u64> needs { wasm.Host, wasm.Jit, wasm.Alloc } fails { wasm.Trap } {
+    match id {
+        DOWN => g.call("sum", x - 1)?,
+        BOOM => g.call(if x == 13 { "trap" } else { "throw" }, x)?,
+        _ => {
+            // Garbage first, so that a collection would reuse a lost box.
+            for i in 0..50u64 {
+                let _ = g.call("make", 1000 + i)?
+            }
+            g.call("make", x)?
+        }
+    }
+}
+
+priv fn check_guest(gc: wasm.Collect) needs { wasm.Host, wasm.Jit, wasm.Alloc } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
+    let g = open_guest(gc)?
+    // A run per step, 300 deep.
+    assert g.call("sum", 300)? == .Some(45150)
+    assert g.call("indirect", 4)? == .Some(10)
+    assert g.call("tail", 5)? == .Some(10)
+    assert g.call("keep", 21)? == .Some(42)
+
+    // An exception crosses the host's frames, caught or not.
+    assert g.call("catch", 7)? == .Some(7)
+    assert g.call("uncaught", 7)?.is_none()
+
+    // A trap ends every run, and leaves the store usable.
+    let why = try { let _ = g.call("catch", 13)?; "" } catch { wasm.Trap { why } => why }
+    assert why == wasm.TRAP_UNREACHABLE
+    assert g.call("sum", 3)? == .Some(6)
+
+    // `invoke` can't serve calls.
+    let f = g.find("sum")?
+    why = try { let _ = g.store.invoke(f, [2])?; "" } catch { wasm.Trap { why } => why }
+    assert why == "can't pause here"
+    assert g.store.invoke(f, [0])? == [0]
+    g.store.close()
+}
+
+test "runs pause at served functions: native" {
+    provide { Rt, Native, wasm.Alloc.Owned, Heap, wasm.Host.None } {
+        check_guest(.Normal)?
+        check_guest(.Stress)?
+    }
+}
+
+test "runs pause at served functions: interpreter" {
+    provide { Rt, wasm.Jit.None, wasm.Alloc.Owned, Heap, wasm.Host.None } {
+        check_guest(.Normal)?
+        check_guest(.Stress)?
+    }
+}

@@ -1,0 +1,371 @@
+namespace wasm
+
+// The heap's allocator and collector: mark and sweep, objects never move.
+//
+//   0    8                         top   limit                  end      len
+//   ├────┼────────┬──────┬────────┬─────┬───────┬───────┬────────┼────────┤
+//   │ -- │ object │ hole │ object │ obj │ chunk │ hole  │ object │ unused │
+//   └────┴────────┴──────┴────────┴─────┴───────┴───────┴────────┴────────┘
+//
+// Allocation bumps `top` through a chunk, cut from a hole or from the
+// unused end. Collecting happens only when a chunk runs out.
+//
+// The whole of 8..end can be walked: every block starts with a header that
+// gives its size, holes too (`HOLE`). Exceptions caught by reference are
+// blocks as well (`EXN_BIT`).
+
+// Type ids in a header that aren't types. An exception's has its tag.
+const HOLE: u32 = 0xffff_ffff
+const EXN_BIT: u32 = 0x8000_0000
+
+/// Bytes handed to the allocator at once, and zeroed.
+const CHUNK: u64 = 1 << 15
+/// The smallest hole worth listing: room for a one-field struct.
+const HOLE_MIN: u64 = 16
+/// An object this small gives up the holes it doesn't fit; a larger one
+/// leaves them, and looks at `SCAN_MAX`.
+const SMALL_MAX: u64 = 256
+const SCAN_MAX: u64 = 32
+/// Allocation between collections is at least this, or what survived.
+const BUDGET_MIN: u64 = 1 << 20
+/// Under stress it is this fraction of what survived: with little alive,
+/// every allocation collects.
+const STRESS_SHARE: u64 = 64
+/// What stress leaves in freed memory.
+const POISON: u8 = 0xfe
+
+const BLOCKS_PER_WORD: u64 = 64
+
+/// How often to collect.
+@derive(Copy, Eq)
+pub enum Collect {
+    Normal
+    /// As often as possible, freed memory overwritten: for tests.
+    Stress
+}
+
+@derive(Copy)
+priv struct Hole {
+    at: u64
+    size: u64
+}
+
+priv struct Heap {
+    s: Storage
+    /// Bytes usable in `s`; reserved for the first object.
+    len: u64
+    /// Where blocks end.
+    end: u64
+    top: u64
+    limit: u64
+    /// Holes by address; those before `next` are spent.
+    holes: Vec<Hole>
+    next: u64
+    /// Bytes handed out since the last collection, which is due at `budget`.
+    fresh: u64
+    budget: u64
+    collect: Collect
+    /// A bit per 8 bytes: an object starts there that isn't marked. Valid
+    /// while collecting.
+    white: Vec<u64>
+    /// Marked objects whose references aren't yet.
+    gray: Vec<u64>
+    /// References the host holds.
+    held: Vec<u64>
+}
+
+priv fn empty_heap() -> Heap {
+    Heap {
+        s: Storage.of([]),
+        len: 0,
+        end: OBJECT_ALIGN,
+        top: OBJECT_ALIGN,
+        limit: OBJECT_ALIGN,
+        holes: [],
+        next: 0,
+        fresh: 0,
+        budget: BUDGET_MIN,
+        collect: .Normal,
+        white: [],
+        gray: [],
+        held: [],
+    }
+}
+
+/// Sets how often to collect; for tests, before any code runs.
+pub fn Store.set_collect(mut s: Store, c: Collect) {
+    s.st.heap.collect = c
+    s.st.heap.budget = if c == .Stress { 0 } else { BUDGET_MIN }
+}
+
+/// Keeps what reference `r` names alive until `release`. Needed by a host
+/// that keeps a reference from one `invoke` or `instantiate` to the next.
+pub fn Store.hold(mut s: Store, r: u64) { s.st.heap.held.push(r) }
+
+/// Undoes one `hold` of `r`.
+pub fn Store.release(mut s: Store, r: u64) {
+    let n = s.st.heap.held.len()
+    for i in 0..n {
+        if s.st.heap.held[i] == r {
+            s.st.heap.held[i] = s.st.heap.held[n - 1]
+            s.st.heap.held.truncate(n - 1)
+            return
+        }
+    }
+}
+
+// ── Allocation ──────────────────────────────────────────────────────────
+
+/// A zeroed object of `size` bytes, header included. `live` are the slots
+/// that may hold references: others don't survive this.
+priv fn new_object(p: Program, mut st: State, live: [u64], ty: u32, length: u64, size: u64) -> u64 needs { Alloc } fails { Trap } {
+    if size > HEAP_MAX {
+        fail trap(TRAP_OUT_OF_MEMORY)
+    }
+    let n = align_up(size, OBJECT_ALIGN)
+    if n > st.heap.limit - st.heap.top {
+        refill(p, mut st, live, n)?
+    }
+
+    let r = st.heap.top
+    st.heap.top += n
+    put_header(mut st.heap, r, ty, length)
+    r
+}
+
+priv fn put_header(mut h: Heap, r: u64, ty: u32, length: u64) needs { Alloc } {
+    Alloc.store(mut h.s, r, HEADER, ty.to_u64() | (length << 32))
+}
+
+// Makes `at..at + size` a hole.
+priv fn put_hole(mut h: Heap, at: u64, size: u64) needs { Alloc } {
+    put_header(mut h, at, HOLE, size / OBJECT_ALIGN)
+}
+
+// Gets a chunk of at least `n` bytes, collecting first if it's time.
+@inline(never)
+priv fn refill(p: Program, mut st: State, live: [u64], n: u64) needs { Alloc } fails { Trap } {
+    if st.heap.fresh >= st.heap.budget {
+        collect(p, mut st, live)
+    }
+    if take_chunk(mut st.heap, n)? {
+        return
+    }
+
+    collect(p, mut st, live)
+    if !take_chunk(mut st.heap, n)? {
+        fail trap(TRAP_OUT_OF_MEMORY)
+    }
+}
+
+// What's left of the chunk becomes a hole, so the heap can be walked.
+priv fn close_chunk(mut h: Heap) needs { Alloc } {
+    if h.top < h.limit {
+        put_hole(mut h, h.top, h.limit - h.top)
+    }
+    h.limit = h.top
+}
+
+priv fn take_chunk(mut h: Heap, n: u64) -> bool needs { Alloc } fails { Trap } {
+    close_chunk(mut h)
+    // Under stress, every allocation comes here.
+    let want = if h.collect == .Stress { n } else { std.num.max(n, CHUNK) }
+
+    let k = h.next
+    while k < h.holes.len() {
+        if h.holes[k].size >= n {
+            cut_hole(mut h, k, want)
+            return true
+        }
+        if n <= SMALL_MAX {
+            h.next = k + 1
+        } else if k - h.next >= SCAN_MAX {
+            break
+        }
+        k += 1
+    }
+
+    if n > HEAP_MAX - h.end {
+        return false
+    }
+    let size = std.num.min(want, HEAP_MAX - h.end)
+    heap_reserve(mut h, h.end + size)?
+    set_chunk(mut h, h.end, size)
+    h.end += size
+    true
+}
+
+priv fn set_chunk(mut h: Heap, at: u64, size: u64) {
+    h.top = at
+    h.limit = at + size
+    h.fresh += size
+}
+
+// A chunk from the front of hole `k`; the rest stays one.
+priv fn cut_hole(mut h: Heap, k: u64, want: u64) needs { Alloc } {
+    let hole = h.holes[k]
+    let size = std.num.min(hole.size, want)
+    let rest = hole.size - size
+    h.holes[k] = Hole { at: hole.at + size, size: rest }
+    if rest > 0 {
+        put_hole(mut h, hole.at + size, rest)
+    }
+
+    Alloc.fill(mut h.s, hole.at, size, 0)
+    set_chunk(mut h, hole.at, size)
+}
+
+// Makes `want` bytes usable, zeroed past the old length.
+priv fn heap_reserve(mut h: Heap, want: u64) needs { Alloc } fails { Trap } {
+    if want <= h.len {
+        return
+    }
+    let len = std.num.min(std.num.max(want, std.num.max(h.len * 2, HEAP_FIRST)), HEAP_MAX)
+    if h.len == 0 {
+        h.s = Alloc.reserve(len, HEAP_MAX) ?? fail trap(TRAP_OUT_OF_MEMORY)
+    } else {
+        Alloc.grow(mut h.s, len)
+    }
+    h.len = len
+}
+
+// ── Collection ──────────────────────────────────────────────────────────
+
+// Frees what no root reaches. Roots are guessed: any word that is the
+// offset of an object counts as a reference to it, whatever its type. The
+// objects' own fields are told apart by layout.
+priv fn collect(p: Program, mut st: State, live: [u64]) needs { Alloc } {
+    close_chunk(mut st.heap)
+    find_objects(p, mut st.heap)
+
+    mark_all(mut st.heap, live)
+    mark_all(mut st.heap, st.globals)
+    for t in st.tables {
+        mark_all(mut st.heap, t.items)
+    }
+    for e in st.elems {
+        mark_all(mut st.heap, e)
+    }
+    mark_all(mut st.heap, st.thrown.args)
+    mark(mut st.heap, st.thrown.id)
+    for i in 0..st.heap.held.len() {
+        mark(mut st.heap, st.heap.held[i])
+    }
+    trace(p, mut st.heap)
+
+    sweep(p, mut st.heap)
+}
+
+// Bytes of the block at `r`.
+priv fn block_size(p: Program, h: Heap, r: u64) -> u64 needs { Alloc } {
+    let ty = type_of(h, r)
+    let n = length_of(h, r)
+    if ty == HOLE {
+        return n * OBJECT_ALIGN
+    }
+    if ty & EXN_BIT != 0 {
+        return HEADER + n * HALF_SIZE
+    }
+    align_up(p.layouts[ty].size + n * p.layouts[ty].elem, OBJECT_ALIGN)
+}
+
+// The word of `white` for offset `r`, and its bit there.
+priv fn white_at(r: u64) -> (u64, u64) {
+    let block = r / OBJECT_ALIGN
+    (block / BLOCKS_PER_WORD, 1 << (block % BLOCKS_PER_WORD))
+}
+
+// Paints every object white.
+priv fn find_objects(p: Program, mut h: Heap) needs { Alloc } {
+    h.white.clear()
+    reserve(mut h.white, h.end / OBJECT_ALIGN / BLOCKS_PER_WORD + 1)
+    let r = OBJECT_ALIGN
+    while r < h.end {
+        if type_of(h, r) != HOLE {
+            let (w, bit) = white_at(r)
+            h.white[w] |= bit
+        }
+        r += block_size(p, h, r)
+    }
+}
+
+priv fn mark_all(mut h: Heap, words: [u64]) {
+    for r in words {
+        mark(mut h, r)
+    }
+}
+
+// Marks the object at `r`, if `r` is one's offset and it isn't yet.
+priv fn mark(mut h: Heap, r: u64) {
+    if r % OBJECT_ALIGN != 0 || r >= h.end {
+        return
+    }
+    let (w, bit) = white_at(r)
+    if h.white[w] & bit == 0 {
+        return
+    }
+    h.white[w] ^= bit
+    h.gray.push(r)
+}
+
+// Marks all that marked objects reach.
+priv fn trace(p: Program, mut h: Heap) needs { Alloc } {
+    while !h.gray.is_empty() {
+        let r = h.gray[h.gray.len() - 1]
+        h.gray.truncate(h.gray.len() - 1)
+
+        let ty = type_of(h, r)
+        if ty & EXN_BIT != 0 {
+            mark_words(mut h, r + HEADER, length_of(h, r))
+            continue
+        }
+        let n = if p.layouts[ty].elem == 0 { 1 } else { length_of(h, r) }
+        for at in p.layouts[ty].refs {
+            mark_words(mut h, r + at.to_u64(), n)
+        }
+    }
+}
+
+// Marks what the `n` words at `at` name.
+priv fn mark_words(mut h: Heap, at: u64, n: u64) needs { Alloc } {
+    for k in 0..n {
+        mark(mut h, Alloc.load(h.s, at + k * HALF_SIZE, HALF_SIZE))
+    }
+}
+
+// Turns runs of white objects and old holes into holes.
+priv fn sweep(p: Program, mut h: Heap) needs { Alloc } {
+    h.holes.clear()
+    h.next = 0
+    let alive: u64 = 0
+    // Where the run of free blocks before `r` starts.
+    let from = OBJECT_ALIGN
+    let r = OBJECT_ALIGN
+    while r < h.end {
+        let size = block_size(p, h, r)
+        let (w, bit) = white_at(r)
+        if type_of(h, r) != HOLE && h.white[w] & bit == 0 {
+            add_hole(mut h, from, r - from)
+            alive += size
+            from = r + size
+        }
+        r += size
+    }
+    add_hole(mut h, from, h.end - from)
+
+    h.fresh = 0
+    h.budget = if h.collect == .Stress { alive / STRESS_SHARE } else { std.num.max(alive, BUDGET_MIN) }
+}
+
+priv fn add_hole(mut h: Heap, at: u64, size: u64) needs { Alloc } {
+    if size == 0 {
+        return
+    }
+    if h.collect == .Stress {
+        Alloc.fill(mut h.s, at, size, POISON)
+    }
+    put_hole(mut h, at, size)
+    if size >= HOLE_MIN {
+        h.holes.push(Hole { at, size })
+    }
+}

@@ -2,7 +2,7 @@ namespace spectest
 
 // Runs spec test scripts, as JSON, against the `wasm` package.
 //
-//   spectest [--interp] [FILE.json | DIR]...    (default: DEFAULT_DIRS)
+//   spectest [--interp] [--gc-stress] [FILE.json | DIR]...    (default: DEFAULT_DIRS)
 //
 // Prints each failing command, then one tally line per script and a total.
 //
@@ -39,13 +39,18 @@ priv fn Tally.add(mut t: Tally, o: Tally) {
 
 /// Runs on the interpreter alone.
 const INTERP_FLAG: str = "--interp"
+/// Collects garbage as often as possible.
+const STRESS_FLAG: str = "--gc-stress"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } {
     let args: Vec<str> = []
     let interp = false
+    let gc = wasm.Collect.Normal
     for a in std.os.args() {
         if a == INTERP_FLAG {
             interp = true
+        } else if a == STRESS_FLAG {
+            gc = .Stress
         } else {
             args.push(a.clone())
         }
@@ -57,9 +62,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
     }
 
     let total = if interp {
-        provide { jit.Rt, wasm.Alloc.Owned, jit.Heap, wasm.Jit.None } { run_all(args) }
+        provide { jit.Rt, wasm.Alloc.Owned, jit.Heap, wasm.Jit.None } { run_all(args, gc) }
     } else {
-        provide { jit.Rt, jit.Native, wasm.Alloc.Owned, jit.Heap } { run_all(args) }
+        provide { jit.Rt, jit.Native, wasm.Alloc.Owned, jit.Heap } { run_all(args, gc) }
     }
     let .Some(t) = total else { return 2 }
 
@@ -68,11 +73,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, wasm.Host } 
 }
 
 // Runs every path; `.None` if one can't be read.
-priv fn run_all(args: Vec<str>) -> Option<Tally> needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } {
+priv fn run_all(args: Vec<str>, gc: wasm.Collect) -> Option<Tally> needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } {
     let total = Tally.zero()
     let known = known_failures()
     for a in args {
-        let t = try { run_path(a, known)? } catch {
+        let t = try { run_path(a, known, gc)? } catch {
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("spectest: cannot read $path")
                 return .None
@@ -115,9 +120,9 @@ priv fn script_id(path: str) -> str {
 }
 
 // A script, or every script under a directory, sorted by name.
-priv fn run_path(path: str, known: Map<str, u64>) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_path(path: str, known: Map<str, u64>, gc: wasm.Collect) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
     if path.ends_with(JSON_EXT) {
-        return run_script(path, known.lookup(script_id(path)) ?? 0)?
+        return run_script(path, known.lookup(script_id(path)) ?? 0, gc)?
     }
 
     let names: Vec<str> = []
@@ -130,20 +135,20 @@ priv fn run_path(path: str, known: Map<str, u64>) -> Tally needs { wasm.Alloc, s
 
     let total = Tally.zero()
     for n in names {
-        total.add(run_path(std.path.join(path, n), known)?)
+        total.add(run_path(std.path.join(path, n), known, gc)?)
     }
     total
 }
 
 // `known` is how many commands should fail. Failures print only when they
 // aren't that many.
-priv fn run_script(path: str, known: u64) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
+priv fn run_script(path: str, known: u64, gc: wasm.Collect) -> Tally needs { wasm.Alloc, std.sys.Fs, std.sys.Stdio, wasm.Host, wasm.Jit } fails { std.sys.IoError, std.json.Bad } {
     let dir = std.path.parent(path) ?? "."
     let src = std.sys.Fs.read(path)?
     let cmds = std.json.Cursor.new(src).field("commands")?
     let t = Tally.zero()
 
-    let script = try { open_script(dir)? } catch {
+    let script = try { open_script(dir, gc)? } catch {
         Mismatch { why } => {
             say("FAIL $path: $why")
             t.fail += 1

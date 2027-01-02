@@ -166,7 +166,7 @@ priv fn run(p: Program, mut st: State, mut s: Vec<u64>, f: u32, at: Nest) -> End
 // ── Exceptions ──────────────────────────────────────────────────────────
 
 /// Sets `st.thrown` to what throw op `op` throws.
-priv fn raise(p: Program, mut st: State, s: Vec<u64>, fp: u64, op: Op) fails { Trap } {
+priv fn raise(p: Program, mut st: State, s: Vec<u64>, fp: u64, op: Op) needs { Alloc } fails { Trap } {
     match op {
         .Throw { tag, base } => {
             let at = fp + base.to_u64()
@@ -178,7 +178,7 @@ priv fn raise(p: Program, mut st: State, s: Vec<u64>, fp: u64, op: Op) fails { T
             if r == NULL_REF {
                 fail trap(TRAP_NULL_EXN)
             }
-            st.thrown = st.exns[r - 1].clone()
+            st.thrown = exn_at(st.heap, r)
         }
         _ => fail trap(TRAP_UNREACHABLE),
     }
@@ -220,7 +220,7 @@ priv fn handler_of(p: Program, pc: u64, tag: u32) -> Option<HandlerInst> {
 }
 
 /// Puts what clause `h` takes of `st.thrown` in its label's slots.
-priv fn deliver(mut st: State, mut s: Vec<u64>, fp: u64, h: Handler) {
+priv fn deliver(p: Program, mut st: State, mut s: Vec<u64>, fp: u64, h: Handler) needs { Alloc } fails { Trap } {
     let d = h.d
     if h.catches != .All {
         for v in st.thrown.args {
@@ -228,23 +228,26 @@ priv fn deliver(mut st: State, mut s: Vec<u64>, fp: u64, h: Handler) {
             d += 1
         }
     }
-    if h.gives == .NoRef {
-        return
+    if h.gives == .Ref {
+        if st.thrown.id == NULL_REF {
+            // Past the label's slots, the frame is dead.
+            st.thrown.id = new_exn(p, mut st, live_slots(s, fp, d))?
+        }
+        put(mut s, fp, d, st.thrown.id)
     }
-    if st.thrown.id == NULL_REF {
-        st.thrown.id = st.exns.len() + 1
-        st.exns.push(st.thrown.clone())
-    }
-    put(mut s, fp, d, st.thrown.id)
+
+    // Caught: its references are no longer roots.
+    st.thrown.args.clear()
+    st.thrown.id = NULL_REF
 }
 
 /// Finds the handler for `st.thrown`, out of op `at.pc`: in that frame, then
 /// in those of `frames`, dropping them. Returns where to go on.
-priv fn unwind(p: Program, mut st: State, mut s: Vec<u64>, mut frames: Vec<Frame>, at: Frame) -> Option<Frame> {
+priv fn unwind(p: Program, mut st: State, mut s: Vec<u64>, mut frames: Vec<Frame>, at: Frame) -> Option<Frame> needs { Alloc } fails { Trap } {
     let f = at
     while true {
         if handler_of(p, f.pc, st.thrown.tag) is .Some(h) {
-            deliver(mut st, mut s, f.fp, h.h)
+            deliver(p, mut st, mut s, f.fp, h.h)?
             return .Some(Frame { pc: h.h.target.to_u64(), ..f })
         }
         if frames.is_empty() {
@@ -349,7 +352,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
                     if ended == .Threw {
-                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp
                         mem = to.mem
@@ -374,7 +377,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
                     if ended == .Threw {
-                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp
                         mem = to.mem
@@ -400,7 +403,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
                 } else if callee.native != 0 {
                     let ended = native_call(p, mut st, mut s, callee, Nest { fp: at, depth: nest.depth - frames.len(), shadow: nest.shadow })?
                     if ended == .Threw {
-                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                        let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                         pc = to.pc
                         fp = to.fp
                         mem = to.mem
@@ -416,7 +419,7 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
             // Exceptions.
             .Throw { .. } | .ThrowRef(_) => {
                 raise(p, mut st, s, fp, op)?
-                let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem }) ?? return .Threw
+                let to = unwind(p, mut st, mut s, mut frames, Frame { pc: pc - 1, fp, mem })? ?? return .Threw
                 pc = to.pc
                 fp = to.fp
                 mem = to.mem

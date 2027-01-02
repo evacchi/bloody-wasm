@@ -19,7 +19,11 @@ cp "$SRC"/*.wast "$TMP"/ 2>/dev/null || true
 for w in "$TMP"/*.wast; do
     name="$(basename "$w" .wast)"
     # From $TMP, so the json names the script without a temp path.
-    (cd "$TMP" && wast2json "$name.wast" -o "$OUT/$name.json")
+    # wast2json can't read the GC proposal's.
+    case "$name" in
+    gc*) (cd "$TMP" && wasm-tools json-from-wast "$name.wast" --wasm-dir "$OUT" -o "$OUT/$name.json") ;;
+    *) (cd "$TMP" && wast2json "$name.wast" -o "$OUT/$name.json") ;;
+    esac
 
     # wast2json drops the commas between result types of a trapping
     # multi-value call: [{"type": "i32"}{"type": "i32"}].

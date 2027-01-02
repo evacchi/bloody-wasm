@@ -1,0 +1,32 @@
+namespace wasm
+
+// (type $n (struct (field i32)))
+// (func (export "new") (param i32) (result anyref) (struct.new $n (local.get 0)))
+// (func (export "get") (param anyref) (result i32)
+//   (struct.get $n 0 (ref.cast (ref $n) (local.get 0))))
+const BOX: [u8; 81] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x0f\x03\x5f\x01\x7f\x00\x60\x01\x7f\x01\x6e\x60\x01\x6e\x01\x7f\x03\x03\x02\x01\x02\x07\x0d\x02\x03\x6e\x65\x77\x00\x00\x03\x67\x65\x74\x00\x01\x0a\x15\x02\x07\x00\x20\x00\xfb\x00\x00\x0b\x0b\x00\x20\x00\xfb\x16\x00\xfb\x02\x00\x00\x0b\x00\x0b\x04\x6e\x61\x6d\x65\x04\x04\x01\x00\x01\x6e"
+
+test "a reference the host holds survives" {
+    provide { Host.None, Jit.None, Alloc.Owned } {
+        let s = Store.new()
+        s.set_collect(.Stress)
+        let inst = s.instantiate(load(BOX)?, [])?
+        let .Some(.Func(make)) = s.export(inst, "new") else {
+            fail trap("no new")
+        }
+        let .Some(.Func(read)) = s.export(inst, "get") else {
+            fail trap("no get")
+        }
+
+        let held = s.invoke(make, [7])?[0]
+        s.hold(held)
+        let lost = s.invoke(make, [8])?[0]
+        assert s.invoke(make, [9])?[0] == lost
+        assert s.invoke(read, [held])? == [7]
+
+        // Released, its memory goes to the next object.
+        s.release(held)
+        assert s.invoke(make, [10])?[0] == held
+        s.close()
+    }
+}

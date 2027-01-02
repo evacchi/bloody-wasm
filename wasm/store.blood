@@ -7,8 +7,8 @@ namespace wasm
 //                             patched to store addresses (a copy-and-patch
 //                             step in its own right)
 //
-// References in slots: funcref = function address + 1, exnref = index in
-// `State.exns` + 1, others as in gc.blood; 0 is null.
+// References in slots: funcref = function address + 1, others as in gc.blood;
+// 0 is null.
 
 pub const PAGE_SIZE: u64 = 65536
 const MAX_PAGES_U64: u64 = 65536
@@ -227,11 +227,11 @@ priv struct Tries {
     n: u64
 }
 
-/// An exception: in flight, or kept for the references to it.
+/// An exception in flight.
 priv struct Exn {
     tag: u32
     args: Vec<u64>
-    /// Its reference, or 0 if it has none yet.
+    /// Its reference, to a copy in the heap, or 0 if it has none yet.
     id: u64
 }
 
@@ -246,9 +246,6 @@ priv struct State {
     heap: Heap
     /// The exception a run ended with, or is unwinding.
     thrown: Exn
-    /// Exceptions with references: `exns[ref - 1]`. Kept until the store
-    /// goes, for want of a collector.
-    exns: Vec<Exn>
     /// Return addresses of native frames; see `Jit`.
     shadow: Vec<u64>
     /// Per memory, the `funcs` words `Jit.run` takes (`JIT_FUNC_WORDS`),
@@ -271,7 +268,7 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         p: Program { code: [], funcs: [], types: TypeTable.new(), layouts: [], tags: [], handlers: [], tries: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, exns: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }
@@ -487,12 +484,14 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         s.st.tables.push(Table.new(TableType { elem: rename_val(t.ty.elem, r.types), ..t.ty }, init))
     }
     for e in m.elems {
-        let refs: Vec<u64> = []
+        // In place: making an item may collect, and the others must survive.
+        let at = s.st.elems.len()
+        r.elems.push(at.to_u32())
+        s.st.elems.push([])
         for item in e.items {
-            refs.push(s.eval(r, item)?.lo)
+            let v = s.eval(r, item)?
+            s.st.elems[at].push(v.lo)
         }
-        r.elems.push(s.st.elems.len().to_u32())
-        s.st.elems.push(refs)
     }
     for d in m.datas {
         r.datas.push(s.st.datas.len().to_u32())
@@ -649,10 +648,10 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
                 ctx[JIT_CTX_TARGET] = target
                 continue
             }
-            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
         } else if code == JIT_THROW {
             raise(p, mut st, slots, here.fp, p.code[pc])?
-            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
         } else if code == JIT_TAIL {
             // The first frame's tail call to code it can't jump to ends this
             // run and starts the callee's: taking turns, the two never nest.
@@ -674,7 +673,7 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
                 ctx[JIT_CTX_TARGET] = target
                 continue
             }
-            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx) ?? return .Threw
+            from = native_catch(p, mut st, mut slots, at, pc, here, mut ctx)? ?? return .Threw
         } else {
             fail jit_trap(code)
         }
@@ -694,12 +693,12 @@ priv fn native_call(p: Program, mut st: State, mut slots: Vec<u64>, fi: FuncInst
 // Returns where to resume, `ctx` set to match. Out of line: inlined, it slows
 // every host call by about 2%.
 @inline(never)
-priv fn native_catch(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, pc: u64, here: Nest, mut ctx: Vec<u64>) -> Option<u64> needs { Jit } {
+priv fn native_catch(p: Program, mut st: State, mut slots: Vec<u64>, at: Nest, pc: u64, here: Nest, mut ctx: Vec<u64>) -> Option<u64> needs { Jit, Alloc } fails { Trap } {
     let op = pc
     let f = here
     while true {
         if handler_of(p, op, st.thrown.tag) is .Some(h) {
-            deliver(mut st, mut slots, f.fp, h.h)
+            deliver(p, mut st, mut slots, f.fp, h.h)?
             ctx[JIT_CTX_FRAME] = f.fp
             ctx[JIT_CTX_DEPTH] = f.depth
             ctx[JIT_CTX_SHADOW] = f.shadow

@@ -78,7 +78,5 @@ priv fn owned_read(b: Vec<u8>, at: u64, mut dst: [u8]) {
 }
 
 priv fn owned_fill(mut b: Vec<u8>, at: u64, n: u64, v: u8) {
-    for k in 0..n {
-        b[at + k] = v
-    }
+    std.slice.fill(mut b[at..at + n], v)
 }

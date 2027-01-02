@@ -1382,7 +1382,7 @@ priv fn gc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             let cell = c.get_cell(fs[i], op, STRUCT_GET)?
             let a = c.pop(nullable(.Def(ty)))?
             let d = c.push(unpacked(fs[i]))
-            c.emit(.StructGet { d, a, at: struct_layout(fs).fields[i].at, cell })
+            c.emit(.StructGet { d, a, at: struct_layout(c.types, fs).fields[i].at, cell })
         }
         STRUCT_SET => {
             let (ty, fs) = c.struct_type(env)?
@@ -1392,7 +1392,7 @@ priv fn gc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             }
             let v = c.pop(unpacked(fs[i]))?
             let a = c.pop(nullable(.Def(ty)))?
-            let f = struct_layout(fs).fields[i]
+            let f = struct_layout(c.types, fs).fields[i]
             c.emit(.StructSet { a, v, at: f.at, cell: f.cell })
         }
 

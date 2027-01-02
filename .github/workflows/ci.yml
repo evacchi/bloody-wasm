@@ -31,3 +31,6 @@ jobs:
 
       - name: Spec tests (interpreter)
         run: out/spectest --interp
+
+      - name: Spec tests (collecting garbage at every chance)
+        run: out/spectest --gc-stress

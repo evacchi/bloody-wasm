@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798899069349,
+  "lastUpdate": 1798899133783,
   "repoUrl": "https://github.com/evacchi/bloody-wasm",
   "entries": {
     "bloodywasm interpreter (x86-64)": [
@@ -3968,6 +3968,128 @@ window.BENCHMARK_DATA = {
             "value": 1.74,
             "unit": "ms",
             "extra": "median of 3 (warmup 0); samples ms: 1.7, 1.7, 1.7"
+          }
+        ]
+      }
+    ],
+    "bloodywasm (arm64, Neoverse-V3)": [
+      {
+        "commit": {
+          "author": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "committer": {
+            "email": "evacchi@users.noreply.github.com",
+            "name": "Edoardo Vacchi",
+            "username": "evacchi"
+          },
+          "distinct": true,
+          "id": "c15e9f4ffa0f497f1a1bdebca9a3abcd9ce824a4",
+          "message": "Allocate and access objects in native code\n\nEvery struct, array and cast op left native code for the interpreter,\nabout 16 ns each time. Now they are templates on arm64 and x86-64.\n\nNative code allocates by moving the top of the heap's current chunk. Only\nwhen the chunk is full does it exit, with JIT_REFILL: Blood collects or\ncuts a new chunk, and the allocation tries again. Registers are stored\nand reloaded on that path alone, so the usual one keeps them.\n\nCasts walk a table of each type's parent. Null references, bounds and\nfailed casts trap directly.\n\nAllocating a small object takes 6 ns instead of 29; a field or element\naccess, or a cast, under 1 ns instead of 16. Host calls are 2% slower.\n\nBulk array ops, array.new of v128 and casts to function types still exit.",
+          "timestamp": "2027-01-02T11:53:40+01:00",
+          "tree_id": "78aa0f03e8adcbc035b7ad85789fdb54d6504757",
+          "url": "https://github.com/evacchi/bloody-wasm/commit/c15e9f4ffa0f497f1a1bdebca9a3abcd9ce824a4"
+        },
+        "date": 1798899131767,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "shootout-base64",
+            "value": 129.398,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 129.3, 129.4, 129.6"
+          },
+          {
+            "name": "shootout-ctype",
+            "value": 345.8,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 345.8, 345.8, 345.8"
+          },
+          {
+            "name": "shootout-ed25519",
+            "value": 2747.756,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2747.6, 2747.8, 2748.8"
+          },
+          {
+            "name": "shootout-fib2",
+            "value": 1008.977,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1009.0, 1009.0, 1009.2"
+          },
+          {
+            "name": "shootout-gimli",
+            "value": 1.609,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.6, 1.6, 1.6"
+          },
+          {
+            "name": "shootout-heapsort",
+            "value": 906.565,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 905.0, 906.6, 908.4"
+          },
+          {
+            "name": "shootout-keccak",
+            "value": 3.414,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 3.4, 3.4, 3.4"
+          },
+          {
+            "name": "shootout-matrix",
+            "value": 160.791,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 160.8, 160.8, 160.8"
+          },
+          {
+            "name": "shootout-memmove",
+            "value": 16.417,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 16.4, 16.4, 16.4"
+          },
+          {
+            "name": "shootout-minicsv",
+            "value": 458.061,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 457.0, 458.1, 463.5"
+          },
+          {
+            "name": "shootout-random",
+            "value": 149.754,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 149.7, 149.8, 149.8"
+          },
+          {
+            "name": "shootout-seqhash",
+            "value": 2627.936,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 2627.3, 2627.9, 2628.2"
+          },
+          {
+            "name": "shootout-sieve",
+            "value": 322.86,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 322.8, 322.9, 322.9"
+          },
+          {
+            "name": "shootout-switch",
+            "value": 45.354,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 45.3, 45.4, 45.4"
+          },
+          {
+            "name": "shootout-xblabla20",
+            "value": 1.004,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.0, 1.0, 1.0"
+          },
+          {
+            "name": "shootout-xchacha20",
+            "value": 1.404,
+            "unit": "ms",
+            "extra": "median of 3 (warmup 0); samples ms: 1.4, 1.4, 1.4"
           }
         ]
       }

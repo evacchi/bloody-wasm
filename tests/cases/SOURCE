@@ -8,3 +8,8 @@ where a test inspected globals or memory. Expected values come from
 wazero's tests, or from running wazero where a test only checked for
 no error or for interpreter/compiler agreement.
 failing/ holds ported cases bloody-wasm fails; build.sh skips them.
+
+wazero_issues.wast: repros of issues in wazero's tracker, numbered there.
+gc_casts.wast, tail_wide.wast: from wazero-next's core/jit_gc_test.go and
+core/testdata/jit/tail.wat; most of wazero_issues.wast is from its
+core/testdata/wazero.

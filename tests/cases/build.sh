@@ -19,9 +19,9 @@ cp "$SRC"/*.wast "$TMP"/ 2>/dev/null || true
 for w in "$TMP"/*.wast; do
     name="$(basename "$w" .wast)"
     # From $TMP, so the json names the script without a temp path.
-    # wast2json can't read the GC proposal's.
+    # wast2json can't read all of Wasm 3.0.
     case "$name" in
-    gc*) (cd "$TMP" && wasm-tools json-from-wast "$name.wast" --wasm-dir "$OUT" -o "$OUT/$name.json") ;;
+    gc* | tail_wide | wazero_issues) (cd "$TMP" && wasm-tools json-from-wast "$name.wast" --wasm-dir "$OUT" -o "$OUT/$name.json") ;;
     *) (cd "$TMP" && wast2json "$name.wast" -o "$OUT/$name.json") ;;
     esac
 

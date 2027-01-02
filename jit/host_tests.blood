@@ -1,0 +1,45 @@
+namespace jit
+
+// wazero#2371: an i32 result with its upper half set must equal the i32.
+//
+// (import "env" "echo" (func $echo (param i32) (result i32)))
+// (func (export "ne") (result i32) (i32.ne (call $echo (i32.const -1)) (i32.const -1)))
+// (func (export "extend") (result i64) (i64.extend_i32_u (call $echo (i32.const -1))))
+// (func (export "shr") (result i32) (i32.shr_u (call $echo (i32.const -1)) (i32.const 31)))
+const DIRTY_RESULT: [u8; 114] = b"\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x0e\x03\x60\x01\x7f\x01\x7f\x60\x00\x01\x7f\x60\x00\x01\x7e\x02\x0c\x01\x03\x65\x6e\x76\x04\x65\x63\x68\x6f\x00\x00\x03\x04\x03\x01\x02\x01\x07\x15\x03\x02\x6e\x65\x00\x01\x06\x65\x78\x74\x65\x6e\x64\x00\x02\x03\x73\x68\x72\x00\x03\x0a\x1d\x03\x09\x00\x41\x7f\x10\x00\x41\x7f\x47\x0b\x07\x00\x41\x7f\x10\x00\xad\x0b\x09\x00\x41\x7f\x10\x00\x41\x1f\x76\x0b\x00\x0e\x04\x6e\x61\x6d\x65\x01\x07\x01\x00\x04\x65\x63\x68\x6f"
+
+const LOW32: u64 = 0xffff_ffff
+
+/// Every host function returns all ones.
+pub layer jit.DirtyHost: wasm.Host {
+    fn call(id: u64, args: [u64], mut results: Vec<u64>, mut mem: wasm.Memory) fails { wasm.Trap } {
+        results.push(ALL_ONES)
+    }
+}
+
+// What `ne`, `extend` and `shr` return.
+priv fn dirty_results() -> Vec<u64> needs { wasm.Host, wasm.Jit, wasm.Alloc } fails { wasm.DecodeError, wasm.ValidateError, wasm.LinkError, wasm.Trap } {
+    let s = wasm.Store.new()
+    let echo = s.add_host_func(wasm.FuncType { params: [.I32], results: [.I32] }, 0)
+    let inst = s.instantiate(wasm.load(DIRTY_RESULT)?, [echo])?
+    let out: Vec<u64> = []
+    for name in ["ne", "extend", "shr"] {
+        if s.export(inst, name) is .Some(.Func(f)) {
+            out.push(s.invoke(f, [])?[0])
+        }
+    }
+    s.close()
+    out
+}
+
+test "an i32 a host returns has 32 bits: native" {
+    provide { Rt, Native, wasm.Alloc.Owned, Heap, DirtyHost } {
+        assert dirty_results()? == [0, LOW32, 1]
+    }
+}
+
+test "an i32 a host returns has 32 bits: interpreter" {
+    provide { Rt, wasm.Jit.None, wasm.Alloc.Owned, Heap, DirtyHost } {
+        assert dirty_results()? == [0, LOW32, 1]
+    }
+}

@@ -56,6 +56,9 @@ pub enum ValType {
 
 pub const FUNC_REF: ValType = ValType.Ref { null: .Nullable, heap: .Func }
 
+const ANY_REF: ValType = ValType.Ref { null: .Nullable, heap: .Any }
+const EXTERN_REF: ValType = ValType.Ref { null: .Nullable, heap: .Extern }
+
 pub fn ValType.is_ref(t: ValType) -> bool { t is .Ref { .. } }
 
 /// Whether a local of this type starts with a value: all but non-null references.

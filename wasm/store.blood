@@ -7,8 +7,8 @@ namespace wasm
 //                             patched to store addresses (a copy-and-patch
 //                             step in its own right)
 //
-// References in slots: funcref = function address + 1, externref = host
-// value + 1; 0 is null.
+// References in slots: funcref = function address + 1, exnref = index in
+// `State.exns` + 1, others as in gc.blood; 0 is null.
 
 pub const PAGE_SIZE: u64 = 65536
 const MAX_PAGES_U64: u64 = 65536
@@ -194,6 +194,8 @@ priv struct Program {
     code: Vec<Op>
     funcs: Vec<FuncInst>
     types: TypeTable
+    /// By type id.
+    layouts: Vec<Layout>
     tags: Vec<Tag>
     handlers: Vec<HandlerInst>
     /// Functions with handlers, by `entry`.
@@ -241,6 +243,7 @@ priv struct State {
     global_types: Vec<GlobalType>
     elems: Vec<Vec<u64>>
     datas: Vec<Vec<u8>>
+    heap: Heap
     /// The exception a run ended with, or is unwinding.
     thrown: Exn
     /// Exceptions with references: `exns[ref - 1]`. Kept until the store
@@ -267,8 +270,8 @@ pub struct Store {
 
 pub fn Store.new() -> Store {
     Store {
-        p: Program { code: [], funcs: [], types: TypeTable.new(), tags: [], handlers: [], tries: [] },
-        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], thrown: Exn { tag: 0, args: [], id: NULL_REF }, exns: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
+        p: Program { code: [], funcs: [], types: TypeTable.new(), layouts: [], tags: [], handlers: [], tries: [] },
+        st: State { mems: [], tables: [], globals: [], global_types: [], elems: [], datas: [], heap: empty_heap(), thrown: Exn { tag: 0, args: [], id: NULL_REF }, exns: [], shadow: [], jit_funcs: [], jit_funcs_n: 0, host_out: [], no_mem: Memory.empty() },
         slots: [],
         insts: [],
     }
@@ -302,6 +305,7 @@ pub fn Store.close(move s: Store) needs { Alloc } {
     for m in move s.st.mems {
         m.free()
     }
+    Alloc.free(move s.st.heap.s)
 }
 
 pub fn Store.add_table(mut s: Store, t: TableType) -> Extern {
@@ -370,6 +374,8 @@ priv struct Reloc {
     datas: Vec<u32>
     /// Store type id of each of the module's.
     types: Vec<u32>
+    /// And of each of the binary's type indices.
+    type_at: Vec<u32>
 }
 
 priv fn link_error(why: str) -> LinkError {
@@ -407,7 +413,11 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         fail link_error("unknown import")
     }
 
-    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], tags: [], elems: [], datas: [], types: s.p.types.intern_all(c.types) }
+    let r = Reloc { base: 0, funcs: [], tables: [], mems: [], globals: [], tags: [], elems: [], datas: [], types: s.p.types.intern_all(c.types), type_at: [] }
+    for id in c.type_ids {
+        r.type_at.push(r.types[id])
+    }
+    add_layouts(mut s.p)
 
     // Imports.
     for i in 0..imports.len() {
@@ -467,19 +477,19 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         s.p.tags.push(Tag { ty: r.types[t], n: widths(ft.params) })
     }
     for g in m.globals {
-        let v = s.eval(r, g.init)
+        let v = s.eval(r, g.init)?
         r.globals.push(s.st.globals.len().to_u32())
         push_global(mut s.st, GlobalType { val: rename_val(g.ty.val, r.types), ..g.ty }, v.lo, v.hi)
     }
     for t in m.tables {
-        let init = if t.init is .Some(e) { s.eval(r, e).lo } else { NULL_REF }
+        let init = if t.init is .Some(e) { s.eval(r, e)?.lo } else { NULL_REF }
         r.tables.push(s.st.tables.len().to_u32())
         s.st.tables.push(Table.new(TableType { elem: rename_val(t.ty.elem, r.types), ..t.ty }, init))
     }
     for e in m.elems {
         let refs: Vec<u64> = []
         for item in e.items {
-            refs.push(s.eval(r, item).lo)
+            refs.push(s.eval(r, item)?.lo)
         }
         r.elems.push(s.st.elems.len().to_u32())
         s.st.elems.push(refs)
@@ -536,7 +546,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         let addr = r.elems[i]
         match e.mode {
             .Active { table, offset } => {
-                let at = s.eval(r, offset).lo
+                let at = s.eval(r, offset)?.lo
                 let n = s.st.elems[addr].len()
                 table_init(mut s.st, r.tables[table], addr, at, 0, n)?
                 s.st.elems[addr] = []
@@ -549,7 +559,7 @@ pub fn Store.instantiate(mut s: Store, move c: Compiled, imports: Vec<Extern>) -
         let d = m.datas[i]
         let addr = r.datas[i]
         if d.mode is .Active { memory, offset } {
-            let at = s.eval(r, offset).lo
+            let at = s.eval(r, offset)?.lo
             let n = s.st.datas[addr].len()
             memory_init(mut s.st, r.mems[memory], addr, at, 0, n)?
             s.st.datas[addr] = []
@@ -794,19 +804,55 @@ priv fn call_out(p: Program, mut st: State, mut slots: Vec<u64>, mem: u32, op: O
 }
 
 // Evaluates a validated constant expression. Only a v128 has a high half.
-priv fn Store.eval(s: Store, r: Reloc, expr: Vec<ConstInstr>) -> V128 {
-    let stack: Vec<V128> = []
+//   i32.const 1; i32.const 2; struct.new $pair    stack: [1, 2] ─▶ [ref]
+priv fn Store.eval(mut s: Store, r: Reloc, expr: Vec<ConstInstr>) -> V128 needs { Alloc } fails { Trap } {
+    // A frame's operand stack, slot for slot: ops run on it as in code.
+    let stack: Vec<u64> = []
     for i in expr {
-        let v: V128 = if i is .Arith(op) {
-            let b = stack.pop() ?? V128 { lo: 0, hi: 0 }
-            let a = stack.pop() ?? V128 { lo: 0, hi: 0 }
-            V128 { lo: const_arith(op, a.lo, b.lo), hi: 0 }
-        } else {
-            s.eval_one(r, i)
+        if i is .Arith(op) {
+            let n = stack.len()
+            stack[n - 2] = const_arith(op, stack[n - 2], stack[n - 1])
+            stack.truncate(n - 1)
+            continue
         }
-        stack.push(v)
+        if const_op(s.p, r, i, stack.len().to_u32()) is .Some((op, d)) {
+            // Room for a result that replaces no operand.
+            stack.push(0)
+            gc_op(s.p, mut s.st, mut stack, 0, op)?
+            stack.truncate(d.to_u64() + 1)
+            continue
+        }
+        s.push_const(r, i, mut stack)
     }
-    stack[0]
+    V128 { lo: stack[0], hi: if stack.len() > 1 { stack[1] } else { 0 } }
+}
+
+// The op that runs `i` with `top` slots on the stack, and its result's slot.
+priv fn const_op(p: Program, r: Reloc, i: ConstInstr, top: u32) -> Option<(Op, u32)> {
+    match i {
+        .StructNew(t) => {
+            let ty = r.type_at[t]
+            let base = top
+            for f in p.layouts[ty].fields {
+                base -= cell_slots(f.cell)
+            }
+            .Some((.StructNew { ty, base }, base))
+        }
+        .StructNewDefault(t) => .Some((.StructNewDefault { ty: r.type_at[t], d: top }, top)),
+        .ArrayNew(t) => {
+            let ty = r.type_at[t]
+            let base = top - 1 - cell_slots(elem_of(p, ty))
+            .Some((.ArrayNew { ty, base, n: top - 1 }, base))
+        }
+        .ArrayNewDefault(t) => .Some((.ArrayNewDefault { ty: r.type_at[t], d: top - 1 }, top - 1)),
+        .ArrayNewFixed { ty: t, n } => {
+            let ty = r.type_at[t]
+            let base = top - n * cell_slots(elem_of(p, ty))
+            .Some((.ArrayNewFixed { ty, base, n }, base))
+        }
+        .RefI31 => .Some((.RefI31(Un { d: top - 1, a: top - 1 }), top - 1)),
+        _ => .None,
+    }
 }
 
 priv fn const_arith(op: ConstOp, a: u64, b: u64) -> u64 {
@@ -820,22 +866,28 @@ priv fn const_arith(op: ConstOp, a: u64, b: u64) -> u64 {
     }
 }
 
-priv fn Store.eval_one(s: Store, r: Reloc, i: ConstInstr) -> V128 {
-    let lo: u64 = match i {
-        .V128 { lo, hi } => return V128 { lo, hi },
+priv fn Store.push_const(s: Store, r: Reloc, i: ConstInstr, mut stack: Vec<u64>) {
+    match i {
+        .V128 { lo, hi } => {
+            stack.push(lo)
+            stack.push(hi)
+        }
         .GlobalGet(g) => {
             let at = r.globals[g]
-            let hi = if s.st.global_types[at].val == .V128 { s.st.globals[at + 1] } else { 0 }
-            return V128 { lo: s.st.globals[at], hi }
+            stack.push(s.st.globals[at])
+            if s.st.global_types[at].val == .V128 {
+                stack.push(s.st.globals[at + 1])
+            }
         }
-        .I32(v) => v.to_u32().to_u64(),
-        .I64(v) => v.to_u64(),
-        .F32(v) => v.to_u64(),
-        .F64(v) => v,
-        .RefNull(_) | .Arith(_) => NULL_REF,
-        .RefFunc(f) => r.funcs[f].to_u64() + 1,
+        .I32(v) => stack.push(v.to_u32().to_u64()),
+        .I64(v) => stack.push(v.to_u64()),
+        .F32(v) => stack.push(v.to_u64()),
+        .F64(v) => stack.push(v),
+        .RefNull(_) => stack.push(NULL_REF),
+        .RefFunc(f) => stack.push(r.funcs[f].to_u64() + 1),
+        // Conversions keep the bits; `eval` runs the rest.
+        _ => {}
     }
-    V128 { lo, hi: 0 }
 }
 
 // Rewrites module-local indices to store addresses and branch targets to absolute op indices.
@@ -850,6 +902,17 @@ priv fn relocate(op: Op, r: Reloc) -> Op {
         .CallIndirect { ty, table, idx, base } => .CallIndirect { ty: r.types[ty], table: r.tables[table], idx, base },
         .TailCall { func, base, n } => .TailCall { func: r.funcs[func], base, n },
         .TailCallIndirect { ty, table, idx, base, n } => .TailCallIndirect { ty: r.types[ty], table: r.tables[table], idx, base, n },
+        .StructNew { ty, base } => .StructNew { ty: r.types[ty], base },
+        .StructNewDefault { ty, d } => .StructNewDefault { ty: r.types[ty], d },
+        .ArrayNew { ty, base, n } => .ArrayNew { ty: r.types[ty], base, n },
+        .ArrayNewDefault { ty, d } => .ArrayNewDefault { ty: r.types[ty], d },
+        .ArrayNewFixed { ty, base, n } => .ArrayNewFixed { ty: r.types[ty], base, n },
+        .ArrayNewData { ty, data, base } => .ArrayNewData { ty: r.types[ty], data: r.datas[data], base },
+        .ArrayNewElem { ty, elem, base } => .ArrayNewElem { ty: r.types[ty], elem: r.elems[elem], base },
+        .ArrayInitData { data, base, cell } => .ArrayInitData { data: r.datas[data], base, cell },
+        .ArrayInitElem { elem, base } => .ArrayInitElem { elem: r.elems[elem], base },
+        .RefTest { d, a, null, heap: .Def(t) } => .RefTest { d, a, null, heap: .Def(r.types[t]) },
+        .RefCast { a, null, heap: .Def(t) } => .RefCast { a, null, heap: .Def(r.types[t]) },
         .Throw { tag, base } => .Throw { tag: r.tags[tag], base },
         .GlobalGet { d, g } => .GlobalGet { d, g: r.globals[g] },
         .GlobalSet { g, s } => .GlobalSet { g: r.globals[g], s },

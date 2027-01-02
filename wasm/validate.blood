@@ -54,6 +54,8 @@ pub struct Compiled {
     pub module: Module
     /// The types the module's type indices and references name.
     pub types: TypeTable
+    /// The id in `types` of each of the binary's type indices.
+    pub type_ids: Vec<u32>
     pub funcs: Vec<Func>
 }
 
@@ -96,7 +98,7 @@ pub fn compile(move m: Module) -> Compiled fails { DecodeError, ValidateError } 
         let ty = env.funcs[imported + i]
         funcs.push(compile_func(env, ty, m.codes[i])?)
     }
-    Compiled { module: m, types: env.types, funcs }
+    Compiled { module: m, types: env.types, type_ids: env.type_ids, funcs }
 }
 
 /// Decodes, validates and lowers a module binary.
@@ -425,6 +427,10 @@ pub fn check_const(env: Env, expr: Vec<ConstInstr>, want: ValType, globals: u64)
             stack.push(t)
             continue
         }
+        if gc_const_type(env, i, mut stack)? is .Some(t) {
+            stack.push(t)
+            continue
+        }
         stack.push(const_type(env, i, globals)?)
     }
     if stack.len() != 1 || !val_sub(types_of(env.types), stack[0], want) {
@@ -465,5 +471,85 @@ priv fn const_type(env: Env, i: ConstInstr, globals: u64) -> ValType fails { Val
             gt.val
         }
         .Arith(op) => const_op_type(op),
+        _ => fail invalid("constant expression required"),
+    }
+}
+
+// The type `i` pushes if it makes or converts a reference; pops its operands.
+priv fn gc_const_type(env: Env, i: ConstInstr, mut stack: Vec<ValType>) -> Option<ValType> fails { ValidateError } {
+    match i {
+        .StructNew(t) => {
+            let id = type_id(env.type_ids, t)?
+            let fs = need_struct(types_of(env.types), id)?
+            for k in 0..fs.len() {
+                let _ = pop_const(env, mut stack, unpacked(fs[fs.len() - 1 - k]))?
+            }
+            .Some(new_ref(id))
+        }
+        .StructNewDefault(t) => {
+            let id = type_id(env.type_ids, t)?
+            need_defaults(need_struct(types_of(env.types), id)?)?
+            .Some(new_ref(id))
+        }
+        .ArrayNew(t) => {
+            let id = type_id(env.type_ids, t)?
+            let f = need_array(types_of(env.types), id)?
+            let _ = pop_const(env, mut stack, .I32)?
+            let _ = pop_const(env, mut stack, unpacked(f))?
+            .Some(new_ref(id))
+        }
+        .ArrayNewDefault(t) => {
+            let id = type_id(env.type_ids, t)?
+            need_defaults([need_array(types_of(env.types), id)?])?
+            let _ = pop_const(env, mut stack, .I32)?
+            .Some(new_ref(id))
+        }
+        .ArrayNewFixed { ty, n } => {
+            let id = type_id(env.type_ids, ty)?
+            let f = need_array(types_of(env.types), id)?
+            for _ in 0..n {
+                let _ = pop_const(env, mut stack, unpacked(f))?
+            }
+            .Some(new_ref(id))
+        }
+        .RefI31 => {
+            let _ = pop_const(env, mut stack, .I32)?
+            .Some(.Ref { null: .NonNull, heap: .I31 })
+        }
+        .AnyConvertExtern => .Some(converted(pop_const(env, mut stack, EXTERN_REF)?, .Any)),
+        .ExternConvertAny => .Some(converted(pop_const(env, mut stack, ANY_REF)?, .Extern)),
+        _ => .None,
+    }
+}
+
+priv fn pop_const(env: Env, mut stack: Vec<ValType>, want: ValType) -> ValType fails { ValidateError } {
+    let t = stack.pop() ?? fail invalid("type mismatch")
+    if !val_sub(types_of(env.types), t, want) {
+        fail invalid("type mismatch")
+    }
+    t
+}
+
+/// A reference to a new object of type `id`.
+priv fn new_ref(id: u32) -> ValType { .Ref { null: .NonNull, heap: .Def(id) } }
+
+/// Reference `t`, now to `heap`; null if it was.
+priv fn converted(t: ValType, heap: HeapType) -> ValType {
+    if t is .Ref { null, .. } { .Ref { null, heap } } else { t }
+}
+
+priv fn need_struct(ts: [SubType], id: u32) -> Vec<FieldType> fails { ValidateError } {
+    if ts[id].comp is .Struct(fs) { fs.clone() } else { fail invalid("type mismatch") }
+}
+
+priv fn need_array(ts: [SubType], id: u32) -> FieldType fails { ValidateError } {
+    if ts[id].comp is .Array(f) { f } else { fail invalid("type mismatch") }
+}
+
+priv fn need_defaults(fs: Vec<FieldType>) fails { ValidateError } {
+    for f in fs {
+        if !unpacked(f).has_default() {
+            fail invalid("type mismatch")
+        }
     }
 }

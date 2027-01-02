@@ -1227,10 +1227,17 @@ priv fn instr(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
             let d = c.push(.Ref { null: .NonNull, heap: .Def(env.funcs[f]) })
             c.emit(.RefFunc { d, f })
         }
+        0xd3 => {
+            let b = c.pop(EQ_REF)?
+            let a = c.pop(EQ_REF)?
+            let d = c.push(.I32)
+            c.emit(.I64Eq(Bin { d, a, b }))
+        }
         0xd4 => c.as_non_null()?,
         0xd5 => c.br_on_null()?,
         0xd6 => c.br_on_non_null()?,
 
+        0xfb => gc(mut c, env)?,
         0xfc => misc(mut c, env)?,
         0xfd => simd(mut c, env)?,
         _ => fail c.r.fail("illegal opcode"),
@@ -1262,6 +1269,304 @@ priv fn br_if(mut c: Fc, l: u32, cond: u32) fails { ValidateError } {
     c.branch(l)?
     let here = c.pc()
     c.patch(skip, here)
+}
+
+// ── Structs, arrays, casts (0xFB prefix) ────────────────────────────────
+
+const EQ_REF: ValType = ValType.Ref { null: .Nullable, heap: .Eq }
+
+/// Elements of an `array.new_fixed`, as the JS API limits them: in dead
+/// code nothing else bounds the count.
+const MAX_FIXED: u32 = 10_000
+
+priv fn nullable(heap: HeapType) -> ValType { .Ref { null: .Nullable, heap } }
+
+/// A struct type immediate: its id and fields.
+priv fn Fc.struct_type(mut c: Fc, env: Env) -> (u32, Vec<FieldType>) fails { DecodeError, ValidateError } {
+    let id = type_id(env.type_ids, c.r.u32()?)?
+    (id, need_struct(c.types, id)?)
+}
+
+priv fn Fc.array_type(mut c: Fc, env: Env) -> (u32, FieldType) fails { DecodeError, ValidateError } {
+    let id = type_id(env.type_ids, c.r.u32()?)?
+    (id, need_array(c.types, id)?)
+}
+
+priv fn Fc.mutable_array(mut c: Fc, env: Env) -> (u32, FieldType) fails { DecodeError, ValidateError } {
+    let (id, f) = c.array_type(env)?
+    if f.mutability != .Var {
+        fail c.invalid("immutable array")
+    }
+    (id, f)
+}
+
+priv fn Fc.heap(mut c: Fc, env: Env) -> HeapType fails { DecodeError, ValidateError } {
+    resolve_heap(env.type_ids, heap_type(mut c.r)?)?
+}
+
+// How a get reads field `f`: a packed one names its sign, others can't.
+// `plain` is the opcode without one, followed by `_s` and `_u`.
+priv fn Fc.get_cell(c: Fc, f: FieldType, op: u32, plain: u32) -> Cell fails { ValidateError } {
+    let packed = !(f.store is .Val(_))
+    if packed == (op == plain) {
+        fail c.invalid("type mismatch")
+    }
+    let signed = op == plain + 1
+    match f.store {
+        .I8 if signed => .I8S,
+        .I16 if signed => .I16S,
+        other => cell_of(other),
+    }
+}
+
+// A segment an array of `f` can take bytes from.
+priv fn Fc.array_data(mut c: Fc, env: Env, f: FieldType) -> u32 fails { DecodeError, ValidateError } {
+    let data = c.r.u32()?
+    need_data(c, env, data)?
+    if unpacked(f).is_ref() {
+        fail c.invalid("array type is not numeric or vector")
+    }
+    data
+}
+
+priv fn Fc.array_elem(mut c: Fc, env: Env, f: FieldType) -> u32 fails { DecodeError, ValidateError } {
+    let elem = c.r.u32()?
+    let et = need_elem(c, env, elem)?
+    if !(f.store is .Val(t) && val_sub(c.types, et, t)) {
+        fail c.invalid("type mismatch")
+    }
+    elem
+}
+
+/// Pops a reference a cast to `to` may take.
+priv fn Fc.pop_cast(mut c: Fc, to: HeapType) -> u32 fails { ValidateError } {
+    let (from, a) = c.pop_ref()?
+    if from != .Bot && top_of(c.types, from) != top_of(c.types, to) {
+        fail c.invalid("type mismatch")
+    }
+    a
+}
+
+// A conversion keeps the bits, and the nullness.
+priv fn Fc.convert(mut c: Fc, from: ValType, to: HeapType) fails { ValidateError } {
+    let v = c.pop_any()?
+    let t = v.ty ?? ValType.Ref { null: .NonNull, heap: .Bot }
+    if !val_sub(c.types, t, from) {
+        fail c.invalid("type mismatch")
+    }
+    let _ = c.push_at(.Some(converted(t, to)), v.slot)
+}
+
+priv fn gc(mut c: Fc, env: Env) fails { DecodeError, ValidateError } {
+    let op = c.r.u32()?
+    match op {
+        STRUCT_NEW => {
+            let (ty, fs) = c.struct_type(env)?
+            let ts: Vec<ValType> = []
+            for f in fs {
+                ts.push(unpacked(f))
+            }
+            let base = c.pop_all(ts)?
+            c.push_at(.Some(new_ref(ty)), base)
+            c.emit(.StructNew { ty, base })
+        }
+        STRUCT_NEW_DEFAULT => {
+            let (ty, fs) = c.struct_type(env)?
+            need_defaults(fs)?
+            let d = c.push(new_ref(ty))
+            c.emit(.StructNewDefault { ty, d })
+        }
+        STRUCT_GET | STRUCT_GET_S | STRUCT_GET_U => {
+            let (ty, fs) = c.struct_type(env)?
+            let i = c.field(fs)?
+            let cell = c.get_cell(fs[i], op, STRUCT_GET)?
+            let a = c.pop(nullable(.Def(ty)))?
+            let d = c.push(unpacked(fs[i]))
+            c.emit(.StructGet { d, a, at: struct_layout(fs).fields[i].at, cell })
+        }
+        STRUCT_SET => {
+            let (ty, fs) = c.struct_type(env)?
+            let i = c.field(fs)?
+            if fs[i].mutability != .Var {
+                fail c.invalid("immutable field")
+            }
+            let v = c.pop(unpacked(fs[i]))?
+            let a = c.pop(nullable(.Def(ty)))?
+            let f = struct_layout(fs).fields[i]
+            c.emit(.StructSet { a, v, at: f.at, cell: f.cell })
+        }
+
+        ARRAY_NEW => {
+            let (ty, f) = c.array_type(env)?
+            let n = c.pop(.I32)?
+            let base = c.pop(unpacked(f))?
+            c.push_at(.Some(new_ref(ty)), base)
+            c.emit(.ArrayNew { ty, base, n })
+        }
+        ARRAY_NEW_DEFAULT => {
+            let (ty, f) = c.array_type(env)?
+            need_defaults([f])?
+            let d = c.pop(.I32)?
+            c.push_at(.Some(new_ref(ty)), d)
+            c.emit(.ArrayNewDefault { ty, d })
+        }
+        ARRAY_NEW_FIXED => {
+            let (ty, f) = c.array_type(env)?
+            let n = c.r.u32()?
+            if n > MAX_FIXED {
+                fail c.invalid("too many array elements")
+            }
+            let base = c.next_slot()
+            for _ in 0..n {
+                base = c.pop(unpacked(f))?
+            }
+            c.push_at(.Some(new_ref(ty)), base)
+            c.emit(.ArrayNewFixed { ty, base, n })
+        }
+        ARRAY_NEW_DATA => {
+            let (ty, f) = c.array_type(env)?
+            let data = c.array_data(env, f)?
+            let base = c.pop_all([.I32, .I32])?
+            c.push_at(.Some(new_ref(ty)), base)
+            c.emit(.ArrayNewData { ty, data, base })
+        }
+        ARRAY_NEW_ELEM => {
+            let (ty, f) = c.array_type(env)?
+            let elem = c.array_elem(env, f)?
+            let base = c.pop_all([.I32, .I32])?
+            c.push_at(.Some(new_ref(ty)), base)
+            c.emit(.ArrayNewElem { ty, elem, base })
+        }
+        ARRAY_GET | ARRAY_GET_S | ARRAY_GET_U => {
+            let (ty, f) = c.array_type(env)?
+            let cell = c.get_cell(f, op, ARRAY_GET)?
+            let i = c.pop(.I32)?
+            let a = c.pop(nullable(.Def(ty)))?
+            let d = c.push(unpacked(f))
+            c.emit(.ArrayGet { d, a, i, cell })
+        }
+        ARRAY_SET => {
+            let (ty, f) = c.mutable_array(env)?
+            let v = c.pop(unpacked(f))?
+            let i = c.pop(.I32)?
+            let a = c.pop(nullable(.Def(ty)))?
+            c.emit(.ArraySet { a, i, v, cell: cell_of(f.store) })
+        }
+        ARRAY_LEN => {
+            let a = c.pop(nullable(.Array))?
+            let d = c.push(.I32)
+            c.emit(.ArrayLen(Un { d, a }))
+        }
+        ARRAY_FILL => {
+            let (ty, f) = c.mutable_array(env)?
+            let base = c.pop_all([nullable(.Def(ty)), .I32, unpacked(f), .I32])?
+            c.emit(.ArrayFill { base, cell: cell_of(f.store) })
+        }
+        ARRAY_COPY => {
+            let (to, tf) = c.mutable_array(env)?
+            let (from, ff) = c.array_type(env)?
+            let fits = tf.store == ff.store || ff.store is .Val(x) && tf.store is .Val(y) && val_sub(c.types, x, y)
+            if !fits {
+                fail c.invalid("array types do not match")
+            }
+            let base = c.pop_all([nullable(.Def(to)), .I32, nullable(.Def(from)), .I32, .I32])?
+            c.emit(.ArrayCopy { base, cell: cell_of(tf.store) })
+        }
+        ARRAY_INIT_DATA => {
+            let (ty, f) = c.mutable_array(env)?
+            let data = c.array_data(env, f)?
+            let base = c.pop_all([nullable(.Def(ty)), .I32, .I32, .I32])?
+            c.emit(.ArrayInitData { data, base, cell: cell_of(f.store) })
+        }
+        ARRAY_INIT_ELEM => {
+            let (ty, f) = c.mutable_array(env)?
+            let elem = c.array_elem(env, f)?
+            let base = c.pop_all([nullable(.Def(ty)), .I32, .I32, .I32])?
+            c.emit(.ArrayInitElem { elem, base })
+        }
+
+        REF_TEST | REF_TEST_NULL => {
+            let heap = c.heap(env)?
+            let a = c.pop_cast(heap)?
+            let d = c.push(.I32)
+            c.emit(.RefTest { d, a, null: null_if(op == REF_TEST_NULL), heap })
+        }
+        REF_CAST | REF_CAST_NULL => {
+            let heap = c.heap(env)?
+            let null = null_if(op == REF_CAST_NULL)
+            let a = c.pop_cast(heap)?
+            c.emit(.RefCast { a, null, heap })
+            let _ = c.push_at(.Some(.Ref { null, heap }), a)
+        }
+        BR_ON_CAST | BR_ON_CAST_FAIL => c.br_on_cast(env, op)?,
+
+        ANY_CONVERT_EXTERN => c.convert(EXTERN_REF, .Any)?,
+        EXTERN_CONVERT_ANY => c.convert(ANY_REF, .Extern)?,
+        REF_I31 => c.emit(.RefI31(c.un(.I32, .Ref { null: .NonNull, heap: .I31 })?)),
+        I31_GET_S => c.emit(.I31GetS(c.un(nullable(.I31), .I32)?)),
+        I31_GET_U => c.emit(.I31GetU(c.un(nullable(.I31), .I32)?)),
+        _ => fail c.r.fail("illegal opcode"),
+    }
+}
+
+priv fn null_if(b: bool) -> Nullness {
+    if b { .Nullable } else { .NonNull }
+}
+
+priv fn Fc.field(mut c: Fc, fs: Vec<FieldType>) -> u64 fails { DecodeError, ValidateError } {
+    let i = c.r.u32()?
+    if i.to_u64() >= fs.len() {
+        fail c.invalid("unknown field $i")
+    }
+    i.to_u64()
+}
+
+// Flags of a br_on_cast: which of its two types are nullable.
+const CAST_FROM_NULL: u8 = 1
+const CAST_TO_NULL: u8 = 2
+const CAST_FLAGS_MAX: u8 = 3
+
+// The reference stays on the stack either way, as the target type if it
+// is one, or as what's left of the source type.
+priv fn Fc.br_on_cast(mut c: Fc, env: Env, op: u32) fails { DecodeError, ValidateError } {
+    let flags = c.r.byte()?
+    if flags > CAST_FLAGS_MAX {
+        fail c.r.fail("malformed br_on_cast flags")
+    }
+    let l = c.r.u32()?
+    let from_heap = c.heap(env)?
+    let from = ValType.Ref { null: null_if(flags & CAST_FROM_NULL != 0), heap: from_heap }
+    let heap = c.heap(env)?
+    let null = null_if(flags & CAST_TO_NULL != 0)
+    let to = ValType.Ref { null, heap }
+    if !val_sub(c.types, to, from) {
+        fail c.invalid("type mismatch")
+    }
+
+    // A null fails the cast only if the target excludes it.
+    let rest: ValType = if null == .Nullable { .Ref { null: .NonNull, heap: from_heap } } else { from }
+    let (taken, falls) = if op == BR_ON_CAST { (to, rest) } else { (rest, to) }
+
+    // As `null_test`, on a copy.
+    let slot = c.pop(from)?
+    c.push_at(.Some(from), slot)
+    let d = c.push(.I32)
+    c.emit(.Copy(Un { d, a: slot }))
+    c.emit(.RefTest { d, a: d, null, heap })
+    if op == BR_ON_CAST_FAIL {
+        c.emit(.I32Eqz(Un { d, a: d }))
+    }
+    let _ = c.pop(.I32)?
+    let _ = c.pop(from)?
+
+    c.push_at(.Some(taken), slot)
+    if c.label_types(l)?.is_empty() {
+        fail c.invalid("type mismatch")
+    }
+    c.check_label(l, .LabelTypes)?
+    br_if(mut c, l, d)?
+    let _ = c.pop_any()?
+    let _ = c.push_at(.Some(falls), slot)
 }
 
 // 0xFC prefix: saturating truncation and bulk memory/table ops.

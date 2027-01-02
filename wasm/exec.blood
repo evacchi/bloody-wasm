@@ -710,6 +710,9 @@ priv fn interp(p: Program, mut st: State, mut s: Vec<u64>, start: u64, start_mem
             .I64TruncSatF32U(x) => put(mut s, fp, x.d, i64_trunc_sat_f32_u(get(s, fp, x.a))),
             .I64TruncSatF64S(x) => put(mut s, fp, x.d, i64_trunc_sat_f64_s(get(s, fp, x.a))),
             .I64TruncSatF64U(x) => put(mut s, fp, x.d, i64_trunc_sat_f64_u(get(s, fp, x.a))),
+
+            // Structs, arrays and casts.
+            _ => gc_op(p, mut st, mut s, fp, op)?,
         }
     }
     .Returned

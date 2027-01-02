@@ -83,6 +83,40 @@ pub enum Op {
     TailCallIndirect { ty: u32, table: u32, idx: u32, base: u32, n: u32 }
     TailCallRef { f: u32, base: u32, n: u32 }
 
+    // Structs and arrays; see gc.blood. New objects replace their operands
+    // at `base`, and bulk ops read theirs from consecutive slots there.
+    StructNew { ty: u32, base: u32 }
+    StructNewDefault { ty: u32, d: u32 }
+    /// The field at offset `at` of the object in slot `a`.
+    StructGet { d: u32, a: u32, at: u32, cell: Cell }
+    StructSet { a: u32, v: u32, at: u32, cell: Cell }
+    /// `base = new [slot n](slot base)`.
+    ArrayNew { ty: u32, base: u32, n: u32 }
+    /// `d = new [slot d]`.
+    ArrayNewDefault { ty: u32, d: u32 }
+    /// `n` elements from slots.
+    ArrayNewFixed { ty: u32, base: u32, n: u32 }
+    /// Operands: src, count.
+    ArrayNewData { ty: u32, data: u32, base: u32 }
+    ArrayNewElem { ty: u32, elem: u32, base: u32 }
+    ArrayGet { d: u32, a: u32, i: u32, cell: Cell }
+    ArraySet { a: u32, i: u32, v: u32, cell: Cell }
+    ArrayLen(Un)
+    /// Operands: array, index, value, count.
+    ArrayFill { base: u32, cell: Cell }
+    /// Operands: dest array and index, source array and index, count.
+    ArrayCopy { base: u32, cell: Cell }
+    /// Operands: array, index, src, count.
+    ArrayInitData { data: u32, base: u32, cell: Cell }
+    ArrayInitElem { elem: u32, base: u32 }
+    RefI31(Un)
+    I31GetS(Un)
+    I31GetU(Un)
+    /// `d = slot a is a (ref null? heap)`.
+    RefTest { d: u32, a: u32, null: Nullness, heap: HeapType }
+    /// Traps unless it is.
+    RefCast { a: u32, null: Nullness, heap: HeapType }
+
     // Exceptions.
     /// Throws tag `tag` with the payload at slot `base`.
     Throw { tag: u32, base: u32 }

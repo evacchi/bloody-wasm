@@ -55,6 +55,7 @@ pub layer Alloc.Owned: Alloc {
     fn move_bytes(mut s: Storage, to: u64, from: u64, n: u64) { s.bytes.copy_within(to, from, n) }
 }
 
+@inline
 priv fn owned_load(b: Vec<u8>, at: u64, n: u64) -> u64 {
     let v: u64 = 0
     for k in 0..n {
@@ -63,6 +64,7 @@ priv fn owned_load(b: Vec<u8>, at: u64, n: u64) -> u64 {
     v
 }
 
+@inline
 priv fn owned_store(mut b: Vec<u8>, at: u64, n: u64, v: u64) {
     for k in 0..n {
         b[at + k] = (v >> (8 * k)).to_u8()

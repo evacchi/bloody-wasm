@@ -400,10 +400,61 @@ pub fn const_expr(mut r: Reader) -> Vec<ConstInstr> fails { DecodeError } {
             0x7c => .Arith(.I64Add),
             0x7d => .Arith(.I64Sub),
             0x7e => .Arith(.I64Mul),
+            0xfb => gc_const(mut r)?,
             0xfd => v128_const(mut r)?,
             _ => fail r.fail("constant expression required"),
         }
         out.push(i)
+    }
+}
+
+/// Opcodes after the 0xFB prefix.
+const STRUCT_NEW: u32 = 0
+const STRUCT_NEW_DEFAULT: u32 = 1
+const STRUCT_GET: u32 = 2
+const STRUCT_GET_S: u32 = 3
+const STRUCT_GET_U: u32 = 4
+const STRUCT_SET: u32 = 5
+const ARRAY_NEW: u32 = 6
+const ARRAY_NEW_DEFAULT: u32 = 7
+const ARRAY_NEW_FIXED: u32 = 8
+const ARRAY_NEW_DATA: u32 = 9
+const ARRAY_NEW_ELEM: u32 = 10
+const ARRAY_GET: u32 = 11
+const ARRAY_GET_S: u32 = 12
+const ARRAY_GET_U: u32 = 13
+const ARRAY_SET: u32 = 14
+const ARRAY_LEN: u32 = 15
+const ARRAY_FILL: u32 = 16
+const ARRAY_COPY: u32 = 17
+const ARRAY_INIT_DATA: u32 = 18
+const ARRAY_INIT_ELEM: u32 = 19
+const REF_TEST: u32 = 20
+const REF_TEST_NULL: u32 = 21
+const REF_CAST: u32 = 22
+const REF_CAST_NULL: u32 = 23
+const BR_ON_CAST: u32 = 24
+const BR_ON_CAST_FAIL: u32 = 25
+const ANY_CONVERT_EXTERN: u32 = 26
+const EXTERN_CONVERT_ANY: u32 = 27
+const REF_I31: u32 = 28
+const I31_GET_S: u32 = 29
+const I31_GET_U: u32 = 30
+
+priv fn gc_const(mut r: Reader) -> ConstInstr fails { DecodeError } {
+    match r.u32()? {
+        STRUCT_NEW => .StructNew(r.u32()?),
+        STRUCT_NEW_DEFAULT => .StructNewDefault(r.u32()?),
+        ARRAY_NEW => .ArrayNew(r.u32()?),
+        ARRAY_NEW_DEFAULT => .ArrayNewDefault(r.u32()?),
+        ARRAY_NEW_FIXED => {
+            let ty = r.u32()?
+            .ArrayNewFixed { ty, n: r.u32()? }
+        }
+        ANY_CONVERT_EXTERN => .AnyConvertExtern,
+        EXTERN_CONVERT_ANY => .ExternConvertAny,
+        REF_I31 => .RefI31,
+        _ => fail r.fail("constant expression required"),
     }
 }
 

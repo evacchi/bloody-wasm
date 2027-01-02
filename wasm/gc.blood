@@ -1,0 +1,422 @@
+namespace wasm
+
+// Structs, arrays and the references to them.
+//
+// Objects live in one byte heap, from `Alloc` like a linear memory. A
+// reference is an object's offset there, never an address:
+//
+//   slot value   0       null
+//                …000    object, at that offset
+//                …1      i31: (x << 1) | 1, in 32 bits
+//                …10     host value: (n << 2) | 2
+//
+//   object       [ type id: u32 | array length: u32 ][ fields or elements ]
+//
+// `any` and `extern` references share these, so converting between them is
+// a no-op. Fields are as wide as their type and aligned to it, at most to
+// 8; a subtype's first fields are where its parent's are.
+
+const HEADER: u64 = 8
+const LENGTH_AT: u64 = 4
+const OBJECT_ALIGN: u64 = 8
+const HEAP_FIRST: u64 = 1 << 16
+const HEAP_MAX: u64 = 1 << 32
+
+const I31_TAG: u64 = 1
+const TAG_MASK: u64 = 3
+const HOST_TAG: u64 = 2
+const HOST_SHIFT: u64 = 2
+
+/// The `externref` or `anyref` of host value `n`, below 2^62.
+pub fn host_ref(n: u64) -> u64 { (n << HOST_SHIFT) | HOST_TAG }
+
+priv fn is_object(r: u64) -> bool { r != NULL_REF && r & TAG_MASK == 0 }
+
+// ── Layout ──────────────────────────────────────────────────────────────
+
+/// How a field or element is stored. Packed ones widen on a read, by sign.
+@derive(Copy, Eq, Show)
+pub enum Cell {
+    I8S
+    I8U
+    I16S
+    I16U
+    W32
+    W64
+    V128
+}
+
+/// Bytes it takes in an object.
+priv fn cell_size(c: Cell) -> u64 {
+    match c {
+        .I8S | .I8U => 1,
+        .I16S | .I16U => 2,
+        .W32 => 4,
+        .W64 => 8,
+        .V128 => 16,
+    }
+}
+
+/// Slots its value takes.
+priv fn cell_slots(c: Cell) -> u32 {
+    if c == .V128 { 2 } else { 1 }
+}
+
+priv fn cell_of(f: FieldStore) -> Cell {
+    match f {
+        .I8 => .I8U,
+        .I16 => .I16U,
+        .Val(.I32) | .Val(.F32) => .W32,
+        .Val(.V128) => .V128,
+        .Val(_) => .W64,
+    }
+}
+
+/// The type a field's value has on the operand stack.
+priv fn unpacked(f: FieldType) -> ValType {
+    if f.store is .Val(t) { t } else { .I32 }
+}
+
+@derive(Copy)
+priv struct Field {
+    /// Offset from the object's start.
+    at: u32
+    cell: Cell
+}
+
+/// A type's objects: a struct's fields, or an array's first element.
+priv struct Layout {
+    fields: Vec<Field>
+    /// Bytes of a struct.
+    size: u64
+}
+
+priv fn struct_layout(fs: Vec<FieldType>) -> Layout {
+    let fields: Vec<Field> = []
+    let at = HEADER
+    for f in fs {
+        let cell = cell_of(f.store)
+        let size = cell_size(cell)
+        at = align_up(at, std.num.min(size, OBJECT_ALIGN))
+        fields.push(Field { at: at.to_u32(), cell })
+        at += size
+    }
+    Layout { fields, size: at }
+}
+
+priv fn layout_of(t: SubType) -> Layout {
+    match t.comp {
+        .Struct(fs) => struct_layout(fs),
+        .Array(f) => Layout { fields: [Field { at: HEADER.to_u32(), cell: cell_of(f.store) }], size: HEADER },
+        .Func(_) => Layout { fields: [], size: HEADER },
+    }
+}
+
+priv fn align_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Adds the layouts of the types new since the last time.
+priv fn add_layouts(mut p: Program) {
+    for i in p.layouts.len()..p.types.len() {
+        p.layouts.push(layout_of(types_of(p.types)[i]))
+    }
+}
+
+// ── The heap ────────────────────────────────────────────────────────────
+
+/// Objects, back to back in `8..top`; storage is reserved for the first.
+priv struct Heap {
+    s: Storage
+    len: u64
+    top: u64
+}
+
+priv fn empty_heap() -> Heap { Heap { s: Storage.of([]), len: 0, top: OBJECT_ALIGN } }
+
+// Room for `n` more bytes, zeroed.
+priv fn heap_reserve(mut h: Heap, n: u64) needs { Alloc } fails { Trap } {
+    let want = h.top + n
+    if want <= h.len {
+        return
+    }
+    if want > HEAP_MAX {
+        fail trap(TRAP_OUT_OF_MEMORY)
+    }
+
+    let len = std.num.min(std.num.max(want, std.num.max(h.len * 2, HEAP_FIRST)), HEAP_MAX)
+    if h.len == 0 {
+        h.s = Alloc.reserve(len, HEAP_MAX) ?? fail trap(TRAP_OUT_OF_MEMORY)
+    } else {
+        Alloc.grow(mut h.s, len)
+    }
+    h.len = len
+}
+
+/// A zeroed object of `size` bytes, header included.
+priv fn new_object(mut h: Heap, ty: u32, length: u64, size: u64) -> u64 needs { Alloc } fails { Trap } {
+    let n = align_up(size, OBJECT_ALIGN)
+    heap_reserve(mut h, n)?
+    let r = h.top
+    h.top += n
+    Alloc.store(mut h.s, r, HEADER, ty.to_u64() | (length << 32))
+    r
+}
+
+priv fn type_of(h: Heap, r: u64) -> u32 needs { Alloc } { Alloc.load(h.s, r, LENGTH_AT).to_u32() }
+
+priv fn length_of(h: Heap, r: u64) -> u64 needs { Alloc } { Alloc.load(h.s, r + LENGTH_AT, 4) }
+
+priv fn load_cell(h: Heap, at: u64, c: Cell) -> V128 needs { Alloc } {
+    if c == .V128 {
+        return V128 { lo: Alloc.load(h.s, at, HALF_SIZE), hi: Alloc.load(h.s, at + HALF_SIZE, HALF_SIZE) }
+    }
+    let v = Alloc.load(h.s, at, cell_size(c))
+    let lo = match c {
+        .I8S => i32_extend8_s(v),
+        .I16S => i32_extend16_s(v),
+        _ => v,
+    }
+    V128 { lo, hi: 0 }
+}
+
+priv fn store_cell(mut h: Heap, at: u64, c: Cell, v: V128) needs { Alloc } {
+    if c == .V128 {
+        Alloc.store(mut h.s, at, HALF_SIZE, v.lo)
+        Alloc.store(mut h.s, at + HALF_SIZE, HALF_SIZE, v.hi)
+        return
+    }
+    Alloc.store(mut h.s, at, cell_size(c), v.lo)
+}
+
+// ── Slots ───────────────────────────────────────────────────────────────
+
+priv fn get_cell(s: Vec<u64>, fp: u64, i: u32, c: Cell) -> V128 {
+    if c == .V128 { get2(s, fp, i) } else { V128 { lo: get(s, fp, i), hi: 0 } }
+}
+
+priv fn put_cell(mut s: Vec<u64>, fp: u64, i: u32, c: Cell, v: V128) {
+    if c == .V128 {
+        put2(mut s, fp, i, v)
+        return
+    }
+    put(mut s, fp, i, v.lo)
+}
+
+// ── Arrays ──────────────────────────────────────────────────────────────
+
+/// A new array of `n` zeroed elements.
+priv fn new_array(p: Program, mut h: Heap, ty: u32, n: u64) -> u64 needs { Alloc } fails { Trap } {
+    new_object(mut h, ty, n, HEADER + n * cell_size(elem_of(p, ty)))?
+}
+
+priv fn elem_of(p: Program, ty: u32) -> Cell { p.layouts[ty].fields[0].cell }
+
+/// The offset of elements `i..i + n` of array `r`, checked.
+priv fn elements(h: Heap, r: u64, i: u64, n: u64, c: Cell) -> u64 needs { Alloc } fails { Trap } {
+    if r == NULL_REF {
+        fail trap(TRAP_NULL_ARRAY)
+    }
+    let len = length_of(h, r)
+    if i > len || n > len - i {
+        fail trap(TRAP_ARRAY)
+    }
+    r + HEADER + i * cell_size(c)
+}
+
+priv fn fill_cells(mut h: Heap, at: u64, n: u64, c: Cell, v: V128) needs { Alloc } {
+    let size = cell_size(c)
+    for k in 0..n {
+        store_cell(mut h, at + k * size, c, v)
+    }
+}
+
+// Copies `n` elements from byte `src` of data segment `data` to heap offset `at`.
+priv fn from_data(mut st: State, data: u32, src: u64, at: u64, n: u64, c: Cell) needs { Alloc } {
+    Alloc.write(mut st.heap.s, at, st.datas[data].view_of()[src..src + n * cell_size(c)])
+}
+
+priv fn check_data(st: State, data: u32, src: u64, n: u64, c: Cell) fails { Trap } {
+    let have = st.datas[data].len()
+    if src > have || n * cell_size(c) > have - src {
+        fail trap(TRAP_MEMORY)
+    }
+}
+
+// The same, from an element segment: `n` references.
+priv fn from_elem(mut st: State, elem: u32, src: u64, at: u64, n: u64) needs { Alloc } {
+    for k in 0..n {
+        Alloc.store(mut st.heap.s, at + k * HALF_SIZE, HALF_SIZE, st.elems[elem][src + k])
+    }
+}
+
+priv fn check_elem(st: State, elem: u32, src: u64, n: u64) fails { Trap } {
+    let have = st.elems[elem].len()
+    if src > have || n > have - src {
+        fail trap(TRAP_TABLE)
+    }
+}
+
+// ── Casts ───────────────────────────────────────────────────────────────
+
+/// Whether reference `r` is a `(ref null? heap)`. Validation keeps `r` in
+/// `heap`'s hierarchy.
+priv fn is_a(p: Program, st: State, r: u64, null: Nullness, heap: HeapType) -> bool needs { Alloc } {
+    if r == NULL_REF {
+        return null == .Nullable
+    }
+    let ts = types_of(p.types)
+    match heap {
+        .Any | .Extern | .Func | .Exn => true,
+        .Eq => r & TAG_MASK != HOST_TAG,
+        .I31 => r & I31_TAG != 0,
+        .Struct => is_object(r) && ts[type_of(st.heap, r)].comp is .Struct(_),
+        .Array => is_object(r) && ts[type_of(st.heap, r)].comp is .Array(_),
+        .Def(t) => {
+            if ts[t].comp is .Func(_) {
+                return def_sub(ts, p.funcs[r - 1].ty, t)
+            }
+            is_object(r) && def_sub(ts, type_of(st.heap, r), t)
+        }
+        .NoAny | .NoFunc | .NoExtern | .NoExn | .Bot | .Rec(_) => false,
+    }
+}
+
+// ── Ops ─────────────────────────────────────────────────────────────────
+
+priv fn object_at(s: Vec<u64>, fp: u64, a: u32) -> u64 fails { Trap } {
+    let r = get(s, fp, a)
+    if r == NULL_REF {
+        fail trap(TRAP_NULL_STRUCT)
+    }
+    r
+}
+
+priv fn i31_at(s: Vec<u64>, fp: u64, a: u32) -> u64 fails { Trap } {
+    let r = get(s, fp, a)
+    if r == NULL_REF {
+        fail trap(TRAP_NULL_I31)
+    }
+    r
+}
+
+/// Runs op `op`, one of this file's, in the frame at `fp`.
+priv fn gc_op(p: Program, mut st: State, mut s: Vec<u64>, fp: u64, op: Op) needs { Alloc } fails { Trap } {
+    match op {
+        // Structs.
+        .StructNew { ty, base } => {
+            let lay = p.layouts[ty]
+            let r = new_object(mut st.heap, ty, 0, lay.size)?
+            let slot = base
+            for f in lay.fields {
+                store_cell(mut st.heap, r + f.at.to_u64(), f.cell, get_cell(s, fp, slot, f.cell))
+                slot += cell_slots(f.cell)
+            }
+            put(mut s, fp, base, r)
+        }
+        .StructNewDefault { ty, d } => put(mut s, fp, d, new_object(mut st.heap, ty, 0, p.layouts[ty].size)?),
+        .StructGet { d, a, at, cell } => {
+            let r = object_at(s, fp, a)?
+            put_cell(mut s, fp, d, cell, load_cell(st.heap, r + at.to_u64(), cell))
+        }
+        .StructSet { a, v, at, cell } => {
+            let r = object_at(s, fp, a)?
+            store_cell(mut st.heap, r + at.to_u64(), cell, get_cell(s, fp, v, cell))
+        }
+
+        // Arrays.
+        .ArrayNew { ty, base, n } => {
+            let c = elem_of(p, ty)
+            let len = g32(s, fp, n)
+            let r = new_array(p, mut st.heap, ty, len)?
+            fill_cells(mut st.heap, r + HEADER, len, c, get_cell(s, fp, base, c))
+            put(mut s, fp, base, r)
+        }
+        .ArrayNewDefault { ty, d } => {
+            let len = g32(s, fp, d)
+            put(mut s, fp, d, new_array(p, mut st.heap, ty, len)?)
+        }
+        .ArrayNewFixed { ty, base, n } => {
+            let c = elem_of(p, ty)
+            let r = new_array(p, mut st.heap, ty, n.to_u64())?
+            for k in 0..n {
+                let at = r + HEADER + k.to_u64() * cell_size(c)
+                store_cell(mut st.heap, at, c, get_cell(s, fp, base + k * cell_slots(c), c))
+            }
+            put(mut s, fp, base, r)
+        }
+        .ArrayNewData { ty, data, base } => {
+            let c = elem_of(p, ty)
+            let src = g32(s, fp, base)
+            let n = g32(s, fp, base + 1)
+            // Checked first: a huge `n` is out of bounds, not out of memory.
+            check_data(st, data, src, n, c)?
+            let r = new_array(p, mut st.heap, ty, n)?
+            from_data(mut st, data, src, r + HEADER, n, c)
+            put(mut s, fp, base, r)
+        }
+        .ArrayNewElem { ty, elem, base } => {
+            let src = g32(s, fp, base)
+            let n = g32(s, fp, base + 1)
+            check_elem(st, elem, src, n)?
+            let r = new_array(p, mut st.heap, ty, n)?
+            from_elem(mut st, elem, src, r + HEADER, n)
+            put(mut s, fp, base, r)
+        }
+        .ArrayGet { d, a, i, cell } => {
+            let at = elements(st.heap, get(s, fp, a), g32(s, fp, i), 1, cell)?
+            put_cell(mut s, fp, d, cell, load_cell(st.heap, at, cell))
+        }
+        .ArraySet { a, i, v, cell } => {
+            let at = elements(st.heap, get(s, fp, a), g32(s, fp, i), 1, cell)?
+            store_cell(mut st.heap, at, cell, get_cell(s, fp, v, cell))
+        }
+        .ArrayLen(x) => {
+            let r = get(s, fp, x.a)
+            if r == NULL_REF {
+                fail trap(TRAP_NULL_ARRAY)
+            }
+            put(mut s, fp, x.d, length_of(st.heap, r))
+        }
+        .ArrayFill { base, cell } => {
+            let n = g32(s, fp, base + 2 + cell_slots(cell))
+            let at = elements(st.heap, get(s, fp, base), g32(s, fp, base + 1), n, cell)?
+            fill_cells(mut st.heap, at, n, cell, get_cell(s, fp, base + 2, cell))
+        }
+        .ArrayCopy { base, cell } => {
+            let n = g32(s, fp, base + 4)
+            let to = elements(st.heap, get(s, fp, base), g32(s, fp, base + 1), n, cell)?
+            let from = elements(st.heap, get(s, fp, base + 2), g32(s, fp, base + 3), n, cell)?
+            Alloc.move_bytes(mut st.heap.s, to, from, n * cell_size(cell))
+        }
+        .ArrayInitData { data, base, cell } => {
+            let src = g32(s, fp, base + 2)
+            let n = g32(s, fp, base + 3)
+            let at = elements(st.heap, get(s, fp, base), g32(s, fp, base + 1), n, cell)?
+            check_data(st, data, src, n, cell)?
+            from_data(mut st, data, src, at, n, cell)
+        }
+        .ArrayInitElem { elem, base } => {
+            let src = g32(s, fp, base + 2)
+            let n = g32(s, fp, base + 3)
+            let at = elements(st.heap, get(s, fp, base), g32(s, fp, base + 1), n, .W64)?
+            check_elem(st, elem, src, n)?
+            from_elem(mut st, elem, src, at, n)
+        }
+
+        // i31: the shift drops the top bit.
+        .RefI31(x) => put(mut s, fp, x.d, ((get(s, fp, x.a) << 1) | I31_TAG) & I32_ALL_ONES),
+        .I31GetS(x) => put(mut s, fp, x.d, i32_shr_s(i31_at(s, fp, x.a)?, 1)),
+        .I31GetU(x) => put(mut s, fp, x.d, i31_at(s, fp, x.a)? >> 1),
+
+        // Casts.
+        .RefTest { d, a, null, heap } => {
+            let yes = is_a(p, st, get(s, fp, a), null, heap)
+            put(mut s, fp, d, if yes { 1 } else { 0 })
+        }
+        .RefCast { a, null, heap } => {
+            if !is_a(p, st, get(s, fp, a), null, heap) {
+                fail trap(TRAP_CAST)
+            }
+        }
+        _ => fail trap(TRAP_UNREACHABLE),
+    }
+}

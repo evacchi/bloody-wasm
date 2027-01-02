@@ -116,6 +116,15 @@ pub enum ConstInstr {
     GlobalGet(u32)
     /// Pops two operands, pushes one.
     Arith(ConstOp)
+    /// These take type indices, as the binary has them.
+    StructNew(u32)
+    StructNewDefault(u32)
+    ArrayNew(u32)
+    ArrayNewDefault(u32)
+    ArrayNewFixed { ty: u32, n: u32 }
+    RefI31
+    AnyConvertExtern
+    ExternConvertAny
 }
 
 @derive(Copy, Eq)

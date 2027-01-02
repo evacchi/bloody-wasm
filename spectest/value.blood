@@ -38,12 +38,12 @@ priv fn low_mask(bits: u64) -> u64 {
     if bits == 64 { ALL_ONES } else { (1 << bits) - 1 }
 }
 
-// A reference: null is 0, host value n is n + 1.
+// A reference: null is 0, host value n as the runtime encodes it.
 priv fn ref_bits(text: str) -> u64 fails { Mismatch } {
     if text == NULL {
         return 0
     }
-    parse_bits(text, 64)? + 1
+    wasm.host_ref(parse_bits(text, 64)?)
 }
 
 priv fn is_ref(ty: str) -> bool {
